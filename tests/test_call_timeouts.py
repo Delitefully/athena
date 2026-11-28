@@ -146,16 +146,32 @@ class AHungSlack(Case):
         self.assertEqual(code, 0)
         self.assertLess(took, slack.CALL_TIMEOUT + MARGIN, "one round waits on Slack no longer than its bound")
         self.assertEqual(fake.asked, ["auth.test"])
-        self.assertIn("slack auth.test: timed out after 1s: skipped this round", _log())
+        self.assertIn("slack auth.test timed out after 1s: skipped this round", _log())
         self.assertNotIn("watch error", out)
         first = _beat()
         code, took, _ = _once()
         self.assertEqual(code, 0)
         self.assertGreater(_beat(), first, "and the next round runs")
         state = store.read_dict(store.path("slack-rex.json"))
-        lines = slack.tick(caps.CTX, float(state["polled"]) + slack.POLL_EVERY + 1)
-        self.assertEqual(lines, [])
+        self.assertEqual(state["fails"], 1, "a timeout is a failed poll")
+        self.assertEqual(slack.tick(caps.CTX, float(state["retry_at"]) + 1), [])
         self.assertEqual(fake.asked, ["auth.test", "auth.test"], "Slack is read again when it is next due")
+
+    def test_a_slack_that_keeps_hanging_backs_off_goes_red_and_is_told_once(self):
+        self.serve()
+        now = time.time()
+        told, waits = [], []
+        for _ in range(4):
+            told.append([line.text for line in slack.tick(caps.CTX, now)])
+            state = store.read_dict(store.path("slack-rex.json"))
+            waits.append(float(state["retry_at"]) - now)
+            now = float(state["retry_at"]) + 1
+        self.assertEqual(told, [[], [], ["watch error slack TimedOut"], []])
+        self.assertEqual(waits, sorted(waits), "each hanging pass waits longer before the next")
+        self.assertGreater(waits[-1], 600)
+        with mock.patch.object(slack.time, "time", return_value=float(state["polled"]) + 601):
+            check = slack.checks(caps.CTX)[0]
+        self.assertFalse(check.ok, "doctor's slack check goes red while Slack hangs")
 
     def test_a_pass_that_hangs_midway_keeps_what_it_has_not_read_for_the_next(self):
         self.serve(answers={"auth.test": {"user_id": "ME"}, "users.conversations": {"channels": [{"id": "D0ABCDEF1"}]}})
@@ -167,6 +183,8 @@ class AHungSlack(Case):
         state = store.read_dict(store.path("slack-rex.json"))
         self.assertEqual(state["seen"]["D0ABCDEF1"], f"{now - 600:.6f}", "the conversation that hung keeps its cursor: nothing is lost")
         self.assertEqual(state["polled"], now)
+        self.assertEqual(state["fails"], 1, "a pass cut short is a failed poll, backed off")
+        self.assertGreater(float(state["retry_at"]), now)
         self.assertIn("slack conversations.history timed out: the pass stopped there", _log())
 
     def test_the_whole_pass_is_bounded_not_only_each_call(self):
@@ -228,23 +246,31 @@ class AModuleThatRaises(Case):
         self.assertEqual(told, [[], [], ["watch error flaky ConnectionResetError"], []])
         self.assertEqual(_log().count("watch error flaky ConnectionResetError"), 4)
 
-    def test_a_round_it_gets_through_starts_the_count_again(self):
+    def told(self, every, rounds, fails_at):
+        """Rounds `every` seconds apart; the module returns early in most, and raises in the rounds `fails_at` says."""
         watch._failing.clear()
         real = caps.loaded
-        failing = iter([True, True, False, True, True, False, True, True, True])
+        rounds_run = iter(range(rounds))
 
         def tick(ctx, now):
-            if next(failing):
+            if fails_at(next(rounds_run)):
                 raise ConnectionResetError("dropped")
             return []
         caps.loaded = lambda: [types.SimpleNamespace(__name__="athena.caps.flaky", tick=tick)]
-        told = []
+        start, out = time.time(), []
         try:
-            for _ in range(9):
-                told.append(any("watch error" in line.text for line in watch.step(caps.CTX, {}, 0, watch.Dedupe())[2]))
+            for n in range(rounds):
+                lines = watch.step(caps.CTX, {}, 0, watch.Dedupe(), now=start + n * every)[2]
+                out += [n for line in lines if "watch error" in line.text]
         finally:
             caps.loaded = real
-        self.assertEqual(told, [False] * 8 + [True], "failing now and then is never told; three rounds running is")
+        return out
+
+    def test_a_module_that_works_once_a_minute_and_keeps_failing_is_told(self):
+        self.assertEqual(self.told(20, 12, lambda n: n % 3 == 0), [6], "its third failure, in round 6, two minutes on")
+
+    def test_failing_now_and_then_is_never_told(self):
+        self.assertEqual(self.told(20, 80, lambda n: n % 20 == 0), [], "a failure each six or so minutes is never a run")
 
 
 class DoctorWhileTheMacSleeps(Case):

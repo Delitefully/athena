@@ -32,7 +32,8 @@ _WORKER_STATES = {"blocked", "exited", "idle-unreported"}
 WATCH_STALE = 300
 CLOCK_SLACK = 60
 MAX_FAILED_LOOPS = 10
-FAILS_TOLD = 3  # a module raising this many rounds running wakes HQ, once; a miss before that is only logged
+FAILS_TOLD = 3  # a module raising this many times in one run wakes HQ, once; a miss before that is only logged
+FAILS_WINDOW = 300  # failures closer than this make one run, whatever rounds the module skipped its work in between
 CLOSE_SETTLE = 1.0  # a session kill's events come together: by then its session is gone, and that is no window close
 CLOSE_WAIT = 60.0  # a closed window's Claude has this long to exit; it is never stopped by force
 CLOSE_SLACK = 5.0  # how late a close may be heard after athena's own retire that made it gave up
@@ -414,16 +415,21 @@ def _turn_items(ctx, name, now):
             suppress(f"{name} items not updated", f"{type(exc).__name__}: {exc}"[:200])
 
 
-_failing = {}  # a module's name -> how many rounds running it has raised
+_failing = {}  # a module's name -> its run of failures: {"count", "last"}
 
 
-def _module_failed(name, exc) -> list:
-    """A module that raised this round: logged each time, and told to HQ once, on the FAILS_TOLD-th round running. A round it
-    gets through ends the run (`step`). A dropped read on a sleepy Mac recovers by itself, and HQ woke for each one."""
+def _module_failed(name, exc, now) -> list:
+    """A module that raised this round: logged each time, and told to HQ once, at the FAILS_TOLD-th failure of a run. A run is
+    failures each within FAILS_WINDOW of the last, counted in time and not in rounds, as a module may do its work once a minute and
+    return early in the rounds between. A dropped read on a sleepy Mac recovers by itself, and HQ woke for each one."""
     text = f"watch error {name} {type(exc).__name__}"
-    _failing[name] = _failing.get(name, 0) + 1
-    suppress(text, f"{str(exc)[:200]}; {_failing[name]} rounds running")
-    return [Line(text, "wake")] if _failing[name] == FAILS_TOLD else []
+    run = _failing.get(name)
+    if run is None or now - run["last"] > FAILS_WINDOW:
+        run = _failing[name] = {"count": 0}
+    run["count"] += 1
+    run["last"] = now
+    suppress(text, f"{str(exc)[:200]}; failure {run['count']} of this run")
+    return [Line(text, "wake")] if run["count"] == FAILS_TOLD else []
 
 
 def step(ctx, prev, offset, dedupe, now=None, closes=None) -> tuple:
@@ -459,9 +465,7 @@ def step(ctx, prev, offset, dedupe, now=None, closes=None) -> tuple:
             except Exception as exc:
                 failed = failed or exc
         if failed:
-            lines.extend(_module_failed(name, failed))
-        else:
-            _failing.pop(name, None)
+            lines.extend(_module_failed(name, failed, now))
     told = []
     for line in lines:
         if line.kind == "quiet":

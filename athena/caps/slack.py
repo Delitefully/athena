@@ -26,7 +26,8 @@ CALL_TIMEOUT = 30  # one call, on the wall clock: DNS, connect and every byte of
 READ_LIMIT = 60  # one pass, every call together
 RETRIES = (1, 3)  # the pauses before each quiet retry of a dropped read, while the pass has the time
 FAILS_TOLD = 3  # a read that broke off (TOLD_WHEN_LASTING) this many polls running wakes HQ, once; a miss before that is only logged
-TOLD_WHEN_LASTING = {c.__name__ for c in vars(http.client).values() if isinstance(c, type) and issubclass(c, http.client.HTTPException)}
+TOLD_WHEN_LASTING = {"TimedOut"} | {c.__name__ for c in vars(http.client).values()
+                                     if isinstance(c, type) and issubclass(c, http.client.HTTPException)}
 
 
 class SlackError(Exception):
@@ -40,11 +41,12 @@ class RateLimited(SlackError):
 
 
 class TimedOut(RateLimited):
-    """A call past its limit. The pass stops there, as at a rate limit: what was read still rings, and nothing unread is marked seen."""
+    """A call past its limit. The pass stops there, as at a rate limit: what was read still rings, and nothing unread is marked seen.
+    Unlike a rate limit it counts as a failed poll (`tick`), backing off as any outage does."""
 
     def __init__(self, method, seconds):
-        SlackError.__init__(self, f"{method}: timed out after {seconds:g}s")
-        self.retry_after = 0
+        SlackError.__init__(self, f"{method}: TimedOut")
+        self.retry_after, self.method, self.seconds = 0, method, seconds
 
 
 class _Dropped(Exception):
@@ -184,7 +186,8 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
         except RateLimited as exc:
             state["rate_limited"] = exc.retry_after  # what was read so far still rings; the rest waits for the next pass
             break
-        except SlackError:
+        except SlackError as exc:
+            _skipped(exc)
             done += 1
             continue
         done += 1
@@ -349,7 +352,8 @@ def _threads(client, state, conversation, dm, messages, oldest, me, allow_bots, 
         except RateLimited as exc:
             state["rate_limited"] = exc.retry_after  # the threads not read keep their saved start for the next pass
             return found, True
-        except SlackError:
+        except SlackError as exc:
+            _skipped(exc)
             continue
         thread_messages = replies.get("messages") or []
         head = next((m for m in thread_messages if str(m.get("ts")) == thread), None) or {}
@@ -440,6 +444,11 @@ def _file():
     return store.path("slack-rex.json")
 
 
+def _skipped(exc):
+    from athena.caps.watch import suppress
+    suppress(f"slack read failed: {exc}", "this conversation waits for the next pass")
+
+
 def tick(ctx, now):
     from athena.caps.watch import Line
     state = store.read_dict(_file())
@@ -461,34 +470,38 @@ def tick(ctx, now):
         limited = state.pop("rate_limited", None)
         if limited:
             state["retry_at"] = now + float(limited)
+    except TimedOut as exc:  # before any cursor moved: the listing, or auth.test
+        suppress(f"slack {exc.method} timed out after {exc.seconds:g}s: skipped this round")
+        return _failed(state, str(exc), now, Line, logged=True)
     except RateLimited as exc:
-        if isinstance(exc, TimedOut):
-            suppress(f"slack {exc}: skipped this round")
         store.write_json(_file(), {**state, "polled": now, "retry_at": now + exc.retry_after})
         return []
     except SlackError as exc:
         return _failed(state, str(exc), now, Line)
-    if getattr(client, "timed_out", None):
-        suppress(f"slack {client.timed_out} timed out: the pass stopped there, the rest waits for the next round")
     off = state.get("read_cursor_off")
     if off and state.get("read_cursor_told") != off:  # told once: the doorbell rings as before without it
         suppress(f"slack read cursor unavailable: {off}", "what the human read in Slack still rings")
         state["read_cursor_told"] = off
+    lines = [Line(ring_line(ring), "quiet" if ring[3] else "wake") for ring in rings]
+    if getattr(client, "timed_out", None):  # midway: what was read rings and keeps its cursors, and the poll still counts as failed
+        suppress(f"slack {client.timed_out} timed out: the pass stopped there, the rest waits for the next round")
+        return lines + _failed(state, f"{client.timed_out}: TimedOut", now, Line, logged=True)
     for key in ("off", "fails", "told_off", "told_fails") + (() if limited else ("retry_at",)):
         state.pop(key, None)
     store.write_json(_file(), state)
-    return [Line(ring_line(ring), "quiet" if ring[3] else "wake") for ring in rings]
+    return lines
 
 
-def _failed(state, error, now, Line) -> list:
+def _failed(state, error, now, Line, logged=False) -> list:
     """An outage backs off, logged and not told; the doctor check shows it. A dead token needs a person, so it is told, once, and so is
-    a read still breaking off (IncompleteRead and its kin) FAILS_TOLD polls running."""
+    a read still breaking off (IncompleteRead and its kin) or timing out FAILS_TOLD polls running."""
     reason = error.rsplit(": ", 1)[-1]
     fails = int(state.get("fails") or 0) + 1
     state.update(polled=now, fails=fails, retry_at=now + min(POLL_EVERY * 2 ** fails, MOST_WAIT))
     lines = []
     from athena.caps.watch import suppress
-    suppress(f"slack read failed: {error}", f"try {fails}, retried quietly")
+    if not logged:  # a timeout said so itself, in its one line
+        suppress(f"slack read failed: {error}", f"try {fails}, retried quietly")
     if reason in TOKEN_ERRORS:
         state["off"] = f"Slack says {reason}: the token needs replacing"
         if state.get("told_off") != reason:

@@ -152,8 +152,9 @@ times out stops where it is, as at a rate limit: what it read still rings, and a
 
 A Slack read that broke off (`IncompleteRead`, a reset, a 5xx) is tried twice more within the pass; then that conversation waits
 for the next pass, or, when it was the pass's first calls, the doorbell backs off as any outage does, logged and not told. Only a read still breaking off three polls running wakes HQ, once: `watch error slack IncompleteRead`; an offline Mac stays
-silent. Any part of the watch that raises is logged each round and told once, on the third round running; a round it gets
-through starts the count again.
+silent. Any part of the watch that raises is logged each time and told once, at its third failure with
+none more than five minutes after the last; a quiet five minutes starts the count again. A Slack call that times out counts as
+a failed poll too, and backs off the same way, so the doctor's `slack` check goes stale.
 
 `doctor has not reported for <n> min` leaves out the time the Mac slept: doctor writes how long the Mac has slept since boot
 into `health.json` (`slept`), and the watch takes the sleep since then off doctor's age. A doctor down while the Mac is awake
