@@ -32,6 +32,8 @@ _WORKER_STATES = {"blocked", "exited", "idle-unreported"}
 WATCH_STALE = 300
 CLOCK_SLACK = 60
 MAX_FAILED_LOOPS = 10
+FAILS_TOLD = 3  # a module raising this many rounds of a streak wakes HQ, once; a miss before that is only logged
+FAILS_FORGOTTEN = 900  # a streak ends this long after its last failure; one this old still failing is told whatever its count
 CLOSE_SETTLE = 1.0  # a session kill's events come together: by then its session is gone, and that is no window close
 CLOSE_WAIT = 60.0  # a closed window's Claude has this long to exit; it is never stopped by force
 CLOSE_SLACK = 5.0  # how late a close may be heard after athena's own retire that made it gave up
@@ -413,6 +415,25 @@ def _turn_items(ctx, name, now):
             suppress(f"{name} items not updated", f"{type(exc).__name__}: {exc}"[:200])
 
 
+_failing = {}  # a `watch error` line -> its streak: {"first", "last", "count", "told"}
+
+
+def _module_failed(module, exc, now) -> list:
+    """A module that raised: logged each time, and told to HQ once it keeps failing, FAILS_TOLD times in a streak or for
+    FAILS_FORGOTTEN seconds, then not again in that streak. A dropped read on a sleepy Mac recovers by itself, and HQ woke for each."""
+    text = f"watch error {module.__name__.rsplit('.', 1)[-1]} {type(exc).__name__}"
+    streak = _failing.get(text)
+    if streak is None or now - streak["last"] > FAILS_FORGOTTEN:
+        streak = _failing[text] = {"first": now, "count": 0, "told": False}
+    streak["count"] += 1
+    streak["last"] = now
+    suppress(text, f"{str(exc)[:200]}; failure {streak['count']} of this streak")
+    if streak["told"] or (streak["count"] < FAILS_TOLD and now - streak["first"] < FAILS_FORGOTTEN):
+        return []
+    streak["told"] = True
+    return [Line(text, "wake")]
+
+
 def step(ctx, prev, offset, dedupe, now=None, closes=None) -> tuple:
     """One loop, touching only files and the backend's read side, and retiring a worker whose window the human closed: (snapshot,
     new bus offset, lines to tell). Closes come after the snapshot and before the diff, so a closed worker's exit is never told."""
@@ -437,13 +458,13 @@ def step(ctx, prev, offset, dedupe, now=None, closes=None) -> tuple:
                 try:
                     lines.extend(handler(ctx, event) or [])
                 except Exception as exc:
-                    lines.append(Line(f"watch error {module.__name__.rsplit('.', 1)[-1]} {type(exc).__name__}", "wake"))
+                    lines.extend(_module_failed(module, exc, now))
         ticker = getattr(module, "tick", None)
         if ticker:
             try:
                 lines.extend(ticker(ctx, now) or [])
             except Exception as exc:
-                lines.append(Line(f"watch error {module.__name__.rsplit('.', 1)[-1]} {type(exc).__name__}", "wake"))
+                lines.extend(_module_failed(module, exc, now))
     told = []
     for line in lines:
         if line.kind == "quiet":

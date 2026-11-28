@@ -7,7 +7,9 @@ outside the system's own folders, may stand in for a tool and record the call; a
 card. Neither can name anything real.
 """
 import os
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 from athena.kernel import lab, store
@@ -68,7 +70,35 @@ def require(what: str):
 
 
 def run(tool: str, *args, timeout=30):
-    return subprocess.run([resolve(tool), *args], capture_output=True, text=True, timeout=timeout)
+    """Bounded on the wall clock. Python's own timeout counts only time the Mac is awake, so a call that straddled a battery sleep
+    ran on for minutes of dark wakes. Past `timeout` the tool and whatever it started, its own group, are killed, and
+    TimeoutExpired is raised; so are they on any other way out, doctor's own time limit included, as subprocess.run does."""
+    argv = [resolve(tool), *args]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    deadline = time.time() + timeout
+    try:
+        while True:
+            try:
+                out, err = proc.communicate(timeout=min(1.0, max(0.0, deadline - time.time())))
+                return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                if time.time() >= deadline:
+                    raise subprocess.TimeoutExpired(argv, timeout) from None
+    except BaseException:
+        _end(proc)
+        raise
+
+
+def _end(proc):
+    """A call's process and its group, which it leads (start_new_session): never a pid of 1 or less."""
+    if proc.pid > 1:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+    proc.wait()
+    for pipe in (proc.stdout, proc.stderr):
+        pipe.close()
 
 
 def start(tool: str, *args):
