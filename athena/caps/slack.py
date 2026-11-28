@@ -25,7 +25,8 @@ API = "https://slack.com/api/"
 CALL_TIMEOUT = 30  # one call, on the wall clock: DNS, connect and every byte of the answer
 READ_LIMIT = 60  # one pass, every call together
 RETRIES = (1, 3)  # the pauses before each quiet retry of a dropped read, while the pass has the time
-FAILS_TOLD = 3  # a read failing this many polls running wakes HQ, once; a miss before that is only logged
+FAILS_TOLD = 3  # a read that broke off (TOLD_WHEN_LASTING) this many polls running wakes HQ, once; a miss before that is only logged
+TOLD_WHEN_LASTING = {c.__name__ for c in vars(http.client).values() if isinstance(c, type) and issubclass(c, http.client.HTTPException)}
 
 
 class SlackError(Exception):
@@ -481,7 +482,7 @@ def tick(ctx, now):
 
 def _failed(state, error, now, Line) -> list:
     """An outage backs off, logged and not told; the doctor check shows it. A dead token needs a person, so it is told, once, and so is
-    a read still failing FAILS_TOLD polls running."""
+    a read still breaking off (IncompleteRead and its kin) FAILS_TOLD polls running."""
     reason = error.rsplit(": ", 1)[-1]
     fails = int(state.get("fails") or 0) + 1
     state.update(polled=now, fails=fails, retry_at=now + min(POLL_EVERY * 2 ** fails, MOST_WAIT))
@@ -493,7 +494,8 @@ def _failed(state, error, now, Line) -> list:
         if state.get("told_off") != reason:
             state["told_off"] = reason
             lines.append(Line(f"slack doorbell off {reason}", "wake"))
-    elif fails >= FAILS_TOLD and not state.get("told_fails"):  # it keeps failing: once, until a read gets through
+    elif reason in TOLD_WHEN_LASTING and fails >= FAILS_TOLD and not state.get("told_fails"):  # once, until a read gets through;
+        # an offline Mac (URLError) stays a silent backoff, as before: a dark wake has no network
         state["told_fails"] = reason
         lines.append(Line(f"watch error slack {reason}", "wake"))
     store.write_json(_file(), state)

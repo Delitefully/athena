@@ -32,8 +32,7 @@ _WORKER_STATES = {"blocked", "exited", "idle-unreported"}
 WATCH_STALE = 300
 CLOCK_SLACK = 60
 MAX_FAILED_LOOPS = 10
-FAILS_TOLD = 3  # a module raising this many rounds of a streak wakes HQ, once; a miss before that is only logged
-FAILS_FORGOTTEN = 900  # a streak ends this long after its last failure; one this old still failing is told whatever its count
+FAILS_TOLD = 3  # a module raising this many rounds running wakes HQ, once; a miss before that is only logged
 CLOSE_SETTLE = 1.0  # a session kill's events come together: by then its session is gone, and that is no window close
 CLOSE_WAIT = 60.0  # a closed window's Claude has this long to exit; it is never stopped by force
 CLOSE_SLACK = 5.0  # how late a close may be heard after athena's own retire that made it gave up
@@ -415,23 +414,16 @@ def _turn_items(ctx, name, now):
             suppress(f"{name} items not updated", f"{type(exc).__name__}: {exc}"[:200])
 
 
-_failing = {}  # a `watch error` line -> its streak: {"first", "last", "count", "told"}
+_failing = {}  # a module's name -> how many rounds running it has raised
 
 
-def _module_failed(module, exc, now) -> list:
-    """A module that raised: logged each time, and told to HQ once it keeps failing, FAILS_TOLD times in a streak or for
-    FAILS_FORGOTTEN seconds, then not again in that streak. A dropped read on a sleepy Mac recovers by itself, and HQ woke for each."""
-    text = f"watch error {module.__name__.rsplit('.', 1)[-1]} {type(exc).__name__}"
-    streak = _failing.get(text)
-    if streak is None or now - streak["last"] > FAILS_FORGOTTEN:
-        streak = _failing[text] = {"first": now, "count": 0, "told": False}
-    streak["count"] += 1
-    streak["last"] = now
-    suppress(text, f"{str(exc)[:200]}; failure {streak['count']} of this streak")
-    if streak["told"] or (streak["count"] < FAILS_TOLD and now - streak["first"] < FAILS_FORGOTTEN):
-        return []
-    streak["told"] = True
-    return [Line(text, "wake")]
+def _module_failed(name, exc) -> list:
+    """A module that raised this round: logged each time, and told to HQ once, on the FAILS_TOLD-th round running. A round it
+    gets through ends the run (`step`). A dropped read on a sleepy Mac recovers by itself, and HQ woke for each one."""
+    text = f"watch error {name} {type(exc).__name__}"
+    _failing[name] = _failing.get(name, 0) + 1
+    suppress(text, f"{str(exc)[:200]}; {_failing[name]} rounds running")
+    return [Line(text, "wake")] if _failing[name] == FAILS_TOLD else []
 
 
 def step(ctx, prev, offset, dedupe, now=None, closes=None) -> tuple:
@@ -452,19 +444,24 @@ def step(ctx, prev, offset, dedupe, now=None, closes=None) -> tuple:
     for module in caps.loaded():
         if module.__name__.endswith(".watch"):
             continue
+        name, failed = module.__name__.rsplit(".", 1)[-1], None
         handler = getattr(module, "on_event", None)
         if handler:
             for event in events:
                 try:
                     lines.extend(handler(ctx, event) or [])
                 except Exception as exc:
-                    lines.extend(_module_failed(module, exc, now))
+                    failed = failed or exc
         ticker = getattr(module, "tick", None)
         if ticker:
             try:
                 lines.extend(ticker(ctx, now) or [])
             except Exception as exc:
-                lines.extend(_module_failed(module, exc, now))
+                failed = failed or exc
+        if failed:
+            lines.extend(_module_failed(name, failed))
+        else:
+            _failing.pop(name, None)
     told = []
     for line in lines:
         if line.kind == "quiet":

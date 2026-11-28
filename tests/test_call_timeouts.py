@@ -179,6 +179,18 @@ class AHungSlack(Case):
         with self.assertRaises(slack.TimedOut):
             client.call("auth.test")
 
+    def test_an_offline_mac_is_a_silent_backoff_however_long_it_lasts(self):
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()  # nothing listens: connection refused, a URLError
+        with mock.patch.object(slack, "API", f"http://127.0.0.1:{port}/api/"):
+            now = time.time()
+            for _ in range(5):
+                self.assertEqual(slack.tick(caps.CTX, now), [])
+                now = float(store.read_dict(store.path("slack-rex.json"))["retry_at"]) + 1
+        self.assertIn("slack read failed: auth.test: URLError", _log())
+
     def test_an_incomplete_read_is_retried_quietly_and_told_only_when_it_keeps_failing(self):
         fake = self.serve(broken={"auth.test"})
         now = time.time()
@@ -216,13 +228,23 @@ class AModuleThatRaises(Case):
         self.assertEqual(told, [[], [], ["watch error flaky ConnectionResetError"], []])
         self.assertEqual(_log().count("watch error flaky ConnectionResetError"), 4)
 
-    def test_a_streak_over_with_no_failure_for_a_while_starts_again(self):
+    def test_a_round_it_gets_through_starts_the_count_again(self):
         watch._failing.clear()
-        module = types.SimpleNamespace(__name__="athena.caps.flaky")
-        now = time.time()
-        for n in range(3):
-            watch._module_failed(module, OSError(), now + n)
-        self.assertEqual(watch._module_failed(module, OSError(), now + 3 + watch.FAILS_FORGOTTEN + 1), [])
+        real = caps.loaded
+        failing = iter([True, True, False, True, True, False, True, True, True])
+
+        def tick(ctx, now):
+            if next(failing):
+                raise ConnectionResetError("dropped")
+            return []
+        caps.loaded = lambda: [types.SimpleNamespace(__name__="athena.caps.flaky", tick=tick)]
+        told = []
+        try:
+            for _ in range(9):
+                told.append(any("watch error" in line.text for line in watch.step(caps.CTX, {}, 0, watch.Dedupe())[2]))
+        finally:
+            caps.loaded = real
+        self.assertEqual(told, [False] * 8 + [True], "failing now and then is never told; three rounds running is")
 
 
 class DoctorWhileTheMacSleeps(Case):
