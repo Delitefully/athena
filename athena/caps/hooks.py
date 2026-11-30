@@ -341,7 +341,9 @@ def _log_error(text):
 
 
 def _claude_above(depth=6):
-    """The pid of the nearest Claude among this hook's ancestors (Claude Code may run it through a shell), or None."""
+    """The pid of the nearest Claude among this hook's ancestors (Claude Code may run it through a shell), or None. A Claude run as
+    `node …/claude` (an npm install) is not named by agents._is_claude: its start is not recorded, and athena types to it, as before
+    inbox delivery."""
     pid = os.getppid()
     for _ in range(depth):
         if pid <= 1:
@@ -364,7 +366,7 @@ def _hq_event(event, env):
     if kind == "SessionStart" and event.get("session_id"):
         pid, given = agents.read_pid(config.hq_name()), env.get("CLAUDE_CODE_MESSAGING_SOCKET")
         above = _claude_above()
-        if above != pid or given and not inbox.owned_by(given, pid):
+        if not pid or above != pid or given and not inbox.owned_by(given, pid):  # no pid file: nobody can say it is HQ's
             _log_error(f"SessionStart with HQ's role from another Claude (pid {above}, socket {given}; HQ is pid {pid}): not recorded")
             return
         started = {"source": event.get("source"), "session_id": event["session_id"], "ts": time.time()}

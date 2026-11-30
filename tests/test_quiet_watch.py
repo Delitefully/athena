@@ -374,6 +374,19 @@ class Delivery(Case):
         self.assertEqual((start["messaging_socket"], start["pid"]), (f"/somewhere/{HQ_PID}.sock", HQ_PID))
         self.assertEqual(store.path("logs", "hook-errors.log").read_text().count("not recorded"), 4)
 
+    def test_with_no_pid_file_for_hq_no_start_is_recorded(self):
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"})
+        agents.pid_file(config.hq_name()).unlink()
+        self._start({}, above=None)
+        self._start({}, above=HQ_PID)
+        self.assertEqual(store.read_dict(store.path("hq-start.json"))["messaging_socket"], f"/somewhere/{HQ_PID}.sock")
+
+    def test_a_claude_run_by_node_is_not_named_so_its_start_is_not_recorded(self):
+        rows = {"300": "200 /bin/sh -c athena hook", "200": f"1 node /opt/homebrew/bin/claude --name {config.hq_name()}"}
+        with mock.patch.object(hooks.os, "getppid", return_value=300), \
+                mock.patch.object(agents, "_ps_lines", side_effect=lambda *a: [rows[a[-1]]] if a[-1] in rows else []):
+            self.assertIsNone(hooks._claude_above(), "fails closed: athena types to such an HQ, as before inbox delivery")
+
     def test_the_claude_above_a_hook_is_found_through_its_shell(self):
         rows = {"300": "200 /bin/sh -c athena hook", "200": f"1 claude --name {config.hq_name()}"}
         with mock.patch.object(hooks.os, "getppid", return_value=300), \
