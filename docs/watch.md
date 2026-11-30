@@ -137,7 +137,8 @@ human's post: a thread under it is the human's thread.
 
 #open-prs (config `open_prs_channel`) is read even when it is not in `slack_channels`. Its own posts never ring, but a reply in a
 thread the human started there or replied in rings as `slack-new <channel> <n> thread <ts>`, whether the human typed the post or
-sent it through the Claude app.
+sent it through the Claude app. A catch-up of more than a page still rings its threads one by one there, never as one top-level
+line.
 
 What the human already read in Slack does not ring: a conversation with something new costs one `conversations.info` call for its
 `last_read`, and a thread's replies are checked against its parent's `last_read` in the `conversations.replies` already read (else in

@@ -159,7 +159,8 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
                 read = None  # the human's app post this pass may have moved it past what they never saw: ring as before
             counted = [(ts, to_hq) for ts, to_hq in counted if read is None or ts > read or to_hq]  # addressed rings, read or not
         count = len(counted)
-        if pages > 1 and threads:  # a catch-up of more than a page rings one line, its threads' replies in its count
+        threads_only = conversation == open_prs and conversation not in channels  # its own posts never ring, so nor does a catch-up line
+        if pages > 1 and threads and not threads_only:  # a catch-up of more than a page rings one line, its threads' replies in its count
             count += sum(replies for _, replies in threads)
             threads = []
         active = bool(dm and active_minutes and now - float(last_mine.get(conversation) or 0) < active_minutes * 60)

@@ -559,6 +559,24 @@ class SlackThreads(Case):
         self.assertEqual([slack.ring_line(r) for r in sorted(rings)], ["slack-new C9 1 thread 500.0", "slack-new C9 1 thread 510.0"])
         self.assertEqual(slack.poll(client, state, [], now=1200.0, open_prs="C9"), [], "and once")
 
+    def test_an_open_prs_catch_up_of_more_than_a_page_still_rings_its_threads_not_a_top_level_line(self):
+        state = {}
+        slack.poll(self.Client({}, dms=()), state, [], now=1000.0, open_prs="C9")
+        head, thread = _thread({"ts": "1001.0", "user": "ME"}, {"ts": "1500.0", "user": "U2"})
+        posts = [{"ts": f"{1002 + n}.0", "user": "U4"} for n in range(slack.PAGE + 5)]
+
+        class Paged(self.Client):
+            def call(self, method, **params):
+                if method == "conversations.history":
+                    self.calls.append((method, params))
+                    newest_first = sorted([head] + posts, key=lambda m: -float(m["ts"]))
+                    if params.get("cursor"):
+                        return {"messages": newest_first[slack.PAGE:]}
+                    return {"messages": newest_first[:slack.PAGE], "response_metadata": {"next_cursor": "page2"}}
+                return super().call(method, **params)
+        client = Paged({}, {("C9", "1001.0"): thread}, dms=())
+        self.assertEqual(slack.poll(client, state, [], now=2000.0, open_prs="C9"), [("C9", 1, False, False, "1001.0")])
+
     def test_a_dm_thread_the_human_is_answering_is_held_then_rings_once(self):
         state = self._started()
         client = self._client("D1", {"ts": "500.0", "user": "U1"}, {"ts": "1050.0", "user": "ME"}, {"ts": "1060.0", "user": "U1"})

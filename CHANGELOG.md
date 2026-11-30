@@ -5,8 +5,8 @@
 - **Slack doorbell reaches HQ again.** A Claude that HQ ran inherits HQ's role, and its SessionStart wrote its own socket into
   HQ's inbox record. From then on every wake fell back to typing, which HQ refused whenever Rex could not say its state, so the
   watch held every line, logged as `HQ busy`, and none of them went out. Now that start is not recorded, a record it already wrote
-  still finds HQ's own socket beside it, and a held line's log says why HQ was not reached. Held lines go out in one wake once HQ
-  is reached, a thread's held `slack-new` lines summed into one. Replies in threads under the human's #open-prs posts ring too,
+  still finds HQ's own socket beside it, and a held line's log says why HQ was not reached. In the wake that sends held lines, a
+  conversation's or thread's `slack-new` lines are summed into one. Replies in threads under the human's #open-prs posts ring too,
   typed or sent through the Claude app, though that channel is not in `slack_channels`. See `docs/watch.md`.
 - **Rex.app.** Rex renamed its app to Rex.app; athena finds it again (falls back to Rex Beta.app).
 - **Retire after a squash merge.** `athena retire <w>` no longer needs `--force` for a worker whose PR was squash-merged:
