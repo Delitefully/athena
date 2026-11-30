@@ -113,8 +113,10 @@ prompt (`athena hq`, revive and `athena hq rotate`, from `athena-cli`) go the sa
 - **A conversation moved to the background.** Claude Code can move HQ's conversation out of its pane's Claude into a background
   job. The pane's Claude keeps answering on its own socket, but nothing said there reaches the conversation. Claude Code's
   session file for the pane's pid (`~/.claude/sessions/<pid>.json`) then names the job (`parkedJobId`), and the job's own session
-  file, under the background Claude's pid, holds its inbox: the wake goes there, while that Claude runs. When it doesn't, the
-  inbox can't be reached, and the pane's socket is not used either.
+  file, `<pid>.json` under the background Claude's pid, holds its inbox: the wake goes there, while a Claude running as a
+  background job has that pid, and only to a socket of the human's own in the folder HQ's own socket is in. Of several files for
+  one job, the newest such one counts. When no Claude runs the job any more (a conversation brought back to its pane, its file
+  not yet rewritten), the pane's own socket is used again.
 - **Why HQ takes it.** HQ's own `--settings` set `crossSessionInbound` to `accept`. A sender with no permission mode of its own (athena
   is no Claude session) is delivered, not held for the human's approval.
 - **The fallback.** When the inbox can't be reached (no socket on record, an HQ started before this release, a socket that
