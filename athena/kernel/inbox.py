@@ -40,8 +40,16 @@ def encode(text, sender) -> bytes:
     return (json.dumps(frame, ensure_ascii=False) + "\n").encode()
 
 
+def owned_by(path, pid) -> bool:
+    """Whether a messaging socket is the one of the Claude at `pid`: Claude Code names its socket after its own pid, <pid>.sock."""
+    stem = os.path.basename(str(path)).rsplit(".sock", 1)[0]
+    return bool(pid) and (stem == str(pid) or stem.startswith(f"{pid}-"))
+
+
 def socket_of(name) -> str:
-    """HQ's inbox, as its SessionStart hook recorded it, if that hook ran in the Claude now running under `name`."""
+    """HQ's inbox, as its SessionStart hook recorded it, if that hook ran in the Claude now running under `name`. A record holding
+    another Claude's socket under HQ's pid (an older hook wrote whichever Claude started with HQ's role) still finds HQ's own,
+    <pid>.sock beside it, when that is there."""
     start = store.read_dict(store.path("hq-start.json"))
     path = start.get("messaging_socket")
     if not path:
@@ -49,9 +57,11 @@ def socket_of(name) -> str:
     pid = agents.read_pid(name)
     if not pid or start.get("pid") != pid:
         raise Unreachable(f"the inbox on record is an earlier HQ's (pid {start.get('pid')}), not the running one's ({pid})")
-    stem = os.path.basename(path).rsplit(".sock", 1)[0]
-    if stem != str(pid) and not stem.startswith(f"{pid}-"):  # Claude Code names its socket after its own pid: <pid>.sock
-        raise Unreachable(f"the inbox on record ({path}) isn't the socket of HQ's Claude (pid {pid})")
+    if not owned_by(path, pid):
+        beside = os.path.join(os.path.dirname(path), f"{pid}.sock")
+        if not os.path.exists(beside):
+            raise Unreachable(f"the inbox on record ({path}) isn't the socket of HQ's Claude (pid {pid})")
+        path = beside
     try:  # a dead HQ's pid can be reused, and Claude Code names its socket after the pid: only HQ's own running Claude counts
         if not agents.stat_of(name):
             raise Unreachable(f"HQ's Claude (pid {pid}) isn't running")
@@ -103,14 +113,14 @@ def deliver(backend, record, text, sender, wait_box=0.0, settle=0.0) -> str:
     try:
         post(_settled_socket(record["name"], settle), text, sender)
         return "inbox"
-    except Unreachable:
-        pass
+    except Unreachable as exc:
+        why = str(exc)
     try:
         now = agents.state(backend, record)
     except BackendError as exc:  # nothing typed yet: as agents.send says it, so a caller waits rather than reads it as sent
-        raise agents.Refused("unknown", str(exc))
+        raise agents.Refused("unknown", f"{exc}, and its inbox can't be reached: {why}")
     if now["state"] not in agents.READY:
-        raise agents.Refused("not_idle", f"HQ is {now['state']}, and its inbox can't be reached")
+        raise agents.Refused("not_idle", f"HQ is {now['state']}, and its inbox can't be reached: {why}")
     agents.send(backend, record, text, wait_box=wait_box)
     return "typed"
 

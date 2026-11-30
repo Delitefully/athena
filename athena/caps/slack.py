@@ -1,7 +1,8 @@
 """The Slack doorbell: rings `slack-new <id> <n>` when the human's DMs or configured channels have new messages, and
 `slack-new <id> <n> [dm] thread <ts>` for new replies in a thread of a DM, or of a channel's thread the human started or replied
-in. It reads each message's author and time; its text only to test, in memory, whether it addresses Claude or athena
-(`_addressed`), keeping nothing of it but that yes or no. The token only ever goes in an Authorization header of read methods.
+in, #open-prs's (config open_prs_channel) included, though its own posts never ring. It reads each message's author and time; its
+text only to test, in memory, whether it addresses Claude or athena (`_addressed`), keeping nothing of it but that yes or no. The
+token only ever goes in an Authorization header of read methods.
 
 State is in its own slack-rex.json: the old athena's slack.json has its own shape and stays untouched.
 """
@@ -149,10 +150,8 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
                 continue
             counted.append((float(message.get("ts")), _addressed(message, claude_user)))
         seen[conversation] = newest
-        threads, limited = [], False
-        if not (conversation == open_prs and conversation not in channels):
-            parents = [m for m in messages if float(m.get("ts") or 0) >= now - THREAD_LOOKBACK]
-            threads, limited = _threads(client, state, conversation, dm, parents, oldest, me, allow_bots, now, app_posts, claude_user)
+        parents = [m for m in messages if float(m.get("ts") or 0) >= now - THREAD_LOOKBACK]  # #open-prs's too: the human's threads ring
+        threads, limited = _threads(client, state, conversation, dm, parents, oldest, me, allow_bots, now, app_posts, claude_user)
         stop = False
         if counted and not limited:
             read, stop = _last_read(client, state, conversation)

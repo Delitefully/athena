@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from athena.kernel import agents, bus, caps, config, store
+from athena.kernel import agents, bus, caps, config, inbox, store
 
 SUMMARY = "claude code hook events and the report gate (internal)"
 SUMMARY_LIMIT = 300
@@ -334,7 +334,7 @@ def _background(kind, event, prev, state) -> int:
 
 def _log_error(text):
     try:
-        with open(store.path("logs", "hook-errors.log"), "a") as f:
+        with open(store.ensure("logs") / "hook-errors.log", "a") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
     except OSError:
         pass
@@ -342,12 +342,17 @@ def _log_error(text):
 
 def _hq_event(event, env):
     """SessionStart keeps HQ's inbox with the pid of the Claude it belongs to (kernel/inbox.py): each start writes its own, so a
-    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last."""
+    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last. Another Claude started with HQ's
+    role (one HQ runs, which inherits its environment) has a socket that isn't HQ's pid's: its start is not HQ's, and is not kept."""
     kind = event.get("hook_event_name")
     if kind == "SessionStart" and event.get("session_id"):
         started = {"source": event.get("source"), "session_id": event["session_id"], "ts": time.time()}
         if env.get("CLAUDE_CODE_MESSAGING_SOCKET"):
-            started.update(messaging_socket=env["CLAUDE_CODE_MESSAGING_SOCKET"], pid=agents.read_pid(config.hq_name()))
+            pid = agents.read_pid(config.hq_name())
+            if not inbox.owned_by(env["CLAUDE_CODE_MESSAGING_SOCKET"], pid):
+                _log_error(f"SessionStart with HQ's role from another Claude ({env['CLAUDE_CODE_MESSAGING_SOCKET']}, HQ is pid {pid}): not recorded")
+                return
+            started.update(messaging_socket=env["CLAUDE_CODE_MESSAGING_SOCKET"], pid=pid)
         store.write_json(store.path("hq-start.json"), started)
     elif kind == "UserPromptSubmit":
         items = caps.get("items")

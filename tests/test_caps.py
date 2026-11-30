@@ -544,6 +544,21 @@ class SlackThreads(Case):
         self.assertCountEqual(slack.poll(client, state, ["C1"], now=1100.0),
                               [("C1", 1, False, False, "500.0"), ("C1", 1, False, False, "510.0")])
 
+    def test_a_reply_under_the_humans_open_prs_post_rings_though_the_channel_is_not_watched(self):
+        """#open-prs is no slack_channels entry: its own posts never ring, and a reply in the human's thread there waited for nobody."""
+        state = {}
+        self.assertEqual(slack.poll(self.Client({}, dms=()), state, [], now=1000.0, open_prs="C9"), [])
+        by_app, by_app_thread = _thread({"ts": "500.0", "user": "ME", "app_id": "A1", "bot_id": "B1"}, {"ts": "1050.0", "user": "U2"})
+        typed, typed_thread = _thread({"ts": "510.0", "user": "ME"}, {"ts": "1060.0", "user": "U3"})
+        others, others_thread = _thread({"ts": "520.0", "user": "U4"}, {"ts": "1070.0", "user": "U5"})
+        client = self.Client({"C9": [by_app, typed, others, {"ts": "1080.0", "user": "U6"}]},
+                             {("C9", "500.0"): by_app_thread, ("C9", "510.0"): typed_thread, ("C9", "520.0"): others_thread}, dms=())
+        rings = slack.poll(client, state, [], now=1100.0, open_prs="C9")
+        self.assertCountEqual(rings, [("C9", 1, False, False, "500.0"), ("C9", 1, False, False, "510.0")],
+                              "the human's threads, posted through the Claude app or typed; not a colleague's thread, nor a new post")
+        self.assertEqual([slack.ring_line(r) for r in sorted(rings)], ["slack-new C9 1 thread 500.0", "slack-new C9 1 thread 510.0"])
+        self.assertEqual(slack.poll(client, state, [], now=1200.0, open_prs="C9"), [], "and once")
+
     def test_a_dm_thread_the_human_is_answering_is_held_then_rings_once(self):
         state = self._started()
         client = self._client("D1", {"ts": "500.0", "user": "U1"}, {"ts": "1050.0", "user": "ME"}, {"ts": "1060.0", "user": "U1"})
