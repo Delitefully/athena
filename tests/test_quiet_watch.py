@@ -1,6 +1,7 @@
 """QUIET-WATCH: what athena says to HQ (the watch's wakes, doctor's rotation ask, HQ's routine, the rotated HQ's first prompt and
 revive's routine) goes to HQ's cross-session inbox, a collapsed line, and is typed only when that inbox can't be reached."""
 import json
+import os
 import re
 import socket
 import tempfile
@@ -205,6 +206,121 @@ class Delivery(Case):
         self.assertEqual(len(fake._load()["typed"]), 1)
         self.assertIn(f"isn't the socket of HQ's Claude (pid {HQ_PID})", inbox.check(config.hq_name()).detail)
 
+    def test_with_another_claudes_socket_on_record_hqs_own_beside_it_still_takes_the_wake(self):
+        """A Claude HQ ran overwrote HQ's record with its own socket under HQ's pid: every wake fell back to typing, which an HQ whose
+        state Rex could not say ('starting') refused, and the watch held each line as if HQ were busy, for days."""
+        hqs = self.stand_in()
+        other = str(Path(hqs.path).with_name(f"{HQ_PID + 7}.sock"))
+        self.record_inbox(other)
+        with mock.patch.object(agents, "state", return_value={"state": "starting"}):
+            self.assertTrue(watch.wake_hq(caps.CTX, [watch.Line("slack-new D0123456 1 dm thread 500.0", "wake")]))
+        self.wait_for(hqs)
+        self.assertEqual(len(hqs.lines), 1)
+        self.assertIn("slack-new D0123456 1 dm thread 500.0", hqs.bodies()[0][1])
+        self.assertEqual(self.keystrokes(), [])
+        self.assertEqual(inbox.check(config.hq_name()).short, "inbox")
+
+    JOB = "71f7e414"
+    BG = "claude bg-spare --bg-spare /tmp/cc-daemon/spare/a.claim.sock"
+
+    def park(self, files, running, pane=None):
+        """HQ's conversation parked into a Claude background job: Claude Code's session file for HQ's pid names the job (`pane`
+        replaces it), and each of `files`, {file name: record}, is another session's. `running` is {pid: command} for ps."""
+        home = Path(tempfile.mkdtemp(prefix="claude", dir=self.tmp))
+        sessions = home / "sessions"
+        sessions.mkdir()
+        (sessions / f"{HQ_PID}.json").write_text(pane if pane is not None else json.dumps(
+            {"pid": HQ_PID, "kind": "interactive", "name": "athena", "parkedJobId": self.JOB}))
+        for when, (name, record) in enumerate(files.items()):
+            target = sessions / name
+            target.write_text(record if isinstance(record, str) else json.dumps(record))
+            os.utime(target, (1_700_000_000 + when, 1_700_000_000 + when))  # later in `files` is newer
+        for patch in (mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(home)}),
+                      mock.patch.object(agents, "_ps", side_effect=lambda pids: {p: ("S", running[p]) for p in pids if p in running})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def job_file(self, box, pid=None):
+        pid = pid or int(Path(box.path).stem)
+        return {"pid": pid, "kind": "bg", "name": "athena", "jobId": self.JOB, "messagingSocketPath": box.path}
+
+    def pane_and_job(self, pid=HQ_PID + 9):
+        """HQ's own socket and a job's, in the one folder Claude Code keeps sessions' sockets in."""
+        hqs = self.stand_in()
+        job = StandIn(Path(hqs.path).parent, pid)
+        self.addCleanup(job.close)
+        self.record_inbox(hqs.path)
+        return hqs, job
+
+    def wake_reaches(self, box, others):
+        self.assertTrue(watch.wake_hq(caps.CTX, [watch.Line("slack-new D0123456 1 dm thread 500.0", "wake")]))
+        self.wait_for(box)
+        self.assertEqual(len(box.lines), 1)
+        self.assertIn("slack-new D0123456 1 dm thread 500.0", box.bodies()[0][1])
+        self.assertEqual([other.lines for other in others], [[] for _ in others])
+        self.assertEqual(self.keystrokes(), [])
+        self.assertEqual(inbox.check(config.hq_name()).detail.split(":")[0], f"to HQ's inbox at {box.path}")
+
+    def test_a_conversation_parked_in_a_background_job_takes_the_wake_at_the_jobs_inbox(self):
+        """HQ's conversation was moved from its pane's Claude into a background job: the pane's own socket still answered, so every
+        wake went there and was lost, while the conversation listened on the job's."""
+        hqs, job = self.pane_and_job()
+        self.park({f"{HQ_PID + 9}.json": self.job_file(job)}, {HQ_PID + 9: self.BG})
+        self.wake_reaches(job, [hqs])
+
+    def test_a_stale_file_of_the_same_job_ahead_of_the_live_one_is_passed_over(self):
+        """Ahead by name ('100.json' sorts before '99.json') and older: a job whose Claude was replaced, or whose pid is gone."""
+        hqs, live = self.pane_and_job(99)
+        gone, older = StandIn(Path(hqs.path).parent, 100), StandIn(Path(hqs.path).parent, 1000)
+        self.addCleanup(gone.close), self.addCleanup(older.close)
+        self.park({"1000.json": self.job_file(older), "99.json": self.job_file(live), "100.json": self.job_file(gone)},
+                  {99: self.BG, 1000: self.BG})
+        self.wake_reaches(live, [hqs, gone, older])
+
+    def test_a_reused_pid_or_a_file_not_named_after_its_pid_is_not_the_job(self):
+        hqs, job = self.pane_and_job()
+        other = StandIn(Path(hqs.path).parent, HQ_PID + 11)
+        self.addCleanup(other.close)
+        self.park({f"{HQ_PID + 9}.json": self.job_file(job), "renamed.json": self.job_file(other)},
+                  {HQ_PID + 9: "claude --name someone-else", HQ_PID + 11: self.BG})
+        self.wake_reaches(hqs, [job, other])
+
+    def test_a_socket_outside_hqs_socket_folder_or_not_a_socket_is_not_used(self):
+        hqs = self.stand_in()
+        self.record_inbox(hqs.path)
+        elsewhere = self.stand_in(HQ_PID + 9)
+        plain = Path(hqs.path).with_name(f"{HQ_PID + 11}.sock")
+        plain.write_text("")
+        self.park({f"{HQ_PID + 9}.json": self.job_file(elsewhere),
+                   f"{HQ_PID + 11}.json": {**self.job_file(elsewhere, HQ_PID + 11), "messagingSocketPath": str(plain)}},
+                  {HQ_PID + 9: self.BG, HQ_PID + 11: self.BG})
+        self.wake_reaches(hqs, [elsewhere])
+
+    def test_a_job_gone_while_its_pane_still_names_it_falls_back_to_the_panes_own_inbox(self):
+        """A conversation brought back to the pane, its session file not yet rewritten: the pane's socket is tried, not typing."""
+        hqs, job = self.pane_and_job()
+        self.park({f"{HQ_PID + 9}.json": self.job_file(job)}, {})
+        self.wake_reaches(hqs, [job])
+
+    def test_a_pane_that_parked_nothing_or_whose_files_are_garbled_keeps_its_own_inbox(self):
+        for pane, files in ((json.dumps({"pid": HQ_PID, "kind": "interactive"}), {}),
+                            ("{not json", {}),
+                            (None, {"9.json": "{not json", "8.json": "[1, 2]"})):
+            with self.subTest(pane=pane, files=files):
+                hqs = self.stand_in()
+                self.record_inbox(hqs.path)
+                self.park(files, {}, pane=pane)
+                self.wake_reaches(hqs, [])
+
+    def test_a_held_line_says_why_hq_was_not_reached_not_that_it_was_busy(self):
+        self.record_inbox(str(Path(tempfile.mkdtemp(prefix="q", dir=SANDBOX["SOCKETS"])) / f"{HQ_PID + 7}.sock"))
+        with mock.patch.object(watch, "step", return_value=({}, 0, [watch.Line("w1 report DONE", "wake")])), \
+                mock.patch.object(agents, "state", return_value={"state": "starting"}):
+            watch.run(mock.Mock(once=True, tagged=True, wake=True, interval=0))
+        log = store.path("logs", "watch-suppressed.log").read_text()
+        self.assertIn("w1 report DONE (held: not_idle: HQ is starting, and its inbox can't be reached: the inbox on record", log)
+        self.assertNotIn("HQ busy", log)
+
     # doctor
 
     def test_doctor_says_which_route_is_in_use(self):
@@ -328,10 +444,46 @@ class Delivery(Case):
 
     # the hook
 
+    def _start(self, env, above=HQ_PID, source="startup"):
+        """HQ's SessionStart hook, run under the Claude at `above`."""
+        with mock.patch.object(hooks, "_claude_above", return_value=above):
+            hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": source}), {"ATHENA_ROLE": "hq", **env})
+
     def test_hqs_session_start_hook_records_its_inbox_and_its_claudes_pid(self):
-        env = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": "/somewhere/123.sock"}
-        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"}), env)
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"})
         start = store.read_dict(store.path("hq-start.json"))
-        self.assertEqual((start["session_id"], start["messaging_socket"], start["pid"]), ("s1", "/somewhere/123.sock", HQ_PID))
-        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "compact"}), {"ATHENA_ROLE": "hq"})
+        self.assertEqual((start["session_id"], start["messaging_socket"], start["pid"]), ("s1", f"/somewhere/{HQ_PID}.sock", HQ_PID))
+        self._start({}, source="compact")
         self.assertNotIn("messaging_socket", store.read_dict(store.path("hq-start.json")), "a start without one forgets the old")
+
+    def test_another_claude_started_with_hqs_role_leaves_hqs_inbox_on_record(self):
+        """A Claude HQ runs inherits ATHENA_ROLE=hq, and its SessionStart once wrote its own socket under HQ's pid."""
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"})
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID + 7}.sock"}, above=HQ_PID + 7)
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID + 7}.sock"}, above=HQ_PID)  # its socket alone says so too
+        self._start({}, above=HQ_PID + 7)  # one with no messaging of its own would have forgotten HQ's
+        self._start({}, above=None)  # nobody can say which Claude ran it: not HQ's start either
+        start = store.read_dict(store.path("hq-start.json"))
+        self.assertEqual((start["messaging_socket"], start["pid"]), (f"/somewhere/{HQ_PID}.sock", HQ_PID))
+        self.assertEqual(store.path("logs", "hook-errors.log").read_text().count("not recorded"), 4)
+
+    def test_with_no_pid_file_for_hq_no_start_is_recorded(self):
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"})
+        agents.pid_file(config.hq_name()).unlink()
+        self._start({}, above=None)
+        self._start({}, above=HQ_PID)
+        self.assertEqual(store.read_dict(store.path("hq-start.json"))["messaging_socket"], f"/somewhere/{HQ_PID}.sock")
+
+    def test_a_claude_run_by_node_is_not_named_so_its_start_is_not_recorded(self):
+        rows = {"300": "200 /bin/sh -c athena hook", "200": f"1 node /opt/homebrew/bin/claude --name {config.hq_name()}"}
+        with mock.patch.object(hooks.os, "getppid", return_value=300), \
+                mock.patch.object(agents, "_ps_lines", side_effect=lambda *a: [rows[a[-1]]] if a[-1] in rows else []):
+            self.assertIsNone(hooks._claude_above(), "fails closed: athena types to such an HQ, as before inbox delivery")
+
+    def test_the_claude_above_a_hook_is_found_through_its_shell(self):
+        rows = {"300": "200 /bin/sh -c athena hook", "200": f"1 claude --name {config.hq_name()}"}
+        with mock.patch.object(hooks.os, "getppid", return_value=300), \
+                mock.patch.object(agents, "_ps_lines", side_effect=lambda *a: [rows[a[-1]]] if a[-1] in rows else []):
+            self.assertEqual(hooks._claude_above(), 200)
+        with mock.patch.object(hooks.os, "getppid", return_value=300), mock.patch.object(agents, "_ps_lines", return_value=[]):
+            self.assertIsNone(hooks._claude_above(), "ps can't say: no Claude")

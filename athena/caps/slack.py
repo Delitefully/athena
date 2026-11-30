@@ -1,7 +1,8 @@
 """The Slack doorbell: rings `slack-new <id> <n>` when the human's DMs or configured channels have new messages, and
 `slack-new <id> <n> [dm] thread <ts>` for new replies in a thread of a DM, or of a channel's thread the human started or replied
-in. It reads each message's author and time; its text only to test, in memory, whether it addresses Claude or athena
-(`_addressed`), keeping nothing of it but that yes or no. The token only ever goes in an Authorization header of read methods.
+in, #open-prs's (config open_prs_channel) included, though its own posts never ring. It reads each message's author and time; its
+text only to test, in memory, whether it addresses Claude or athena (`_addressed`), keeping nothing of it but that yes or no. The
+token only ever goes in an Authorization header of read methods.
 
 State is in its own slack-rex.json: the old athena's slack.json has its own shape and stays untouched.
 """
@@ -149,10 +150,8 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
                 continue
             counted.append((float(message.get("ts")), _addressed(message, claude_user)))
         seen[conversation] = newest
-        threads, limited = [], False
-        if not (conversation == open_prs and conversation not in channels):
-            parents = [m for m in messages if float(m.get("ts") or 0) >= now - THREAD_LOOKBACK]
-            threads, limited = _threads(client, state, conversation, dm, parents, oldest, me, allow_bots, now, app_posts, claude_user)
+        parents = [m for m in messages if float(m.get("ts") or 0) >= now - THREAD_LOOKBACK]  # #open-prs's too: the human's threads ring
+        threads, limited = _threads(client, state, conversation, dm, parents, oldest, me, allow_bots, now, app_posts, claude_user)
         stop = False
         if counted and not limited:
             read, stop = _last_read(client, state, conversation)
@@ -160,7 +159,8 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
                 read = None  # the human's app post this pass may have moved it past what they never saw: ring as before
             counted = [(ts, to_hq) for ts, to_hq in counted if read is None or ts > read or to_hq]  # addressed rings, read or not
         count = len(counted)
-        if pages > 1 and threads:  # a catch-up of more than a page rings one line, its threads' replies in its count
+        threads_only = conversation == open_prs and conversation not in channels  # its own posts never ring, so nor does a catch-up line
+        if pages > 1 and threads and not threads_only:  # a catch-up of more than a page rings one line, its threads' replies in its count
             count += sum(replies for _, replies in threads)
             threads = []
         active = bool(dm and active_minutes and now - float(last_mine.get(conversation) or 0) < active_minutes * 60)

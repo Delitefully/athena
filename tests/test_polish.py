@@ -554,13 +554,13 @@ class Inbox(Case):
 
     def _held_log(self) -> list:
         log = store.path("logs", "watch-suppressed.log")
-        return [line for line in (log.read_text().splitlines() if log.exists() else []) if line.endswith("(HQ busy, held)")]
+        return [line for line in (log.read_text().splitlines() if log.exists() else []) if " (held" in line]
 
     def test_a_line_held_while_hq_is_busy_is_logged_once(self):
         self.assertEqual(self._loop([watch.Line("w1 report DONE", "wake")], "working"), [])
         self.assertEqual(self._loop([], "working"), [])
         self.assertEqual(len(self._held_log()), 1)
-        self.assertIn("w1 report DONE (HQ busy, held)", self._held_log()[0])
+        self.assertIn("w1 report DONE (held: not_idle: HQ is working", self._held_log()[0])
         self.assertEqual(watch.read_inbox(), [], "an ordinary held line waits for the wake")
         typed = self._loop([], "idle")
         self.assertEqual(len(typed), 1)
@@ -578,6 +578,19 @@ class Inbox(Case):
         self.assertIn(dm, typed[0])
         self.assertEqual(watch.read_inbox(), [channel])
         self.assertEqual(store.read_json(store.path("run", "watch-state.json"))["inboxed"], [])
+
+    def test_lines_held_over_several_loops_go_in_one_wake_once_hq_is_free_each_once_and_replies_summed(self):
+        """Two replies in one DM thread, held while HQ could not be reached, read as one reply when the wake sent them both as one."""
+        dm = "slack-new D0TEST0001 1 dm thread 1700000000.166879"
+        self._loop([watch.Line(dm, "wake"), watch.Line("w1 report DONE", "wake")], "working")
+        self._loop([watch.Line(dm, "wake"), watch.Line("w1 report DONE", "wake"), watch.Line("slack-new C0123456 2", "wake")], "working")
+        self.assertEqual(len(store.read_json(store.path("run", "watch-state.json"))["held"]), 5, "nothing held is dropped")
+        typed = self._loop([], "idle")
+        self.assertEqual(len(typed), 1)
+        self.assertRegex(typed[0], r"^athena watch \d\d:\d\d: slack-new D0TEST0001 2 dm thread 1700000000\.166879 · "
+                                   r"slack-new C0123456 2 · w1 report DONE$")
+        self.assertEqual(store.read_json(store.path("run", "watch-state.json"))["held"], [])
+        self.assertEqual(self._loop([], "idle"), [], "and told once")
 
     def test_the_command_prints_them_with_a_word_on_what_they_are(self):
         store.append_line(store.path("run", "inbox.jsonl"), {"ts": 1, "line": "w report DONE"})

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from athena.kernel import agents, bus, caps, config, store
+from athena.kernel import agents, bus, caps, config, inbox, store
 
 SUMMARY = "claude code hook events and the report gate (internal)"
 SUMMARY_LIMIT = 300
@@ -334,20 +334,44 @@ def _background(kind, event, prev, state) -> int:
 
 def _log_error(text):
     try:
-        with open(store.path("logs", "hook-errors.log"), "a") as f:
+        with open(store.ensure("logs") / "hook-errors.log", "a") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
     except OSError:
         pass
 
 
+def _claude_above(depth=6):
+    """The pid of the nearest Claude among this hook's ancestors (Claude Code may run it through a shell), or None. A Claude run as
+    `node …/claude` (an npm install) is not named by agents._is_claude: its start is not recorded, and athena types to it, as before
+    inbox delivery."""
+    pid = os.getppid()
+    for _ in range(depth):
+        if pid <= 1:
+            return None
+        found = next(iter(agents._ps_lines("-o", "ppid=,command=", "-p", str(pid))), "").split(None, 1)
+        if len(found) < 2 or not found[0].isdigit():
+            return None
+        if agents._is_claude(found[1]):
+            return pid
+        pid = int(found[0])
+    return None
+
+
 def _hq_event(event, env):
     """SessionStart keeps HQ's inbox with the pid of the Claude it belongs to (kernel/inbox.py): each start writes its own, so a
-    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last."""
+    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last. Only HQ's own Claude's start
+    counts: another Claude started with HQ's role (one HQ runs, which inherits its environment) is not HQ, and the nearest Claude
+    above its hook, or its socket, says so."""
     kind = event.get("hook_event_name")
     if kind == "SessionStart" and event.get("session_id"):
+        pid, given = agents.read_pid(config.hq_name()), env.get("CLAUDE_CODE_MESSAGING_SOCKET")
+        above = _claude_above()
+        if not pid or above != pid or given and not inbox.owned_by(given, pid):  # no pid file: nobody can say it is HQ's
+            _log_error(f"SessionStart with HQ's role from another Claude (pid {above}, socket {given}; HQ is pid {pid}): not recorded")
+            return
         started = {"source": event.get("source"), "session_id": event["session_id"], "ts": time.time()}
-        if env.get("CLAUDE_CODE_MESSAGING_SOCKET"):
-            started.update(messaging_socket=env["CLAUDE_CODE_MESSAGING_SOCKET"], pid=agents.read_pid(config.hq_name()))
+        if given:
+            started.update(messaging_socket=given, pid=pid)
         store.write_json(store.path("hq-start.json"), started)
     elif kind == "UserPromptSubmit":
         items = caps.get("items")

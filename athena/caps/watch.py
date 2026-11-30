@@ -507,7 +507,7 @@ RING = re.compile(r"^(dash-queue \d+$|slack-new )")
 def wake_text(lines, at=None) -> str:
     """One prompt for a batch, as the old athena's mod wrote it: `athena watch HH:MM:` then the events, rings first and never cut, the rest
     up to WAKE_LINES with `+N more (athena status)`. On one line, joined by ` · `, as typing a newline would submit it halfway."""
-    texts = list(dict.fromkeys(allow_line(line.text) or HELD for line in lines))
+    texts = list(dict.fromkeys(_summed([allow_line(line.text) or HELD for line in lines])))
     rings = [t for t in texts if RING.match(t)]
     others = [t for t in texts if not RING.match(t)]
     kept = others[:max(WAKE_LINES - len(rings), 0)]
@@ -520,13 +520,29 @@ def wake_text(lines, at=None) -> str:
 _DM = re.compile(f"^{_SLACK}$")
 
 
-def hold(lines) -> list:
-    """Lines a wake could not be sent for, held from this loop on: each is logged once as held, and a DM's or group DM's `slack-new`
-    is urgent, so it goes into athena's own inbox (run/inbox.jsonl, read by `watch --inbox`) at once, for HQ to see mid-turn. Returns the texts put in the inbox, which the wake that
-    types them later leaves out of it."""
+def _summed(texts) -> list:
+    """The same conversation's (or thread's) `slack-new` lines, held over several loops, as one where the first stood, its counts
+    summed: each counted replies of its own, and two alike would otherwise read as one."""
+    counts, out = {}, []
+    for text in texts:
+        found = _DM.match(text)
+        if not found:
+            out.append(text)
+            continue
+        key = (found[1], found[3] or "", found[4] or "")
+        if key not in counts:
+            out.append(key)
+        counts[key] = counts.get(key, 0) + int(found[2])
+    return [f"slack-new {t[0]} {counts[t]}{t[1]}{t[2]}" if isinstance(t, tuple) else t for t in out]
+
+
+def hold(lines, why="") -> list:
+    """Lines a wake could not be sent for, held from this loop on: each is logged once as held, with why HQ wasn't reached, and a DM's
+    or group DM's `slack-new` is urgent, so it goes into athena's own inbox (run/inbox.jsonl, read by `watch --inbox`) at once, for HQ
+    to see mid-turn. Returns the texts put in the inbox, which the wake that types them later leaves out of it."""
     inboxed = []
     for line in lines:
-        suppress(line.text, "HQ busy, held")
+        suppress(line.text, f"held: {why}" if why else "held")
         found = _DM.match(line.text)
         if found and found[3]:
             try:
@@ -537,18 +553,24 @@ def hold(lines) -> list:
     return inboxed
 
 
+missed = ""  # why the last wake_hq that failed did not reach HQ: what a held line is logged with
+
+
 def wake_hq(ctx, lines, wait_box=0.0, inboxed=()) -> bool:
     """One message to HQ's cross-session inbox (kernel/inbox.py), a collapsed line that never touches its input box, mid-turn too;
     typed only when that inbox can't be reached, and then only while HQ is idle with an empty box. False keeps the lines for next
     time. The lines were rebuilt from the allowlist (`safe`) where they were made, as the old athena's mod rebuilt them. A line
     `hold` already put in athena's own inbox (run/inbox.jsonl) is sent but not put there again."""
+    global missed
     hq = store.read_dict(store.path("hq.json"))
     if not hq.get("block"):
+        missed = "no HQ on record"
         return False
     record = {**hq, "name": config.hq_name()}
     try:
         inbox.deliver(ctx.backend, record, wake_text(lines), SENDER, wait_box=wait_box)
-    except Exception:
+    except Exception as exc:
+        missed = str(exc) or type(exc).__name__
         return False
     inboxed = list(inboxed)
     for line in lines:
@@ -703,7 +725,7 @@ def _loop(ctx, args):
                 if held and wake_hq(ctx, held, inboxed=inboxed):
                     held, inboxed = [], []
                 elif new:
-                    inboxed += hold(new)
+                    inboxed += hold(new, missed)
             prev = cur
             _remember(store.path("run", "watch-state.json"), {
                 "offset": offset, "told": dedupe.told, "snapshot": cur, "beat": time.time(), "pid": os.getpid(),

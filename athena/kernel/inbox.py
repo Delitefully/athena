@@ -12,6 +12,7 @@ import json
 import os
 import re
 import socket
+import stat
 import time
 import uuid
 
@@ -40,8 +41,16 @@ def encode(text, sender) -> bytes:
     return (json.dumps(frame, ensure_ascii=False) + "\n").encode()
 
 
+def owned_by(path, pid) -> bool:
+    """Whether a messaging socket is the one of the Claude at `pid`: Claude Code names its socket after its own pid, <pid>.sock."""
+    stem = os.path.basename(str(path)).rsplit(".sock", 1)[0]
+    return bool(pid) and (stem == str(pid) or stem.startswith(f"{pid}-"))
+
+
 def socket_of(name) -> str:
-    """HQ's inbox, as its SessionStart hook recorded it, if that hook ran in the Claude now running under `name`."""
+    """HQ's inbox, as its SessionStart hook recorded it, if that hook ran in the Claude now running under `name`. A record holding
+    another Claude's socket under HQ's pid (an older hook wrote whichever Claude started with HQ's role) still finds HQ's own,
+    <pid>.sock beside it, when that is there."""
     start = store.read_dict(store.path("hq-start.json"))
     path = start.get("messaging_socket")
     if not path:
@@ -49,15 +58,61 @@ def socket_of(name) -> str:
     pid = agents.read_pid(name)
     if not pid or start.get("pid") != pid:
         raise Unreachable(f"the inbox on record is an earlier HQ's (pid {start.get('pid')}), not the running one's ({pid})")
-    stem = os.path.basename(path).rsplit(".sock", 1)[0]
-    if stem != str(pid) and not stem.startswith(f"{pid}-"):  # Claude Code names its socket after its own pid: <pid>.sock
-        raise Unreachable(f"the inbox on record ({path}) isn't the socket of HQ's Claude (pid {pid})")
+    if not owned_by(path, pid):
+        beside = os.path.join(os.path.dirname(path), f"{pid}.sock")
+        if not os.path.exists(beside):
+            raise Unreachable(f"the inbox on record ({path}) isn't the socket of HQ's Claude (pid {pid})")
+        path = beside
     try:  # a dead HQ's pid can be reused, and Claude Code names its socket after the pid: only HQ's own running Claude counts
         if not agents.stat_of(name):
             raise Unreachable(f"HQ's Claude (pid {pid}) isn't running")
     except agents.Unknown as exc:
         raise Unreachable(f"nobody can say HQ's Claude runs ({exc})")
-    return path
+    return _parked(pid, path)
+
+
+def _parked(pid, path) -> str:
+    """HQ's inbox once its conversation was moved out of its pane's Claude into a background job: the pane's Claude still answers
+    on its own socket, but nothing said there reaches the conversation. Claude Code's session file for the pane's pid names the job
+    (`parkedJobId`), and the job's own session file, <pid>.json under the background Claude's pid, holds its inbox. `path` (the
+    pane's own) when nothing was parked, and when no Claude runs the job any more: a session file can outlive its job, and a
+    conversation that came back to the pane is reached there; one that didn't is reached nowhere, whichever socket is tried."""
+    sessions = agents.claude_dir() / "sessions"
+    job = store.read_dict(sessions / f"{pid}.json").get("parkedJobId")
+    if not job:
+        return path
+    found = []
+    for entry in sessions.glob("*.json"):
+        record = store.read_dict(entry)
+        owner, there = record.get("pid"), record.get("messagingSocketPath")
+        if record.get("jobId") != job or not isinstance(owner, int) or entry.stem != str(owner) or not isinstance(there, str):
+            continue
+        if owned_by(there, owner) and _socket_beside(there, path):
+            try:
+                found.append((entry.stat().st_mtime, owner, there))
+            except OSError:
+                continue
+    try:  # a pid is reused: only a Claude still running as a background job counts
+        running = agents._ps([owner for _, owner, _ in found]) if found else {}
+    except agents.Unknown as exc:
+        raise Unreachable(f"nobody can say HQ's background job {job} runs ({exc})")
+    live = [(mtime, there) for mtime, owner, there in found if owner in running and _is_job(running[owner][1])]
+    return max(live)[1] if live else path  # the newest, should a job's Claude have been replaced and its old file stayed
+
+
+def _socket_beside(there, path) -> bool:
+    """Whether `there` is a Unix socket of this user's, in the folder Claude Code keeps HQ's own in: a session file is only read."""
+    try:
+        st = os.lstat(there)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid() and os.path.dirname(there) == os.path.dirname(str(path))
+
+
+def _is_job(command) -> bool:
+    """A Claude running a background job: `claude bg-spare --bg-spare <claim socket>` once claimed, as Claude Code 2.1 starts it."""
+    words = (command or "").split()
+    return "--bg-spare" in words or "--bg" in words or words[1:2] in (["bg"], ["bg-spare"])
 
 
 def _connect(path) -> socket.socket:
@@ -103,14 +158,14 @@ def deliver(backend, record, text, sender, wait_box=0.0, settle=0.0) -> str:
     try:
         post(_settled_socket(record["name"], settle), text, sender)
         return "inbox"
-    except Unreachable:
-        pass
+    except Unreachable as exc:
+        why = str(exc)
     try:
         now = agents.state(backend, record)
     except BackendError as exc:  # nothing typed yet: as agents.send says it, so a caller waits rather than reads it as sent
-        raise agents.Refused("unknown", str(exc))
+        raise agents.Refused("unknown", f"{exc}, and its inbox can't be reached: {why}")
     if now["state"] not in agents.READY:
-        raise agents.Refused("not_idle", f"HQ is {now['state']}, and its inbox can't be reached")
+        raise agents.Refused("not_idle", f"HQ is {now['state']}, and its inbox can't be reached: {why}")
     agents.send(backend, record, text, wait_box=wait_box)
     return "typed"
 
