@@ -12,6 +12,7 @@ import json
 import os
 import re
 import socket
+import stat
 import time
 import uuid
 
@@ -73,23 +74,45 @@ def socket_of(name) -> str:
 def _parked(pid, path) -> str:
     """HQ's inbox once its conversation was moved out of its pane's Claude into a background job: the pane's Claude still answers
     on its own socket, but nothing said there reaches the conversation. Claude Code's session file for the pane's pid names the job
-    (`parkedJobId`), and the job's own session file, under the background Claude's pid, holds its inbox. `path` when nothing was
-    parked."""
+    (`parkedJobId`), and the job's own session file, <pid>.json under the background Claude's pid, holds its inbox. `path` (the
+    pane's own) when nothing was parked, and when no Claude runs the job any more: a session file can outlive its job, and a
+    conversation that came back to the pane is reached there; one that didn't is reached nowhere, whichever socket is tried."""
     sessions = agents.claude_dir() / "sessions"
     job = store.read_dict(sessions / f"{pid}.json").get("parkedJobId")
     if not job:
         return path
-    for entry in sorted(sessions.glob("*.json")):
-        found = store.read_dict(entry)
-        there, owner = found.get("messagingSocketPath"), found.get("pid")
-        if found.get("jobId") != job or not isinstance(owner, int) or not there or not owned_by(there, owner):
+    found = []
+    for entry in sessions.glob("*.json"):
+        record = store.read_dict(entry)
+        owner, there = record.get("pid"), record.get("messagingSocketPath")
+        if record.get("jobId") != job or not isinstance(owner, int) or entry.stem != str(owner) or not isinstance(there, str):
             continue
-        try:  # a pid is reused, and a session file outlives its Claude: only the job's Claude still running counts
-            if agents._ps([owner]):
-                return there
-        except agents.Unknown as exc:
-            raise Unreachable(f"nobody can say HQ's background job {job} runs ({exc})")
-    raise Unreachable(f"HQ's conversation was moved to background job {job}, which isn't running")
+        if owned_by(there, owner) and _socket_beside(there, path):
+            try:
+                found.append((entry.stat().st_mtime, owner, there))
+            except OSError:
+                continue
+    try:  # a pid is reused: only a Claude still running as a background job counts
+        running = agents._ps([owner for _, owner, _ in found]) if found else {}
+    except agents.Unknown as exc:
+        raise Unreachable(f"nobody can say HQ's background job {job} runs ({exc})")
+    live = [(mtime, there) for mtime, owner, there in found if owner in running and _is_job(running[owner][1])]
+    return max(live)[1] if live else path  # the newest, should a job's Claude have been replaced and its old file stayed
+
+
+def _socket_beside(there, path) -> bool:
+    """Whether `there` is a Unix socket of this user's, in the folder Claude Code keeps HQ's own in: a session file is only read."""
+    try:
+        st = os.lstat(there)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid() and os.path.dirname(there) == os.path.dirname(str(path))
+
+
+def _is_job(command) -> bool:
+    """A Claude running a background job: `claude bg-spare --bg-spare <claim socket>` once claimed, as Claude Code 2.1 starts it."""
+    words = (command or "").split()
+    return "--bg-spare" in words or "--bg" in words or words[1:2] in (["bg"], ["bg-spare"])
 
 
 def _connect(path) -> socket.socket:

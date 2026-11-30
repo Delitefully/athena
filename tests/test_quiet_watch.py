@@ -1,6 +1,7 @@
 """QUIET-WATCH: what athena says to HQ (the watch's wakes, doctor's rotation ask, HQ's routine, the rotated HQ's first prompt and
 revive's routine) goes to HQ's cross-session inbox, a collapsed line, and is typed only when that inbox can't be reached."""
 import json
+import os
 import re
 import socket
 import tempfile
@@ -219,43 +220,97 @@ class Delivery(Case):
         self.assertEqual(self.keystrokes(), [])
         self.assertEqual(inbox.check(config.hq_name()).short, "inbox")
 
-    def park(self, job_pid, job_socket, job="71f7e414", running=True):
-        """HQ's conversation parked into a Claude background job: Claude Code's session file for HQ's pid names the job, and the
-        job's own session file, under the background Claude's pid, holds its inbox."""
+    JOB = "71f7e414"
+    BG = "claude bg-spare --bg-spare /tmp/cc-daemon/spare/a.claim.sock"
+
+    def park(self, files, running, pane=None):
+        """HQ's conversation parked into a Claude background job: Claude Code's session file for HQ's pid names the job (`pane`
+        replaces it), and each of `files`, {file name: record}, is another session's. `running` is {pid: command} for ps."""
         home = Path(tempfile.mkdtemp(prefix="claude", dir=self.tmp))
-        store.write_json(home / "sessions" / f"{HQ_PID}.json", {"pid": HQ_PID, "kind": "interactive", "name": "athena",
-                                                                 "messagingSocketPath": f"/somewhere/{HQ_PID}.sock", "parkedJobId": job})
-        store.write_json(home / "sessions" / f"{job_pid}.json", {"pid": job_pid, "kind": "bg", "name": "athena", "jobId": job,
-                                                                 "messagingSocketPath": job_socket})
+        sessions = home / "sessions"
+        sessions.mkdir()
+        (sessions / f"{HQ_PID}.json").write_text(pane if pane is not None else json.dumps(
+            {"pid": HQ_PID, "kind": "interactive", "name": "athena", "parkedJobId": self.JOB}))
+        for when, (name, record) in enumerate(files.items()):
+            target = sessions / name
+            target.write_text(record if isinstance(record, str) else json.dumps(record))
+            os.utime(target, (1_700_000_000 + when, 1_700_000_000 + when))  # later in `files` is newer
         for patch in (mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(home)}),
-                      mock.patch.object(agents, "_ps", return_value={job_pid: ("S", "claude bg-spare --bg-spare x")} if running else {})):
+                      mock.patch.object(agents, "_ps", side_effect=lambda pids: {p: ("S", running[p]) for p in pids if p in running})):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def job_file(self, box, pid=None):
+        pid = pid or int(Path(box.path).stem)
+        return {"pid": pid, "kind": "bg", "name": "athena", "jobId": self.JOB, "messagingSocketPath": box.path}
+
+    def pane_and_job(self, pid=HQ_PID + 9):
+        """HQ's own socket and a job's, in the one folder Claude Code keeps sessions' sockets in."""
+        hqs = self.stand_in()
+        job = StandIn(Path(hqs.path).parent, pid)
+        self.addCleanup(job.close)
+        self.record_inbox(hqs.path)
+        return hqs, job
+
+    def wake_reaches(self, box, others):
+        self.assertTrue(watch.wake_hq(caps.CTX, [watch.Line("slack-new D0123456 1 dm thread 500.0", "wake")]))
+        self.wait_for(box)
+        self.assertEqual(len(box.lines), 1)
+        self.assertIn("slack-new D0123456 1 dm thread 500.0", box.bodies()[0][1])
+        self.assertEqual([other.lines for other in others], [[] for _ in others])
+        self.assertEqual(self.keystrokes(), [])
+        self.assertEqual(inbox.check(config.hq_name()).detail.split(":")[0], f"to HQ's inbox at {box.path}")
 
     def test_a_conversation_parked_in_a_background_job_takes_the_wake_at_the_jobs_inbox(self):
         """HQ's conversation was moved from its pane's Claude into a background job: the pane's own socket still answered, so every
         wake went there and was lost, while the conversation listened on the job's."""
-        hqs, job = self.stand_in(), self.stand_in(HQ_PID + 9)
-        self.record_inbox(hqs.path)
-        self.park(HQ_PID + 9, job.path)
-        self.assertTrue(watch.wake_hq(caps.CTX, [watch.Line("slack-new D0123456 1 dm thread 500.0", "wake")]))
-        self.wait_for(job)
-        self.assertEqual(len(job.lines), 1)
-        self.assertIn("slack-new D0123456 1 dm thread 500.0", job.bodies()[0][1])
-        self.assertEqual(hqs.lines, [])
-        self.assertEqual(self.keystrokes(), [])
-        self.assertEqual(inbox.check(config.hq_name()).detail.split(":")[0], f"to HQ's inbox at {job.path}")
+        hqs, job = self.pane_and_job()
+        self.park({f"{HQ_PID + 9}.json": self.job_file(job)}, {HQ_PID + 9: self.BG})
+        self.wake_reaches(job, [hqs])
 
-    def test_a_parked_job_no_longer_running_is_not_reached_and_its_pane_is_not_either(self):
-        hqs, job = self.stand_in(), self.stand_in(HQ_PID + 9)
+    def test_a_stale_file_of_the_same_job_ahead_of_the_live_one_is_passed_over(self):
+        """Ahead by name ('100.json' sorts before '99.json') and older: a job whose Claude was replaced, or whose pid is gone."""
+        hqs, live = self.pane_and_job(99)
+        gone, older = StandIn(Path(hqs.path).parent, 100), StandIn(Path(hqs.path).parent, 1000)
+        self.addCleanup(gone.close), self.addCleanup(older.close)
+        self.park({"1000.json": self.job_file(older), "99.json": self.job_file(live), "100.json": self.job_file(gone)},
+                  {99: self.BG, 1000: self.BG})
+        self.wake_reaches(live, [hqs, gone, older])
+
+    def test_a_reused_pid_or_a_file_not_named_after_its_pid_is_not_the_job(self):
+        hqs, job = self.pane_and_job()
+        other = StandIn(Path(hqs.path).parent, HQ_PID + 11)
+        self.addCleanup(other.close)
+        self.park({f"{HQ_PID + 9}.json": self.job_file(job), "renamed.json": self.job_file(other)},
+                  {HQ_PID + 9: "claude --name someone-else", HQ_PID + 11: self.BG})
+        self.wake_reaches(hqs, [job, other])
+
+    def test_a_socket_outside_hqs_socket_folder_or_not_a_socket_is_not_used(self):
+        hqs = self.stand_in()
         self.record_inbox(hqs.path)
-        self.park(HQ_PID + 9, job.path, running=False)
-        check = inbox.check(config.hq_name())
-        self.assertEqual(check.short, "typing")
-        self.assertIn("HQ's conversation was moved to background job 71f7e414", check.detail)
-        with mock.patch.object(agents, "state", return_value={"state": "starting"}):
-            self.assertFalse(watch.wake_hq(caps.CTX, [watch.Line("w1 report DONE", "wake")]))
-        self.assertEqual((hqs.lines, job.lines), ([], []))
+        elsewhere = self.stand_in(HQ_PID + 9)
+        plain = Path(hqs.path).with_name(f"{HQ_PID + 11}.sock")
+        plain.write_text("")
+        self.park({f"{HQ_PID + 9}.json": self.job_file(elsewhere),
+                   f"{HQ_PID + 11}.json": {**self.job_file(elsewhere, HQ_PID + 11), "messagingSocketPath": str(plain)}},
+                  {HQ_PID + 9: self.BG, HQ_PID + 11: self.BG})
+        self.wake_reaches(hqs, [elsewhere])
+
+    def test_a_job_gone_while_its_pane_still_names_it_falls_back_to_the_panes_own_inbox(self):
+        """A conversation brought back to the pane, its session file not yet rewritten: the pane's socket is tried, not typing."""
+        hqs, job = self.pane_and_job()
+        self.park({f"{HQ_PID + 9}.json": self.job_file(job)}, {})
+        self.wake_reaches(hqs, [job])
+
+    def test_a_pane_that_parked_nothing_or_whose_files_are_garbled_keeps_its_own_inbox(self):
+        for pane, files in ((json.dumps({"pid": HQ_PID, "kind": "interactive"}), {}),
+                            ("{not json", {}),
+                            (None, {"9.json": "{not json", "8.json": "[1, 2]"})):
+            with self.subTest(pane=pane, files=files):
+                hqs = self.stand_in()
+                self.record_inbox(hqs.path)
+                self.park(files, {}, pane=pane)
+                self.wake_reaches(hqs, [])
 
     def test_a_held_line_says_why_hq_was_not_reached_not_that_it_was_busy(self):
         self.record_inbox(str(Path(tempfile.mkdtemp(prefix="q", dir=SANDBOX["SOCKETS"])) / f"{HQ_PID + 7}.sock"))
