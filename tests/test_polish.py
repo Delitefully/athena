@@ -581,13 +581,13 @@ class Inbox(Case):
 
     def test_lines_held_over_several_loops_go_in_one_wake_once_hq_is_free_each_once_and_replies_summed(self):
         """Two replies in one DM thread, held while HQ could not be reached, read as one reply when the wake sent them both as one."""
-        dm = "slack-new D0CEPR8CFN3 1 dm thread 1794799536.166879"
+        dm = "slack-new D0TEST0001 1 dm thread 1700000000.166879"
         self._loop([watch.Line(dm, "wake"), watch.Line("w1 report DONE", "wake")], "working")
         self._loop([watch.Line(dm, "wake"), watch.Line("w1 report DONE", "wake"), watch.Line("slack-new C0123456 2", "wake")], "working")
         self.assertEqual(len(store.read_json(store.path("run", "watch-state.json"))["held"]), 5, "nothing held is dropped")
         typed = self._loop([], "idle")
         self.assertEqual(len(typed), 1)
-        self.assertRegex(typed[0], r"^athena watch \d\d:\d\d: slack-new D0CEPR8CFN3 2 dm thread 1794799536\.166879 · "
+        self.assertRegex(typed[0], r"^athena watch \d\d:\d\d: slack-new D0TEST0001 2 dm thread 1700000000\.166879 · "
                                    r"slack-new C0123456 2 · w1 report DONE$")
         self.assertEqual(store.read_json(store.path("run", "watch-state.json"))["held"], [])
         self.assertEqual(self._loop([], "idle"), [], "and told once")
