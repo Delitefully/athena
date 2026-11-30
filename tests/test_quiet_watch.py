@@ -205,6 +205,29 @@ class Delivery(Case):
         self.assertEqual(len(fake._load()["typed"]), 1)
         self.assertIn(f"isn't the socket of HQ's Claude (pid {HQ_PID})", inbox.check(config.hq_name()).detail)
 
+    def test_with_another_claudes_socket_on_record_hqs_own_beside_it_still_takes_the_wake(self):
+        """A Claude HQ ran overwrote HQ's record with its own socket under HQ's pid: every wake fell back to typing, which an HQ whose
+        state Rex could not say ('starting') refused, and the watch held each line as if HQ were busy, for days."""
+        hqs = self.stand_in()
+        other = str(Path(hqs.path).with_name(f"{HQ_PID + 7}.sock"))
+        self.record_inbox(other)
+        with mock.patch.object(agents, "state", return_value={"state": "starting"}):
+            self.assertTrue(watch.wake_hq(caps.CTX, [watch.Line("slack-new D0123456 1 dm thread 500.0", "wake")]))
+        self.wait_for(hqs)
+        self.assertEqual(len(hqs.lines), 1)
+        self.assertIn("slack-new D0123456 1 dm thread 500.0", hqs.bodies()[0][1])
+        self.assertEqual(self.keystrokes(), [])
+        self.assertEqual(inbox.check(config.hq_name()).short, "inbox")
+
+    def test_a_held_line_says_why_hq_was_not_reached_not_that_it_was_busy(self):
+        self.record_inbox(str(Path(tempfile.mkdtemp(prefix="q", dir=SANDBOX["SOCKETS"])) / f"{HQ_PID + 7}.sock"))
+        with mock.patch.object(watch, "step", return_value=({}, 0, [watch.Line("w1 report DONE", "wake")])), \
+                mock.patch.object(agents, "state", return_value={"state": "starting"}):
+            watch.run(mock.Mock(once=True, tagged=True, wake=True, interval=0))
+        log = store.path("logs", "watch-suppressed.log").read_text()
+        self.assertIn("w1 report DONE (held: not_idle: HQ is starting, and its inbox can't be reached: the inbox on record", log)
+        self.assertNotIn("HQ busy", log)
+
     # doctor
 
     def test_doctor_says_which_route_is_in_use(self):
@@ -329,9 +352,19 @@ class Delivery(Case):
     # the hook
 
     def test_hqs_session_start_hook_records_its_inbox_and_its_claudes_pid(self):
-        env = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": "/somewhere/123.sock"}
+        env = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"}
         hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"}), env)
         start = store.read_dict(store.path("hq-start.json"))
-        self.assertEqual((start["session_id"], start["messaging_socket"], start["pid"]), ("s1", "/somewhere/123.sock", HQ_PID))
+        self.assertEqual((start["session_id"], start["messaging_socket"], start["pid"]), ("s1", f"/somewhere/{HQ_PID}.sock", HQ_PID))
         hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "compact"}), {"ATHENA_ROLE": "hq"})
         self.assertNotIn("messaging_socket", store.read_dict(store.path("hq-start.json")), "a start without one forgets the old")
+
+    def test_another_claude_started_with_hqs_role_leaves_hqs_inbox_on_record(self):
+        """A Claude HQ runs inherits ATHENA_ROLE=hq, and its SessionStart once wrote its own socket under HQ's pid."""
+        env = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"}
+        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"}), env)
+        child = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID + 7}.sock"}
+        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"}), child)
+        start = store.read_dict(store.path("hq-start.json"))
+        self.assertEqual((start["messaging_socket"], start["pid"]), (f"/somewhere/{HQ_PID}.sock", HQ_PID))
+        self.assertIn(f"/somewhere/{HQ_PID + 7}.sock", store.path("logs", "hook-errors.log").read_text())

@@ -6,6 +6,12 @@
   sets it on a live worker. Such a worker's DONE needs no PR (VERIFY must still pass at its HEAD), and its row shows as
   `finished, not retired yet` under Done. The gate no longer looks for "no PR" in the brief, so a worker already running on such
   a brief needs the `amend` once. `athena brief check` and `athena spawn` refuse a brief that forbids a PR without the flag.
+- **Slack doorbell reaches HQ again.** A Claude that HQ ran inherits HQ's role, and its SessionStart wrote its own socket into
+  HQ's inbox record. From then on every wake fell back to typing, which HQ refused whenever Rex could not say its state, so the
+  watch held every line, logged as `HQ busy`, and none of them went out. Now that start is not recorded, a record it already wrote
+  still finds HQ's own socket beside it, and a held line's log says why HQ was not reached. Held lines go out in one wake once HQ
+  is reached, a thread's held `slack-new` lines summed into one. Replies in threads under the human's #open-prs posts ring too,
+  typed or sent through the Claude app, though that channel is not in `slack_channels`. See `docs/watch.md`.
 
 ## 1.0.3
 
