@@ -219,6 +219,44 @@ class Delivery(Case):
         self.assertEqual(self.keystrokes(), [])
         self.assertEqual(inbox.check(config.hq_name()).short, "inbox")
 
+    def park(self, job_pid, job_socket, job="71f7e414", running=True):
+        """HQ's conversation parked into a Claude background job: Claude Code's session file for HQ's pid names the job, and the
+        job's own session file, under the background Claude's pid, holds its inbox."""
+        home = Path(tempfile.mkdtemp(prefix="claude", dir=self.tmp))
+        store.write_json(home / "sessions" / f"{HQ_PID}.json", {"pid": HQ_PID, "kind": "interactive", "name": "athena",
+                                                                 "messagingSocketPath": f"/somewhere/{HQ_PID}.sock", "parkedJobId": job})
+        store.write_json(home / "sessions" / f"{job_pid}.json", {"pid": job_pid, "kind": "bg", "name": "athena", "jobId": job,
+                                                                 "messagingSocketPath": job_socket})
+        for patch in (mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(home)}),
+                      mock.patch.object(agents, "_ps", return_value={job_pid: ("S", "claude bg-spare --bg-spare x")} if running else {})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_conversation_parked_in_a_background_job_takes_the_wake_at_the_jobs_inbox(self):
+        """HQ's conversation was moved from its pane's Claude into a background job: the pane's own socket still answered, so every
+        wake went there and was lost, while the conversation listened on the job's."""
+        hqs, job = self.stand_in(), self.stand_in(HQ_PID + 9)
+        self.record_inbox(hqs.path)
+        self.park(HQ_PID + 9, job.path)
+        self.assertTrue(watch.wake_hq(caps.CTX, [watch.Line("slack-new D0123456 1 dm thread 500.0", "wake")]))
+        self.wait_for(job)
+        self.assertEqual(len(job.lines), 1)
+        self.assertIn("slack-new D0123456 1 dm thread 500.0", job.bodies()[0][1])
+        self.assertEqual(hqs.lines, [])
+        self.assertEqual(self.keystrokes(), [])
+        self.assertEqual(inbox.check(config.hq_name()).detail.split(":")[0], f"to HQ's inbox at {job.path}")
+
+    def test_a_parked_job_no_longer_running_is_not_reached_and_its_pane_is_not_either(self):
+        hqs, job = self.stand_in(), self.stand_in(HQ_PID + 9)
+        self.record_inbox(hqs.path)
+        self.park(HQ_PID + 9, job.path, running=False)
+        check = inbox.check(config.hq_name())
+        self.assertEqual(check.short, "typing")
+        self.assertIn("HQ's conversation was moved to background job 71f7e414", check.detail)
+        with mock.patch.object(agents, "state", return_value={"state": "starting"}):
+            self.assertFalse(watch.wake_hq(caps.CTX, [watch.Line("w1 report DONE", "wake")]))
+        self.assertEqual((hqs.lines, job.lines), ([], []))
+
     def test_a_held_line_says_why_hq_was_not_reached_not_that_it_was_busy(self):
         self.record_inbox(str(Path(tempfile.mkdtemp(prefix="q", dir=SANDBOX["SOCKETS"])) / f"{HQ_PID + 7}.sock"))
         with mock.patch.object(watch, "step", return_value=({}, 0, [watch.Line("w1 report DONE", "wake")])), \

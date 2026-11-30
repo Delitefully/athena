@@ -110,6 +110,11 @@ prompt (`athena hq`, revive and `athena hq rotate`, from `athena-cli`) go the sa
   names it `<pid>.sock`). A socket an earlier HQ wrote down is never used, nor a dead HQ's socket under a reused pid, nor another
   Claude's that ran HQ's hook. A Claude that HQ runs inherits HQ's role, so a SessionStart counts only when the nearest Claude
   above the hook is HQ's own (and its socket, if any, is named after HQ's pid). A record such a Claude wrote before this fix still finds HQ's own `<pid>.sock` beside it.
+- **A conversation moved to the background.** Claude Code can move HQ's conversation out of its pane's Claude into a background
+  job. The pane's Claude keeps answering on its own socket, but nothing said there reaches the conversation. Claude Code's
+  session file for the pane's pid (`~/.claude/sessions/<pid>.json`) then names the job (`parkedJobId`), and the job's own session
+  file, under the background Claude's pid, holds its inbox: the wake goes there, while that Claude runs. When it doesn't, the
+  inbox can't be reached, and the pane's socket is not used either.
 - **Why HQ takes it.** HQ's own `--settings` set `crossSessionInbound` to `accept`. A sender with no permission mode of its own (athena
   is no Claude session) is delivered, not held for the human's approval.
 - **The fallback.** When the inbox can't be reached (no socket on record, an HQ started before this release, a socket that
