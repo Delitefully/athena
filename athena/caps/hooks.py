@@ -340,19 +340,36 @@ def _log_error(text):
         pass
 
 
+def _claude_above(depth=6):
+    """The pid of the nearest Claude among this hook's ancestors (Claude Code may run it through a shell), or None."""
+    pid = os.getppid()
+    for _ in range(depth):
+        if pid <= 1:
+            return None
+        found = next(iter(agents._ps_lines("-o", "ppid=,command=", "-p", str(pid))), "").split(None, 1)
+        if len(found) < 2 or not found[0].isdigit():
+            return None
+        if agents._is_claude(found[1]):
+            return pid
+        pid = int(found[0])
+    return None
+
+
 def _hq_event(event, env):
     """SessionStart keeps HQ's inbox with the pid of the Claude it belongs to (kernel/inbox.py): each start writes its own, so a
-    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last. Another Claude started with HQ's
-    role (one HQ runs, which inherits its environment) has a socket that isn't HQ's pid's: its start is not HQ's, and is not kept."""
+    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last. Only HQ's own Claude's start
+    counts: another Claude started with HQ's role (one HQ runs, which inherits its environment) is not HQ, and the nearest Claude
+    above its hook, or its socket, says so."""
     kind = event.get("hook_event_name")
     if kind == "SessionStart" and event.get("session_id"):
+        pid, given = agents.read_pid(config.hq_name()), env.get("CLAUDE_CODE_MESSAGING_SOCKET")
+        above = _claude_above()
+        if above != pid or given and not inbox.owned_by(given, pid):
+            _log_error(f"SessionStart with HQ's role from another Claude (pid {above}, socket {given}; HQ is pid {pid}): not recorded")
+            return
         started = {"source": event.get("source"), "session_id": event["session_id"], "ts": time.time()}
-        if env.get("CLAUDE_CODE_MESSAGING_SOCKET"):
-            pid = agents.read_pid(config.hq_name())
-            if not inbox.owned_by(env["CLAUDE_CODE_MESSAGING_SOCKET"], pid):
-                _log_error(f"SessionStart with HQ's role from another Claude ({env['CLAUDE_CODE_MESSAGING_SOCKET']}, HQ is pid {pid}): not recorded")
-                return
-            started.update(messaging_socket=env["CLAUDE_CODE_MESSAGING_SOCKET"], pid=pid)
+        if given:
+            started.update(messaging_socket=given, pid=pid)
         store.write_json(store.path("hq-start.json"), started)
     elif kind == "UserPromptSubmit":
         items = caps.get("items")

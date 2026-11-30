@@ -558,6 +558,11 @@ class SlackThreads(Case):
                               "the human's threads, posted through the Claude app or typed; not a colleague's thread, nor a new post")
         self.assertEqual([slack.ring_line(r) for r in sorted(rings)], ["slack-new C9 1 thread 500.0", "slack-new C9 1 thread 510.0"])
         self.assertEqual(slack.poll(client, state, [], now=1200.0, open_prs="C9"), [], "and once")
+        mine, mine_thread = _thread({"ts": "500.0", "user": "ME", "app_id": "A1", "bot_id": "B1"}, {"ts": "1050.0", "user": "U2"},
+                                    {"ts": "1250.0", "user": "ME"}, {"ts": "1260.0", "user": "U7", "bot_id": "B7"})
+        client = self.Client({"C9": [mine]}, {("C9", "500.0"): mine_thread}, dms=())
+        self.assertEqual(slack.poll(client, state, [], active_minutes=0, now=1300.0, open_prs="C9"), [],
+                         "the human's own reply and a bot's do not ring")
 
     def test_an_open_prs_catch_up_of_more_than_a_page_still_rings_its_threads_not_a_top_level_line(self):
         state = {}

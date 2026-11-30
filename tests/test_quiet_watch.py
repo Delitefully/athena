@@ -351,20 +351,33 @@ class Delivery(Case):
 
     # the hook
 
+    def _start(self, env, above=HQ_PID, source="startup"):
+        """HQ's SessionStart hook, run under the Claude at `above`."""
+        with mock.patch.object(hooks, "_claude_above", return_value=above):
+            hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": source}), {"ATHENA_ROLE": "hq", **env})
+
     def test_hqs_session_start_hook_records_its_inbox_and_its_claudes_pid(self):
-        env = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"}
-        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"}), env)
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"})
         start = store.read_dict(store.path("hq-start.json"))
         self.assertEqual((start["session_id"], start["messaging_socket"], start["pid"]), ("s1", f"/somewhere/{HQ_PID}.sock", HQ_PID))
-        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "compact"}), {"ATHENA_ROLE": "hq"})
+        self._start({}, source="compact")
         self.assertNotIn("messaging_socket", store.read_dict(store.path("hq-start.json")), "a start without one forgets the old")
 
     def test_another_claude_started_with_hqs_role_leaves_hqs_inbox_on_record(self):
         """A Claude HQ runs inherits ATHENA_ROLE=hq, and its SessionStart once wrote its own socket under HQ's pid."""
-        env = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"}
-        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"}), env)
-        child = {"ATHENA_ROLE": "hq", "CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID + 7}.sock"}
-        hooks.main_hook(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"}), child)
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID}.sock"})
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID + 7}.sock"}, above=HQ_PID + 7)
+        self._start({"CLAUDE_CODE_MESSAGING_SOCKET": f"/somewhere/{HQ_PID + 7}.sock"}, above=HQ_PID)  # its socket alone says so too
+        self._start({}, above=HQ_PID + 7)  # one with no messaging of its own would have forgotten HQ's
+        self._start({}, above=None)  # nobody can say which Claude ran it: not HQ's start either
         start = store.read_dict(store.path("hq-start.json"))
         self.assertEqual((start["messaging_socket"], start["pid"]), (f"/somewhere/{HQ_PID}.sock", HQ_PID))
-        self.assertIn(f"/somewhere/{HQ_PID + 7}.sock", store.path("logs", "hook-errors.log").read_text())
+        self.assertEqual(store.path("logs", "hook-errors.log").read_text().count("not recorded"), 4)
+
+    def test_the_claude_above_a_hook_is_found_through_its_shell(self):
+        rows = {"300": "200 /bin/sh -c athena hook", "200": f"1 claude --name {config.hq_name()}"}
+        with mock.patch.object(hooks.os, "getppid", return_value=300), \
+                mock.patch.object(agents, "_ps_lines", side_effect=lambda *a: [rows[a[-1]]] if a[-1] in rows else []):
+            self.assertEqual(hooks._claude_above(), 200)
+        with mock.patch.object(hooks.os, "getppid", return_value=300), mock.patch.object(agents, "_ps_lines", return_value=[]):
+            self.assertIsNone(hooks._claude_above(), "ps can't say: no Claude")
