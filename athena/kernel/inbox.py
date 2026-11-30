@@ -67,7 +67,29 @@ def socket_of(name) -> str:
             raise Unreachable(f"HQ's Claude (pid {pid}) isn't running")
     except agents.Unknown as exc:
         raise Unreachable(f"nobody can say HQ's Claude runs ({exc})")
-    return path
+    return _parked(pid, path)
+
+
+def _parked(pid, path) -> str:
+    """HQ's inbox once its conversation was moved out of its pane's Claude into a background job: the pane's Claude still answers
+    on its own socket, but nothing said there reaches the conversation. Claude Code's session file for the pane's pid names the job
+    (`parkedJobId`), and the job's own session file, under the background Claude's pid, holds its inbox. `path` when nothing was
+    parked."""
+    sessions = agents.claude_dir() / "sessions"
+    job = store.read_dict(sessions / f"{pid}.json").get("parkedJobId")
+    if not job:
+        return path
+    for entry in sorted(sessions.glob("*.json")):
+        found = store.read_dict(entry)
+        there, owner = found.get("messagingSocketPath"), found.get("pid")
+        if found.get("jobId") != job or not isinstance(owner, int) or not there or not owned_by(there, owner):
+            continue
+        try:  # a pid is reused, and a session file outlives its Claude: only the job's Claude still running counts
+            if agents._ps([owner]):
+                return there
+        except agents.Unknown as exc:
+            raise Unreachable(f"nobody can say HQ's background job {job} runs ({exc})")
+    raise Unreachable(f"HQ's conversation was moved to background job {job}, which isn't running")
 
 
 def _connect(path) -> socket.socket:
