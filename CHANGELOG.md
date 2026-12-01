@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.2
 
 - **A hung gh or Slack call no longer stalls the watch.** Each call is bounded on the wall clock (gh 30 s, a Slack call 30 s,
   a Slack pass 60 s), so a battery sleep can't stretch it; past it the call is killed, one line logged, its item skipped for
