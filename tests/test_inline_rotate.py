@@ -183,6 +183,7 @@ class RelayScript(Case):
         """`arm`: the arm's text, as `agents.arm` writes it ("<pid> <epoch>"), or None for no arm."""
         name = "probe"
         log = self.tmp / "runs.log"
+        log.unlink(missing_ok=True)
         script = agents.relay_script(name)
         store.path("run", f"{name}.sh").write_text(f"echo run >> {log}\nexit 7\n")
         if arm is not None:
@@ -219,7 +220,12 @@ class RelayScript(Case):
         self.assertEqual(self.run_relay(f"{os.getpid()} {int(time.time()) - agents.ARM_STALE - 5}\n"), (7, ["run"]))
         self.assertFalse(agents._armed("probe").exists())
 
-    def test_an_arm_that_names_nothing_is_deleted_not_taken(self):
-        for junk in ("", "1 9999999999\n", "x y\n"):
-            self.assertEqual(self.run_relay(junk)[0], 7, repr(junk))
+    def test_an_arm_that_names_nothing_or_comes_from_the_future_is_deleted_not_taken(self):
+        now = int(time.time())
+        for junk in ("", "x y\n", "08\n", "1 9999999999\n", "5 99999999999999999999\n",
+                     f"{os.getpid()} {now + 3600}\n", f"{os.getpid()} 1{now}\n"):
+            self.assertEqual(self.run_relay(junk), (7, ["run"]), repr(junk))
             self.assertFalse(agents._armed("probe").exists(), repr(junk))
+
+    def test_leading_zeros_parse_as_decimal(self):
+        self.assertEqual(self.run_relay(f"0{os.getpid()} 0{int(time.time()) - agents.ARM_FRESH - 60}\n"), (7, ["run", "run"]))

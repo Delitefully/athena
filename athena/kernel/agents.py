@@ -168,9 +168,13 @@ def relay_script(name) -> Path:
     armed = q(_armed(name))
     text = (f"#!/bin/sh\necho $$ > {q(_relay_pid(name))}\nwhile :; do\n\t/bin/sh {q(_run_dir() / f'{name}.sh')}\n\tcode=$?\n"
             f"\towner=0; at=0\n\t[ -f {armed} ] && read owner at < {armed}\n"
+            # digits only, leading zeros dropped (the shell reads 08 as bad octal), then at most 10; anything else is no arm
             f"\tcase \"$owner$at\" in *[!0-9]*|'') owner=0; at=0 ;; esac\n"
-            f"\tage=$(( $(date +%s) - at ))\n"
-            f"\tif [ $age -lt {ARM_FRESH} ] || {{ [ $age -lt {ARM_STALE} ] && [ $owner -gt 1 ] && kill -0 $owner 2>/dev/null; }}; then\n"
+            f"\towner=${{owner#\"${{owner%%[!0]*}}\"}}; owner=${{owner:-0}}; at=${{at#\"${{at%%[!0]*}}\"}}; at=${{at:-0}}\n"
+            f"\tcase \"$owner\" in ???????????*) owner=0 ;; esac\n\tcase \"$at\" in ???????????*) at=0 ;; esac\n"
+            f"\tage=$(( $(date +%s) - at ))\n"  # an arm from the future (a clock stepped back) is stale, never fresh
+            f"\tif [ $age -ge 0 ] && {{ [ $age -lt {ARM_FRESH} ] || {{ [ $age -lt {ARM_STALE} ] && [ $owner -gt 1 ] && "
+            f"kill -0 $owner 2>/dev/null; }}; }}; then\n"
             f"\t\trm {armed} 2>/dev/null || exit $code\n"
             f"\telse\n\t\trm -f {armed}\n\t\texit $code\n\tfi\ndone\n")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
