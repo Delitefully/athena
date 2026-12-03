@@ -138,15 +138,92 @@ def forget_repo_session(space):
     store.write_json(_repo_sessions(), {k: v for k, v in known.items() if v != space})
 
 
-def restart(backend, record, name, cwd, argv, env=None, label=None, agent="claude") -> Place:
+def restart(backend, record, name, cwd, argv, env=None, label=None, agent="claude", relay=False) -> Place:
     """In a new window of the same space when it still exists, else in a new space. Its window and block carry its name.
-    The old block stays open: the caller records the new place, then closes it with close_replaced."""
+    The old block stays open: the caller records the new place, then closes it with close_replaced. With `relay`, the block runs
+    `relay_script`, so a later relaunch can stay in it."""
     pid_file(name).unlink(missing_ok=True)
     run = ["/bin/sh", str(launcher(name, cwd, argv, env, agent))]
+    if relay:
+        _armed(name).unlink(missing_ok=True)  # a new relay never runs an arm left from before it
+        run = ["/bin/sh", str(relay_script(name))]
     known = {s["id"] for s in backend.spaces()}
     if record.get("space") in known:
         return backend.new_window(record["space"], cwd, run, window_label=name, block_label=name, focus=True)
     return backend.create(label or name, cwd, run, block_label=name, window_label=name)
+
+
+def relay_script(name) -> Path:
+    """A block's program that outlives its Claude: `name`'s launcher as a child, run again while an arm is there to take, else
+    done with its Claude's exit code. Rex can't start a program in a block whose program ended, so this is what lets a relaunch
+    keep the block, and the scrollback above it. `rm` and `disarm` both unlink the arm: only one of them ever takes it."""
+    path = _run_dir() / f"{name}.relay.sh"
+    q = lambda p: shlex.quote(str(p))  # noqa: E731
+    text = (f"#!/bin/sh\necho $$ > {q(_relay_pid(name))}\nwhile :; do\n\t/bin/sh {q(_run_dir() / f'{name}.sh')}\n\tcode=$?\n"
+            f"\trm {q(_armed(name))} 2>/dev/null || exit $code\ndone\n")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    path.chmod(0o700)
+    return path
+
+
+def _relay_pid(name) -> Path:
+    return store.path("run", f"{name}.relay.pid")
+
+
+def _armed(name) -> Path:
+    return store.path("run", f"{name}.relaunch")
+
+
+def relaunchable(backend, record) -> bool:
+    """Whether `record`'s Claude can be relaunched in its own block: the block is there and runs `relay_script`, which is still
+    alive. A Claude started before the relay, or a relay that ended, can't be: its block has no program left to start another."""
+    name = record.get("name")
+    if not record.get("block"):
+        return False
+    try:
+        if not backend.has_block(place_of(record)):
+            return False
+    except BackendError:
+        return False
+    return _relay_alive(name)
+
+
+def arm(name, cwd, argv, env=None, agent="claude"):
+    """Before its Claude exits: the launch its relay runs next, in the same block, once that Claude is gone."""
+    launcher(name, cwd, argv, env, agent)
+    store.write_text(_armed(name), "")
+
+
+def disarm(name) -> bool:
+    """True when the arm was still there and is now withdrawn; False when the relay took it first, and is relaunching."""
+    try:
+        _armed(name).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def relaunched(name, timeout=10.0) -> bool:
+    """After an armed Claude exited: True once its relay took the arm, and the next Claude is starting in its block. False, with the
+    arm withdrawn, when the relay ended or did not take it in time: the caller starts it elsewhere, and only one of them ever does."""
+    deadline = time.monotonic() + timeout
+    while _armed(name).exists():
+        if time.monotonic() >= deadline or not _relay_alive(name):
+            return not disarm(name)
+        time.sleep(0.1)
+    return True
+
+
+def _relay_alive(name) -> bool:
+    """Its relay's pid on record still runs that relay: a reused pid doesn't."""
+    try:
+        pid = int(_relay_pid(name).read_text().strip())
+    except (OSError, ValueError):
+        return False
+    script = str(_run_dir() / f"{name}.relay.sh")
+    return pid > 1 and any(script in line for line in _ps_lines("-o", "command=", "-p", str(pid)))
 
 
 def close_replaced(backend, record, place):

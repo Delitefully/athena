@@ -1,0 +1,133 @@
+"""INLINE-ROTATE: `athena hq rotate` brings the fresh HQ back in the block the old one ran in, so the old conversation stays above it
+to scroll back to; when that block can't take it (gone, or its relay ended), in a new window, as before."""
+import subprocess
+from unittest import mock
+
+from harness import Case, store
+
+from athena.backends import fake
+from athena.caps import hq
+from athena.cli import UserError
+from athena.kernel import agents, caps, config, inbox
+
+
+class InlineRotation(Case):
+
+    def setUp(self):
+        super().setUp()
+        self.backend = caps.CTX.backend
+        self.old = self.backend.create("athena", str(self.tmp), ["/bin/sh", "athena.relay.sh"], block_label="athena",
+                                       window_label="athena")
+        hq._save({"space": self.old.space, "window": self.old.window, "block": self.old.block, "session": None, "cwd": str(self.tmp)})
+        self.name = config.hq_name()
+        self.armed_at_exit = None
+        backend = type(self.backend)
+        self.new_window = mock.patch.object(backend, "new_window", autospec=True, side_effect=backend.new_window).start()
+        self.create = mock.patch.object(backend, "create", autospec=True, side_effect=backend.create).start()
+        self.close_block = mock.patch.object(backend, "close_block", autospec=True, side_effect=backend.close_block).start()
+        for patch in (mock.patch.object(hq, "_wait_quiet", return_value=True),
+                      mock.patch.object(agents, "wait", return_value={"state": "idle"}),
+                      mock.patch.object(inbox, "deliver")):
+            patch.start()
+        self.addCleanup(mock.patch.stopall)
+
+    def exits(self, relay_takes=True):
+        """The old Claude takes /exit; its relay, as `rm` in relay_script does, takes the arm when there is one."""
+        def graceful_exit(backend, record, grace=8.0, stop_tasks=True):
+            self.armed_at_exit = agents._armed(self.name).exists()
+            if relay_takes and self.armed_at_exit:
+                agents._armed(self.name).unlink()
+            return True
+        return mock.patch.object(agents, "graceful_exit", side_effect=graceful_exit)
+
+    def blocks(self):
+        return set(fake._load()["spaces"][self.old.space]["blocks"])
+
+    def test_the_fresh_hq_comes_back_in_the_same_block(self):
+        with self.exits(), mock.patch.object(agents, "_relay_alive", return_value=True):
+            out = hq.rotate("threads")
+        self.assertEqual(out["outcome"], "rotated")
+        self.assertTrue(self.armed_at_exit, "armed before /exit, so the relay starts the next Claude as the old one ends")
+        self.new_window.assert_not_called()
+        self.create.assert_not_called()
+        self.close_block.assert_not_called()
+        record = hq.load()
+        self.assertEqual((record["space"], record["block"], record["window"]), tuple(self.old))
+        self.assertEqual(self.blocks(), {self.old.block}, "no block made, none closed")
+        launch = store.path("run", f"{self.name}.sh").read_text()
+        self.assertIn("ATHENA_ROLE=hq", launch)
+        self.assertNotIn("--resume", launch, "the relay starts a fresh conversation")
+        self.assertFalse(agents._armed(self.name).exists())
+
+    def fell_back(self):
+        self.assertEqual(len(self.new_window.call_args_list), 1)
+        self.close_block.assert_called_once()
+        self.assertEqual(self.close_block.call_args.args[1].block, self.old.block)
+        record = hq.load()
+        self.assertNotEqual(record["block"], self.old.block)
+        self.assertEqual(self.blocks(), {record["block"]})
+        self.assertFalse(agents._armed(self.name).exists(), "no arm left for a relay to take later")
+        self.assertIn(str(store.path("run", f"{self.name}.relay.sh")), self.new_window.call_args.args[3],
+                      "the new window runs a relay, so the next rotation can stay in it")
+
+    def test_a_block_with_no_relay_left_falls_back_to_a_new_window(self):
+        with self.exits(), mock.patch.object(agents, "_relay_alive", return_value=False):
+            hq.rotate("threads")
+        self.assertFalse(self.armed_at_exit, "nothing armed for a relay that isn't there")
+        self.fell_back()
+
+    def test_a_gone_block_falls_back_to_a_new_window(self):
+        self.backend.close_block(self.old)
+        self.backend.new_window(self.old.space, str(self.tmp), ["sh"], window_label="other")  # the session itself stays
+        self.close_block.reset_mock()
+        self.new_window.reset_mock()
+        with self.exits(), mock.patch.object(agents, "_relay_alive", return_value=True):
+            hq.rotate("threads")
+        self.assertFalse(self.armed_at_exit)
+        self.assertEqual(len(self.new_window.call_args_list), 1)
+        self.assertNotEqual(hq.load()["block"], self.old.block)
+
+    def test_a_relay_that_ends_before_taking_the_arm_falls_back_and_withdraws_it(self):
+        with self.exits(relay_takes=False), mock.patch.object(agents, "_relay_alive", side_effect=[True, False]):
+            hq.rotate("threads")
+        self.assertTrue(self.armed_at_exit)
+        self.fell_back()
+
+    def test_a_claude_that_does_not_exit_leaves_nothing_armed(self):
+        with mock.patch.object(agents, "graceful_exit", return_value=False), mock.patch.object(agents, "_relay_alive", return_value=True):
+            with self.assertRaisesRegex(UserError, "did not exit"):
+                hq.rotate("threads")
+        self.assertFalse(agents._armed(self.name).exists(), "a later /exit, the human's own, ends HQ as before")
+        self.new_window.assert_not_called()
+
+    def test_the_relaunched_hqs_own_start_record_is_kept(self):
+        store.write_json(store.path("hq-start.json"), {"session_id": "old"})
+
+        def exits(backend, record, grace=8.0, stop_tasks=True):
+            agents._armed(self.name).unlink()
+            store.write_json(store.path("hq-start.json"), {"session_id": "new"})  # the new Claude's SessionStart, before athena looks
+            return True
+        with mock.patch.object(agents, "graceful_exit", side_effect=exits), mock.patch.object(agents, "_relay_alive", return_value=True):
+            hq.rotate("threads")
+        self.assertEqual(store.read_dict(store.path("hq-start.json")).get("session_id"), "new")
+
+
+class RelayScript(Case):
+    """relay_script, run by a real shell, with a stand-in launcher in place of Claude's."""
+
+    def run_relay(self, armed):
+        name = "probe"
+        log = self.tmp / "runs.log"
+        script = agents.relay_script(name)
+        store.path("run", f"{name}.sh").write_text(f"echo run >> {log}\nexit 7\n")
+        if armed:
+            store.write_text(agents._armed(name), "")
+        done = subprocess.run(["/bin/sh", str(script)], timeout=10)
+        return done.returncode, log.read_text().splitlines()
+
+    def test_with_nothing_armed_it_ends_with_its_program(self):
+        self.assertEqual(self.run_relay(armed=False), (7, ["run"]))
+
+    def test_an_arm_runs_the_launcher_again_in_the_same_process_and_is_taken(self):
+        self.assertEqual(self.run_relay(armed=True), (7, ["run", "run"]))
+        self.assertFalse(agents._armed("probe").exists())
