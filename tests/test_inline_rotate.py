@@ -100,6 +100,15 @@ class InlineRotation(Case):
         self.assertFalse(agents._armed(self.name).exists(), "a later /exit, the human's own, ends HQ as before")
         self.new_window.assert_not_called()
 
+    def test_an_exit_that_raises_leaves_nothing_armed(self):
+        for failure in (agents.Unknown("ps did not answer"), KeyboardInterrupt()):
+            with mock.patch.object(agents, "graceful_exit", side_effect=failure), \
+                    mock.patch.object(agents, "_relay_alive", return_value=True):
+                with self.assertRaises(type(failure)):
+                    hq.rotate("threads")
+            self.assertFalse(agents._armed(self.name).exists(), type(failure).__name__)
+        self.new_window.assert_not_called()
+
     def test_the_relaunched_hqs_own_start_record_is_kept(self):
         store.write_json(store.path("hq-start.json"), {"session_id": "old"})
 

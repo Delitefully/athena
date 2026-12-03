@@ -293,6 +293,10 @@ def _cycle(record, args, prompt, why, forget=False, unattended=False) -> dict:
             if inline:
                 agents.disarm(name())
             raise UserError(f"{why} skipped: {exc}")
+        except BaseException:  # ps or Rex failing, or the command stopped: never an arm left for a later /exit to take
+            if inline:
+                agents.disarm(name())
+            raise
         if not gone and (not inline or agents.disarm(name())):  # not withdrawn: the relay took it, so it did exit after all
             raise UserError(f"{why} failed: HQ's Claude did not exit")
         if forget:
