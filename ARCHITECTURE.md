@@ -526,7 +526,9 @@ when that can't be reached, and then only while HQ is idle with an empty input b
    scroll back to. HQ's block runs a relay (`run/<hq>.relay.sh`): it runs the launcher as a child, and runs it again
    when the rotation armed it (`run/<hq>.relaunch`) before the `/exit`. Rex can't start a program in a block whose
    program has ended, so an HQ started before the relay, or a block that is gone, gets a new window in HQ's session, as
-   before, and that window's relay serves the next rotation. With nothing armed, the relay ends with its Claude.
+   before, and that window's relay serves the next rotation. With nothing armed, the relay ends with its Claude. The arm
+   names its rotation's pid and time: the relay takes it only while it is under 30 s old, or its rotation still runs (under
+   10 minutes), and deletes it otherwise, so a killed rotation never brings an unprompted HQ back on the human's own `/exit`.
 4. The old conversation stays resumable, recorded in `hq.json` as `previous_session`, and `threads.md` moves to
    `threads.prev.md`.
 

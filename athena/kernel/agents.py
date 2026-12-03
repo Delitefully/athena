@@ -153,14 +153,26 @@ def restart(backend, record, name, cwd, argv, env=None, label=None, agent="claud
     return backend.create(label or name, cwd, run, block_label=name, window_label=name)
 
 
+ARM_FRESH = 30  # seconds an arm is taken whoever wrote it: the /exit it was written for has just landed
+ARM_STALE = 600  # seconds after which an arm is never taken, its rotation alive or not (a reused pid)
+
+
 def relay_script(name) -> Path:
     """A block's program that outlives its Claude: `name`'s launcher as a child, run again while an arm is there to take, else
     done with its Claude's exit code. Rex can't start a program in a block whose program ended, so this is what lets a relaunch
-    keep the block, and the scrollback above it. `rm` and `disarm` both unlink the arm: only one of them ever takes it."""
+    keep the block, and the scrollback above it. `rm` and `disarm` both unlink the arm: only one of them ever takes it. An arm is
+    taken only while it is fresh (ARM_FRESH), or its rotation (the pid in it) still runs and it is not stale (ARM_STALE): one a
+    killed rotation left is deleted, so a human's own /exit later ends HQ, and never brings back one nobody prompts."""
     path = _run_dir() / f"{name}.relay.sh"
     q = lambda p: shlex.quote(str(p))  # noqa: E731
+    armed = q(_armed(name))
     text = (f"#!/bin/sh\necho $$ > {q(_relay_pid(name))}\nwhile :; do\n\t/bin/sh {q(_run_dir() / f'{name}.sh')}\n\tcode=$?\n"
-            f"\trm {q(_armed(name))} 2>/dev/null || exit $code\ndone\n")
+            f"\towner=0; at=0\n\t[ -f {armed} ] && read owner at < {armed}\n"
+            f"\tcase \"$owner$at\" in *[!0-9]*|'') owner=0; at=0 ;; esac\n"
+            f"\tage=$(( $(date +%s) - at ))\n"
+            f"\tif [ $age -lt {ARM_FRESH} ] || {{ [ $age -lt {ARM_STALE} ] && [ $owner -gt 1 ] && kill -0 $owner 2>/dev/null; }}; then\n"
+            f"\t\trm {armed} 2>/dev/null || exit $code\n"
+            f"\telse\n\t\trm -f {armed}\n\t\texit $code\n\tfi\ndone\n")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
     with os.fdopen(fd, "w") as f:
         f.write(text)
@@ -191,9 +203,10 @@ def relaunchable(backend, record) -> bool:
 
 
 def arm(name, cwd, argv, env=None, agent="claude"):
-    """Before its Claude exits: the launch its relay runs next, in the same block, once that Claude is gone."""
+    """Before its Claude exits: the launch its relay runs next, in the same block, once that Claude is gone. The arm names this
+    process and when, so a relay never takes one whose rotation died long ago (relay_script)."""
     launcher(name, cwd, argv, env, agent)
-    store.write_text(_armed(name), "")
+    store.write_text(_armed(name), f"{os.getpid()} {int(time.time())}\n")
 
 
 def disarm(name) -> bool:

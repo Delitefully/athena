@@ -13,6 +13,7 @@ Computed by `state`, never stored. `unrecorded` and `lost` are a lost hq.json, w
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -284,24 +285,19 @@ def _cycle(record, args, prompt, why, forget=False, unattended=False) -> dict:
         cwd = record.get("cwd") or str(config.path("projects_dir"))
         inline = agents.relaunchable(ctx.backend, target)
         held = _trust(cwd) if inline else None
-        if inline:
-            agents.arm(name(), cwd, args, HQ_ENV)
         started = store.read_dict(store.path("hq-start.json")).get("session_id")
+        previous = _hold_term() if inline else None
         try:
-            gone = agents.graceful_exit(ctx.backend, target, grace=15, stop_tasks=not unattended)
-        except agents.BackgroundWork as exc:
             if inline:
-                agents.disarm(name())
-            raise UserError(f"{why} skipped: {exc}")
-        except BaseException:  # ps or Rex failing, or the command stopped: never an arm left for a later /exit to take
+                agents.arm(name(), cwd, args, HQ_ENV)
+            _exit_for(ctx.backend, target, why, unattended, armed=inline)
+            if forget:
+                _forget_start(started)
             if inline:
-                agents.disarm(name())
-            raise
-        if not gone and (not inline or agents.disarm(name())):  # not withdrawn: the relay took it, so it did exit after all
-            raise UserError(f"{why} failed: HQ's Claude did not exit")
-        if forget:
-            _forget_start(started)
-        inline = inline and agents.relaunched(name())
+                inline = _taken(agents.relaunched, name())
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
         updated = _launch(record, args, cwd, inline=inline, held=held)
     target = _record_for_agents(updated)
     try:
@@ -312,6 +308,43 @@ def _cycle(record, args, prompt, why, forget=False, unattended=False) -> dict:
     finally:
         agents.close_replaced(ctx.backend, record, agents.place_of(updated))
     return updated
+
+
+def _terminated(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def _hold_term():
+    """While a rotation holds an arm, SIGTERM ends it through its own handlers, which withdraw the arm. The handler it replaced, or None
+    off the main thread, where none can be set."""
+    try:
+        return signal.signal(signal.SIGTERM, _terminated)
+    except ValueError:
+        return None
+
+
+def _taken(step, *args):
+    """`step` with HQ's arm out: what it returns, or True when it raised once the relay had already taken the arm, so the next HQ is
+    starting in its block and is recorded and prompted all the same. Raised on, with the arm withdrawn, otherwise."""
+    try:
+        return step(*args)
+    except BaseException:
+        if agents.disarm(name()):
+            raise
+        return True
+
+
+def _exit_for(backend, target, why, unattended, armed):
+    """/exit for a cycle, or UserError. With an arm out it ends with the arm withdrawn, or taken by the relay: taken means the old
+    Claude did exit, whatever was raised or returned meanwhile."""
+    def exits():
+        try:
+            return agents.graceful_exit(backend, target, grace=15, stop_tasks=not unattended)
+        except agents.BackgroundWork as exc:
+            raise UserError(f"{why} skipped: {exc}")
+    gone = _taken(exits) if armed else exits()
+    if not gone and (not armed or agents.disarm(name())):  # not withdrawn: the relay took it, so it did exit after all
+        raise UserError(f"{why} failed: HQ's Claude did not exit")
 
 
 def _forget_start(seen):

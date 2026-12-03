@@ -1,6 +1,9 @@
 """INLINE-ROTATE: `athena hq rotate` brings the fresh HQ back in the block the old one ran in, so the old conversation stays above it
 to scroll back to; when that block can't take it (gone, or its relay ended), in a new window, as before."""
+import os
+import signal
 import subprocess
+import time
 from unittest import mock
 
 from harness import Case, store
@@ -109,6 +112,41 @@ class InlineRotation(Case):
             self.assertFalse(agents._armed(self.name).exists(), type(failure).__name__)
         self.new_window.assert_not_called()
 
+    def test_the_arm_names_its_rotation_and_sigterm_withdraws_it(self):
+        seen = {}
+
+        def sigterm_meanwhile(backend, record, grace=8.0, stop_tasks=True):
+            seen["arm"] = agents._armed(self.name).read_text().split()
+            seen["handler"] = signal.getsignal(signal.SIGTERM)
+            seen["handler"](signal.SIGTERM, None)  # as a SIGTERM to the detached rotation would
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(agents, "graceful_exit", side_effect=sigterm_meanwhile), \
+                mock.patch.object(agents, "_relay_alive", return_value=True):
+            with self.assertRaises(SystemExit) as stopped:
+                hq.rotate("threads")
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(seen["arm"][0], str(os.getpid()))
+        self.assertLessEqual(abs(int(seen["arm"][1]) - time.time()), 5)
+        self.assertFalse(agents._armed(self.name).exists(), "a later /exit, the human's own, ends HQ")
+        self.assertIs(signal.getsignal(signal.SIGTERM), before, "the handler it replaced is back")
+        self.new_window.assert_not_called()
+
+    def test_an_exit_that_raises_once_the_relay_took_the_arm_still_records_and_prompts_the_new_hq(self):
+        def taken_then_raises(backend, record, grace=8.0, stop_tasks=True):
+            agents._armed(self.name).unlink()  # the relay took it: the old Claude exited, the next is starting
+            raise agents.Unknown("ps did not answer")
+        with mock.patch.object(agents, "graceful_exit", side_effect=taken_then_raises), \
+                mock.patch.object(agents, "_relay_alive", return_value=True):
+            out = hq.rotate("threads")
+        self.assertEqual(out["outcome"], "rotated")
+        record = hq.load()
+        self.assertEqual((record["space"], record["block"]), (self.old.space, self.old.block))
+        self.assertIsNone(record["session"])
+        inbox.deliver.assert_called_once()
+        self.assertIn("handoff.md", inbox.deliver.call_args.args[2])
+        self.new_window.assert_not_called()
+        self.close_block.assert_not_called()
+
     def test_the_relaunched_hqs_own_start_record_is_kept(self):
         store.write_json(store.path("hq-start.json"), {"session_id": "old"})
 
@@ -141,19 +179,47 @@ class ExitUnderARelay(Case):
 class RelayScript(Case):
     """relay_script, run by a real shell, with a stand-in launcher in place of Claude's."""
 
-    def run_relay(self, armed):
+    def run_relay(self, arm=None):
+        """`arm`: the arm's text, as `agents.arm` writes it ("<pid> <epoch>"), or None for no arm."""
         name = "probe"
         log = self.tmp / "runs.log"
         script = agents.relay_script(name)
         store.path("run", f"{name}.sh").write_text(f"echo run >> {log}\nexit 7\n")
-        if armed:
-            store.write_text(agents._armed(name), "")
+        if arm is not None:
+            store.write_text(agents._armed(name), arm)
         done = subprocess.run(["/bin/sh", str(script)], timeout=10)
         return done.returncode, log.read_text().splitlines()
 
+    def dead_pid(self):
+        noop = self.tmp / "noop.sh"
+        noop.write_text("exit 0\n")
+        done = subprocess.Popen(["/bin/sh", str(noop)])
+        done.wait()
+        return done.pid
+
     def test_with_nothing_armed_it_ends_with_its_program(self):
-        self.assertEqual(self.run_relay(armed=False), (7, ["run"]))
+        self.assertEqual(self.run_relay(), (7, ["run"]))
 
     def test_an_arm_runs_the_launcher_again_in_the_same_process_and_is_taken(self):
-        self.assertEqual(self.run_relay(armed=True), (7, ["run", "run"]))
+        self.assertEqual(self.run_relay(f"{os.getpid()} {int(time.time())}\n"), (7, ["run", "run"]))
         self.assertFalse(agents._armed("probe").exists())
+
+    def test_a_fresh_arm_is_taken_even_if_its_rotation_is_gone(self):
+        self.assertEqual(self.run_relay(f"{self.dead_pid()} {int(time.time())}\n"), (7, ["run", "run"]))
+
+    def test_an_older_arm_is_taken_while_its_rotation_runs(self):
+        self.assertEqual(self.run_relay(f"{os.getpid()} {int(time.time()) - agents.ARM_FRESH - 60}\n"), (7, ["run", "run"]))
+
+    def test_an_arm_a_dead_rotation_left_is_deleted_not_taken(self):
+        stale = f"{self.dead_pid()} {int(time.time()) - agents.ARM_FRESH - 5}\n"
+        self.assertEqual(self.run_relay(stale), (7, ["run"]), "the human's /exit ends HQ")
+        self.assertFalse(agents._armed("probe").exists())
+
+    def test_a_stale_arm_is_deleted_whoever_runs_its_pid_now(self):
+        self.assertEqual(self.run_relay(f"{os.getpid()} {int(time.time()) - agents.ARM_STALE - 5}\n"), (7, ["run"]))
+        self.assertFalse(agents._armed("probe").exists())
+
+    def test_an_arm_that_names_nothing_is_deleted_not_taken(self):
+        for junk in ("", "1 9999999999\n", "x y\n"):
+            self.assertEqual(self.run_relay(junk)[0], 7, repr(junk))
+            self.assertFalse(agents._armed("probe").exists(), repr(junk))
