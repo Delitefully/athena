@@ -509,7 +509,7 @@ def graceful_exit(backend, record, grace=8.0, stop_tasks=True) -> bool:
         return _pi_quit(name, grace)
     if typing(backend, record):
         return False
-    place = place_of(record)
+    place, pid = place_of(record), read_pid(name)
     try:
         backend.type(place, "/exit")
         time.sleep(0.2)
@@ -517,7 +517,7 @@ def graceful_exit(backend, record, grace=8.0, stop_tasks=True) -> bool:
     except BackendError:
         return False
     deadline, presses = time.monotonic() + grace, 0
-    while stat_of(name):
+    while stat_of(name) and read_pid(name) == pid:  # a pid of its own on record: a relay's next Claude, and this one is gone
         if time.monotonic() >= deadline:
             return False
         seen = None

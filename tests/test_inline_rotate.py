@@ -112,6 +112,23 @@ class InlineRotation(Case):
         self.assertEqual(store.read_dict(store.path("hq-start.json")).get("session_id"), "new")
 
 
+class ExitUnderARelay(Case):
+
+    def test_the_exit_is_seen_once_the_relays_next_claude_wrote_its_own_pid(self):
+        """The next Claude carries the same --name: waiting on the name alone would wait out the grace on the wrong Claude."""
+        place = caps.CTX.backend.create("athena", str(self.tmp), ["sh"], block_label="athena")
+        record = {"name": "athena", "space": place.space, "block": place.block}
+        store.ensure("run")
+        agents.pid_file("athena").write_text("100\n")
+
+        def submitted(*_):
+            agents.pid_file("athena").write_text("200\n")  # the old one exited, the relay started the next
+        with mock.patch.object(agents, "stat_of", return_value="S"), mock.patch.object(agents, "typing", return_value=False), \
+                mock.patch.object(type(caps.CTX.backend), "press", autospec=True, side_effect=submitted):
+            self.assertTrue(agents.graceful_exit(caps.CTX.backend, record, grace=5))
+        self.assertEqual(fake._load()["typed"], [[place.block, "/exit"]])
+
+
 class RelayScript(Case):
     """relay_script, run by a real shell, with a stand-in launcher in place of Claude's."""
 
