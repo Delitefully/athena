@@ -459,7 +459,10 @@ def _send_goal(backend, name, wait_box=0.0, busy_ok=False) -> dict:
 
 def amend(ctx, name, condition=None, no_pr=False) -> dict:
     """A running worker's goal restated. It goes out when its Claude is next ready, so a busy worker is not interrupted.
-    `no_pr`: its work needs no PR, from its next DONE on; with no condition, its goal is left as it is."""
+    `no_pr`: its work needs no PR, from its next DONE on. With no condition, a goal it already has is left as it is, and one not
+    sent yet, or that may have to be sent again, says it too."""
+    if not condition and not no_pr:
+        raise SpawnError("amend needs a condition, or --no-pr")
     worker = ledger.get(name)
     if not worker or worker.get("state") != "live":
         raise SpawnError(f"no live worker named {name}")
@@ -468,7 +471,10 @@ def amend(ctx, name, condition=None, no_pr=False) -> dict:
     if no_pr and os.environ.get("ATHENA_WORKER") == name:
         raise SpawnError("whether your work needs a PR is the chief of staff's to say: file BLOCKED and ask")
     if not condition:
-        ledger.append("update", name, no_pr=True)
+        with _goal_lock(name):
+            now = ledger.get(name)
+            waiting = {k: now[k] + NO_PR_CLAUSE for k in ("goal_pending", "goal_unconfirmed") if now.get(k) and NO_PR_CLAUSE not in now[k]}
+            ledger.append("update", name, no_pr=True, **waiting)
         return {"name": name, "no_pr": True}
     no_pr = no_pr or bool(worker.get("no_pr"))
     text = goal_for(agents.agent_of(worker), condition, store.path("briefs", f"{name}.md"), no_pr)
@@ -578,8 +584,6 @@ def _amend_cfg(p):
 
 
 def _amend(args):
-    if not args.condition and not args.no_pr:
-        raise UserError("amend needs a condition, or --no-pr")
     out = amend(caps.CTX, args.name, args.condition, args.no_pr)
     print(json.dumps(out))
     return 0
@@ -609,4 +613,4 @@ def commands():
     return {"spawn": caps.Command(SUMMARY, _configure, _run),
             "resume": caps.Command("send a worker's waiting goal (Rex runs the sessions: a gone Claude comes back in Rex)",
                                    _resume_cfg, _resume),
-            "amend": caps.Command("restate a running worker's goal", _amend_cfg, _amend)}
+            "amend": caps.Command("restate a running worker's goal, or say its work needs no PR", _amend_cfg, _amend)}

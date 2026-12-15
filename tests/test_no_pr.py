@@ -92,6 +92,14 @@ class Gate(Case):
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("--no-pr", out.stdout + out.stderr)
 
+    def test_a_goal_still_waiting_to_be_sent_says_it_too(self):
+        for key in ("goal_pending", "goal_unconfirmed"):
+            with self.subTest(key):
+                self.worker(**{key: "/goal the page is written"})
+                for _ in range(2):
+                    self.assertEqual(self.cli("amend", NAME, "--no-pr").returncode, 0)
+                self.assertEqual(ledger.get(NAME)[key], "/goal the page is written" + spawn.NO_PR_CLAUSE)
+
     def test_a_goal_restated_for_it_still_asks_for_no_pr(self):
         self.worker(no_pr=True)
         self.assertEqual(self.cli("amend", NAME, "the page has a chart").returncode, 0)
@@ -139,12 +147,18 @@ class BriefCheck(Case):
                ("- pushing any branch, or opening a PR;", ""), ("merging; opening a draft PR", ""), ("pushing anything (it stays local)", ""),
                ("opening pull requests", ""), ("merging", "Local-only branch, no push, no ticket."), ("merging", "No PR: the branch is the delivery."),
                ("merging", "Commit the report, do not push and do not open a PR."), ("merging", "Never push this branch."),
-               ("merging", "There is no PR and no CI."), ("No code changes. No PR.", "")]
+               ("merging", "There is no PR and no CI."), ("No code changes. No PR.", ""),
+               ("edits, commits, pushes, PRs, tickets", ""), ("any push, PR or comment", ""), ("creating tickets or PRs", ""), ("a PR; merging", ""),
+               ("pushing anywhere", ""), ("pushing to any remote", ""), ("pushing to GitHub", ""), ("opening the PR", ""),
+               ("merging", "Do not create a PR."), ("merging", "Don't push to the remote."), ("merging", "No commits, pushes or PRs.")]
     ALLOWS = [("pushing to main or merging", ""), ("force-pushing", ""), ("pushing anything but your own branch; merging", ""), ("merging", "Never push any branch but this one."),
               ("any GitHub write beyond pushing the branch and opening the PR", ""), ("anything on GitHub other than pushing your branch", ""),
               ("local builds (push and let CI check)", ""), ("pushing or opening a PR before HQ says go", ""), ("pushing or retagging images", ""),
               ("opening a second PR", ""), ("merging or undrafting", ""), ("merging", "no PR merges are allowed"),
-              ("merging", "Never push to main."), ("merging", "no PR comments"), ("merging", "Do not merge. Push the branch and open a draft PR.")]
+              ("merging", "Never push to main."), ("merging", "no PR comments"), ("merging", "Do not merge. Push the branch and open a draft PR."),
+              ("pushing or merging to main", ""), ("pushing or committing to main", ""), ("pushing, committing or merging to main", ""),
+              ("opening a PR in another repo", ""), ("pushing anywhere but your own branch", ""), ("merging", "Do not push or merge to main."), ("merging", "Never push your branch with --force."),
+              ("real names in tickets, PRs or commits", ""), ("merging", "Skip a row that has no PR.")]
 
     def test_a_brief_that_forbids_a_pr_needs_the_flag(self):
         for forbidden, notes in self.FORBIDS:
@@ -160,6 +174,15 @@ class BriefCheck(Case):
             with self.subTest(forbidden=forbidden, notes=notes):
                 self.assertEqual(brief.check(written(forbidden, notes or "keep it short")), [])
 
+    def test_a_pr_the_scope_puts_out_needs_the_flag(self):
+        for scope in ("In: a report. Out: code, PRs, tickets.", "a report\n- Out: committing, pushing, opening a PR.", "a report\n- Out:\n- a PR"):
+            with self.subTest(scope):
+                text = written().replace("SCOPE: one page", "SCOPE: " + scope)
+                self.assertIn("--no-pr", " ".join(brief.check(text)))
+                self.assertEqual(brief.check(text, no_pr=True), [])
+        for scope in ("Out: docs. In: the PRs page.", "the PRs, tickets and commits on the page"):
+            self.assertEqual(brief.check(written().replace("SCOPE: one page", "SCOPE: " + scope)), [])
+
     def test_background_in_the_brief_is_not_a_rule(self):
         self.assertEqual(brief.check(written() + "CONTEXT: the last worker had no PR.\n"), [])
 
@@ -167,7 +190,8 @@ class BriefCheck(Case):
         goal = "W is done when (3) the branch is pushed and a draft PR exists with its URL printed."
         self.assertEqual(brief.check_goal(goal), [])
         self.assertTrue(any("--no-pr" in f for f in brief.check_goal(goal, no_pr=True)))
-        for fine in (NO_PR_GOAL, "W is done when the page is written; no draft PR is opened."):
+        for fine in (NO_PR_GOAL, "W is done when the page is written; no draft PR is opened.",
+                     "W is done when the page is written; do not open a draft PR.", "W is done when the page is written without a draft PR."):
             self.assertEqual(brief.check_goal(fine, no_pr=True), [])
 
     def test_the_command_takes_the_flag(self):
@@ -209,6 +233,14 @@ class Row(Case):
     def test_one_that_opened_a_pr_anyway_shows_by_its_pr(self):
         self.assertEqual(self.place(Hook(state="done", report=Report(status="DONE")), watch=WatchWorker(pr=PR(url="u", state="MERGED")))[:2],
                          ("done", "merged, not retired yet"))
+
+    def test_one_whose_pr_was_closed_is_finished(self):
+        done = Hook(state="done", report=Report(status="DONE"))
+        url = "https://github.com/acme/web/pull/7"
+        self.assertEqual(self.place(done, watch=WatchWorker(pr=PR(number=7, url=url, state="CLOSED")))[:2], ("done", "finished, not retired yet"))
+        self.assertEqual(self.place(Hook(state="done", report=Report(status="DONE"), last_report=Report(status="DONE", pr=url)))[:2],
+                         ("done", "finished, not retired yet"))
+        self.assertEqual(self.place(done, watch=WatchWorker(pr=PR(number=7, url=url, state="OPEN")))[0], "in_progress")
 
     def test_the_dash_reads_it_from_the_ledger(self):
         events = [{"event": "spawn", "name": "a", "ts": 1}, {"event": "update", "name": "a", "ts": 2, "no_pr": True}, {"event": "spawn", "name": "b", "ts": 3}]

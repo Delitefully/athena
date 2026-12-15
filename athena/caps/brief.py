@@ -18,15 +18,23 @@ _TYPED_REPORT = re.compile(r"\bATHENA-REPORT\b", re.I)
 _DELIVERY = re.compile(r"\bSendMessage\b.{0,60}\b(?:succeed|received|delivered|reaches?|must)\b|\bmust\b.{0,40}\bSendMessage\b", re.I)
 
 # What forbids a PR, read only to check a brief before launch: whether a worker needs one is `no_pr` in the ledger, never this.
-_A_PR = r"(?:(?:an?|any|draft) )*(?:PRs?|pull requests?)\b"
-_PUSHED_NOTHING = r"(?=\s*(?:$|[.,:;)(—–]|(?:or|and) (?:open|merg|commit)|anything|at all|(?:any|the|this|your) branch))"
-_FORBIDDEN_PR = re.compile(rf"\b(?:opening|creating|raising) {_A_PR}|(?<![\w-])pushing\b{_PUSHED_NOTHING}", re.I)
-_NO_PR = re.compile(r"\bno (?:draft )?(?:PRs?|pull requests?)(?=\s*(?:$|[.,:;)(—–-]|(?:and|or|here|needed|required|at all|in this repo|in scope|"
+_ENDS = r"(?=\s*(?:$|[.,:;)(—–]|(?:or|and|here|at all|in this repo|for this)\b))"
+_A_PR = (r"(?:(?:an?|any|the) )?(?:(?:Linear )?(?:tickets?|issues?)(?:,| or| and) (?:an? |any )?)?"
+         rf"(?:(?:GitHub|draft) )?(?:PRs?|pull requests?){_ENDS}")
+_ANYWHERE = (r"(?:(?=\s*(?:$|[.,:;)(—–]|(?:or|and) (?:open|merg|commit)))| anything| any(?:where| branch)| at all| (?:the|this|your) branch|"
+             rf" to (?:GitHub|origin|(?:any|the|a) remote){_ENDS})(?!.*(?:\b(?:to|into) (?:main|master)\b|--force))")
+_FORBIDDEN_PR = re.compile(rf"\b(?:opening|creating|raising) {_A_PR}|(?<![\w-])pushing\b{_ANYWHERE}|"
+                           rf"(?:^|, |\bor |\band )(?:(?:any|git) push|(?:any |git )?pushes){_ENDS}|(?:^|, )(?:an?|any) PR{_ENDS}", re.I)
+_OUT_PR = re.compile(rf"(?:^|, |\bor |\band )PRs?{_ENDS}", re.I)
+_NO_PR = re.compile(r"(?<!has )(?<!have )(?<!had )(?<!with )\bno (?:(?:commits?|(?:code )?changes|push(?:es)?|tickets?|issues?)(?:,| or| and) )*"
+                    r"(?:draft )?(?:PRs?|pull requests?)(?=\s*(?:$|[.,:;)(—–-]|(?:and|or|here|needed|required|at all|in this repo|in scope|"
                     r"is (?:needed|required|expected)|for this)\b))|\bno push(?:es|ing)?(?=\s*(?:$|[.,:;)(—–]|(?:and|or)\b))|"
-                    rf"\b(?:do not|don['’]t|never|must not|may not) (?:(?:commit|push|merge|git|or|and)[, ]+)*(?:open {_A_PR}|push\b{_PUSHED_NOTHING})", re.I)
-_LIMITS = re.compile(r"(?:\bpush(?:ing)? (?:anything|any branch) )?\b(?:beyond|other than|except|but)\b.*$", re.I)  # "nothing beyond pushing the branch" allows the push
+                    r"\b(?:do not|don['’]t|never|must not|may not) (?:(?:commit|push|merge|git|or|and)[, ]+)*"
+                    rf"(?:(?:open|create|raise) {_A_PR}|push\b{_ANYWHERE})", re.I)
+_LIMITS = re.compile(r"(?:\bpush(?:ing)? (?:anything|anywhere|any branch) )?\b(?:beyond|other than|except|but)\b.*$", re.I)  # "nothing beyond pushing the branch" allows the push
 _UNTIL = re.compile(r"\b(?:before|until|unless)\b", re.I)
-_ASKS_PR = re.compile(r"(?<!no )(?<!no draft )\b(?:draft (?:PR|pull request)|(?:PR|pull request) (?:exists|is open(?:ed)?))\b", re.I)
+_ASKS_PR = re.compile(r"\b(?:draft (?:PR|pull request)|(?:PR|pull request) (?:exists|is open(?:ed)?))\b", re.I)
+_NOT = re.compile(r"\b(?:no|not|never|without)\b|n['’]t\b", re.I)
 
 
 def parse(text: str) -> dict:
@@ -45,14 +53,21 @@ def parse(text: str) -> dict:
 
 
 def forbids_pr(fields) -> list:
-    """[(line number, field, clause)] of a parsed brief's rules that forbid pushing or opening a PR. CONTEXT is background, not a rule."""
+    """[(line number, field, clause)] of a parsed brief's rules that forbid pushing or opening a PR. CONTEXT is background, not a rule,
+    and what SCOPE puts under `Out:` reads as FORBIDDEN does."""
     found = []
     for name in ("GOAL", "SCOPE", "FORBIDDEN", "NOTES"):
+        ruled_out = name == "FORBIDDEN"
         for number, line in fields.get(name, []):
-            for clause in re.split(r"[;.](?:\s+|$)", line):
+            for part in re.split(r"[;.](?:\s+|$)|(?=\b(?:In|Out):)", line):
+                if name == "SCOPE" and (side := re.match(r"(In|Out):", part)):
+                    ruled_out = side.group(1) == "Out"
+                    part = part[side.end():]
+                clause = re.sub(r"^[\s*-]+", "", part).strip()
                 rule = _LIMITS.sub("", clause)
-                if not _UNTIL.search(clause) and (_NO_PR.search(rule) or name == "FORBIDDEN" and _FORBIDDEN_PR.search(rule)):
-                    found.append((number, name, clause.strip()))
+                if not _UNTIL.search(clause) and (_NO_PR.search(rule) or ruled_out and _FORBIDDEN_PR.search(rule)
+                                                  or ruled_out and name == "SCOPE" and _OUT_PR.search(rule)):
+                    found.append((number, name, clause))
     return found
 
 
@@ -79,8 +94,8 @@ def check(text: str, no_pr=False) -> list:
     forbidden = [] if no_pr else forbids_pr(fields)
     if forbidden:
         number, name, clause = forbidden[0]
-        found.append(f"line {number} {name}: forbids pushing or a PR, but the worker is set to need one, so its DONE would be refused: "
-                     f"add --no-pr, or reword it: {clause[:80]}")
+        found.append(f"line {number} {name}: forbids pushing or a PR, but the worker is set to need one, and on GitHub its DONE would be "
+                     f"refused: add --no-pr if this work ends without a PR, else reword it: {clause[:80]}")
     return found
 
 
@@ -92,7 +107,7 @@ def check_goal(goal: str, no_pr=False) -> list:
         found.append("goal: needs a SendMessage to succeed; the report filed with athena report is the report")
     if _TYPED_REPORT.search(goal or ""):
         found.append("goal: asks for a typed ATHENA-REPORT line; a worker files its report with athena report")
-    if no_pr and _ASKS_PR.search(goal or ""):
+    if no_pr and any(_ASKS_PR.search(c) and not _NOT.search(c) for c in re.split(r"[;,.(]", goal or "")):
         found.append("goal: asks for a PR, but --no-pr says this work needs none: drop that clause, or the flag")
     return found
 

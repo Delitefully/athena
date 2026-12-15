@@ -530,7 +530,7 @@ def place_live(v: View, it: Item, w, hook: Hook, state: str, pr):
     elif pr is not None and pr.state == "MERGED":
         it.icon, it.label = "merged", "merged, not retired yet"
         v.done.append(it)
-    elif w.no_pr and pr is None and finished(state, report):
+    elif w.no_pr and finished(state, report) and (pr is None or pr.state == "CLOSED" or not pr.state and not report.pr):
         it.icon, it.label, it.detail = "ok", "finished, not retired yet", text
         v.done.append(it)
     elif pr is not None and pr.state == "OPEN" and not pr.draft and pr.move is not None and \
