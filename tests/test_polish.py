@@ -18,12 +18,12 @@ from athena.kernel.backend import BackendError
 
 
 class Gate(Case):
-    def test_only_a_statement_that_there_is_no_pr_turns_the_gate_off(self):
+    def test_only_a_statement_that_there_is_no_pr_reads_as_one_in_a_brief(self):
         for says_none in ("no PR in this repo", "(no PR in this repo)", "There is no PR and no CI", "no PR.", "no draft PR", "No pull request", "no PRs here",
                           "No PR: the pushed branch is the delivery", "no PR", "no PR is needed", "no PR for this repo"):
-            self.assertRegex(says_none, hooks._NO_PR, says_none)
+            self.assertRegex(says_none, brief._NO_PR, says_none)
         for still_needs_one in ("no PR merges", "no PR merges are allowed", "no PR review needed", "no PR comments", "no pull request approvals", "no PR is merged without review", "no PRs are merged", "no PR in the queue may wait", "no PR for main"):
-            self.assertNotRegex(still_needs_one, hooks._NO_PR, still_needs_one)
+            self.assertNotRegex(still_needs_one, brief._NO_PR, still_needs_one)
 
 
 class Goals(Case):

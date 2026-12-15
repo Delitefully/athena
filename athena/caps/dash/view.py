@@ -530,6 +530,9 @@ def place_live(v: View, it: Item, w, hook: Hook, state: str, pr):
     elif pr is not None and pr.state == "MERGED":
         it.icon, it.label = "merged", "merged, not retired yet"
         v.done.append(it)
+    elif w.no_pr and pr is None and finished(state, report):
+        it.icon, it.label, it.detail = "ok", "finished, not retired yet", text
+        v.done.append(it)
     elif pr is not None and pr.state == "OPEN" and not pr.draft and pr.move is not None and \
             (state != "working" or pr.move.kind in MOVE_OVER_WORKING) and (pr.move.kind not in MOVE_MERGES or reported(state, hook)):
         it.detail = text
@@ -543,6 +546,11 @@ def place_live(v: View, it: Item, w, hook: Hook, state: str, pr):
         if pr is not None and pr.checks == "failure":
             it.icon = "fail"
         v.in_progress.append(it)
+
+
+def finished(state: str, r) -> bool:
+    """Its last turn ended in a DONE, even if its Claude has gone idle or exited since."""
+    return state in ("done", "idle", "exited") and r is not None and r.status in ("DONE", "DONE_WITH_CONCERNS")
 
 
 def reported(state: str, h: Hook) -> bool:
