@@ -47,7 +47,8 @@ For work that ends without a PR: an investigation, a plan, a local mockup, a bra
 - **At launch:** `athena spawn --no-pr` keeps `no_pr: true` in the worker's ledger record and adds "This work needs no PR" to
   its goal. Leave the PR out of the `--goal` condition: one that asks for a draft PR is refused with the flag.
 - **On a live worker:** `athena amend <worker> --no-pr` sets it, and the next DONE needs no PR. With a condition as well, the
-  goal is restated too; without one, the goal stays as it is and nothing is sent to the worker. A worker can't set it on itself.
+  goal is restated too. Without one, nothing is sent to the worker: a goal it already has stays as it is, and one still waiting
+  to be sent says it as well. A worker can't set it on itself.
 - **What it changes:** only the gate's PR rule. A DONE still needs VERIFY passing at the worktree's HEAD. It doesn't forbid
   pushing: the brief says that.
 - **On the dashboard:** its DONE shows as `finished, not retired yet` under Done. A BLOCKED or NEEDS_CONTEXT one is still in
@@ -73,7 +74,7 @@ athena report --status DONE|DONE_WITH_CONCERNS|IN_PROGRESS|BLOCKED|NEEDS_CONTEXT
 
 ## `athena brief check <brief> [--goal "<condition>"] [--no-pr]`
 
-Flags wording a goal evaluator could never call met. `--goal` also flags a goal that needs a SendMessage to succeed, and one that asks for a typed `ATHENA-REPORT` line, since a worker files its report with `athena report`. A brief whose GOAL, SCOPE, FORBIDDEN or NOTES forbids pushing or opening a PR is flagged unless `--no-pr` is given, since that worker's DONE would be refused; with `--no-pr`, a goal that asks for a PR is flagged instead. Exit 1 on any problem. `athena spawn` runs it, and `--skip-brief-check` overrides it.
+Flags wording a goal evaluator could never call met. `--goal` also flags a goal that needs a SendMessage to succeed, and one that asks for a typed `ATHENA-REPORT` line, since a worker files its report with `athena report`. A brief whose GOAL, SCOPE (its `Out:` side too), FORBIDDEN or NOTES forbids pushing or opening a PR is flagged unless `--no-pr` is given, since that worker's DONE would be refused; with `--no-pr`, a goal that asks for a PR is flagged instead. It reads words, so a brief that only mentions work with no PR can be flagged too. Exit 1 on any problem. `athena spawn` runs it, and `--skip-brief-check` overrides it.
 
 ## `athena flame index [--full] [--projects DIR] [--quiet]`, `athena flame status [--json]`
 
