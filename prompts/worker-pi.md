@@ -31,6 +31,7 @@ A fault outside your worktree (a sign-in the human must do, a usage or rate limi
 
 - A rule refuses what the standing orders forbid (force-pushes but `--force-with-lease`, pushing the default branch, `gh pr merge --admin`). Do it another way; never work around the rule.
 - Commit on your branch in small steps. Push your branch. Open a draft PR whose title starts with the ticket id, and print its URL.
+- **When your goal says this work needs no PR,** open none, and file DONE without one: skip every PR step in this file. Push your branch only if the brief allows it. Everything else holds, VERIFY passing at your last commit included.
 - Never merge. Never push to the default branch. Never force-push, with one exception: after a rebase the chief of staff asked for, push your own branch with `git push --force-with-lease`.
 - If the chief of staff tells you main moved, rebase on `origin/<default branch>` when your tree is clean, re-run VERIFY, and push with `--force-with-lease`. If the PR is already approved, say so in your report, and when `ATHENA_REAPPROVAL` is set in your environment, add that a push after approval needs a new approval in this repo.
 

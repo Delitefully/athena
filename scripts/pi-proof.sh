@@ -109,8 +109,8 @@ concern_has() { [ "$(field "'$1' in ((r.get('report') or {}).get('concerns') or 
 pi_gone() { pid=$(cat "$state/run/pi-a.pid" 2>/dev/null); ! ps -o command= -p "${pid:-1}" 2>/dev/null | grep -q '^pi'; }
 
 "$ar" watch --once --tagged >/dev/null 2>&1 # the watch's first pass: what it knows before the worker
-say "\$ athena spawn --agent pi --repo proj --branch t/pi-proof --name pi-a --brief brief.md --goal ..."
-"$ar" spawn --agent pi --repo "$root/proj" --branch t/pi-proof --name pi-a --brief "$root/brief.md" --no-fetch --force \
+say "\$ athena spawn --agent pi --repo proj --branch t/pi-proof --name pi-a --brief brief.md --no-pr --goal ..."
+"$ar" spawn --agent pi --repo "$root/proj" --branch t/pi-proof --name pi-a --brief "$root/brief.md" --no-pr --no-fetch --force \
 	--goal "hello.txt holds the line 'hello from pi', is committed, VERIFY passes, and a DONE report is filed." >"$root/spawn.out" 2>&1
 shown <"$root/spawn.out"
 say "its launcher: $(grep '^exec ' "$state/run/pi-a.sh" | shown)"

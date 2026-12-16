@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Work that needs no PR can finish as DONE.** `athena spawn --no-pr` records it in the ledger, and `athena amend <w> --no-pr`
+  sets it on a live worker. Such a worker's DONE needs no PR (VERIFY must still pass at its HEAD), and its row shows as
+  `finished, not retired yet` under Done. The gate no longer looks for "no PR" in the brief, so a worker already running on such
+  a brief needs the `amend` once. `athena brief check` and `athena spawn` refuse a brief that forbids a PR without the flag.
+
 ## 1.0.3
 
 - **Workers are named for what their ticket is.** HQ names a new worker with one to three lowercase words from its

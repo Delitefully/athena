@@ -116,7 +116,10 @@ def pi_args(name, model, effort, session, prompt_file=None) -> list:
     return args
 
 
-def pi_goal_text(condition, brief) -> str:
+NO_PR_CLAUSE = " This work needs no PR: open none, and file DONE without one."
+
+
+def pi_goal_text(condition, brief, no_pr=False) -> str:
     """A Pi worker's first message. Pi has no /goal and no evaluator: the report gate in athena's extension holds every turn to a
     filed report, so the goal is said in words, with the same clauses on the report and scope."""
     text = " ".join(condition.split())
@@ -125,14 +128,14 @@ def pi_goal_text(condition, brief) -> str:
     goal = (f"Your goal: {text} Your brief is {brief}; read it first. File your report with `athena report` and end with a short "
             f"plain summary: the report it prints as filed is the report, and the goal is met once it is filed, whatever its status "
             f"(a BLOCKED or NEEDS_CONTEXT report with your question meets it too). Merging, approvals, undrafting and checks you "
-            f"cannot fix are out of scope. You cannot message {config.hq_name()}: your report is how it hears from you.")
+            f"cannot fix are out of scope.{NO_PR_CLAUSE if no_pr else ''} You cannot message {config.hq_name()}: your report is how it hears from you.")
     if len(goal) > GOAL_MAX:
         raise SpawnError(f"the goal is {len(goal)} characters with its clauses; at most {GOAL_MAX}. Move detail to the brief")
     return goal
 
 
-def goal_for(agent, condition, brief) -> str:
-    return pi_goal_text(condition, brief) if agent == "pi" else goal_text(condition, brief)
+def goal_for(agent, condition, brief, no_pr=False) -> str:
+    return pi_goal_text(condition, brief, no_pr) if agent == "pi" else goal_text(condition, brief, no_pr)
 
 
 def _check_agent(agent, ultracode):
@@ -151,7 +154,7 @@ def _check_agent(agent, ultracode):
 GOAL_MAX = 3990  # the old athena's cap; typed in pieces of 200, a goal this long arrives whole, where ~800 characters at once reads as a paste and its /goal never runs
 
 
-def goal_text(condition, brief) -> str:
+def goal_text(condition, brief, no_pr=False) -> str:
     text = " ".join(condition.split())
     if text.startswith("/goal "):
         text = text[len("/goal "):]
@@ -159,7 +162,7 @@ def goal_text(condition, brief) -> str:
     goal = (f"/goal {text} Your brief is {brief}; read it first. File your report with `athena report` and end with a short "
             f"plain summary: the report it prints as filed is the report, and the goal is met once it is filed, whatever its status "
             f"(a BLOCKED or NEEDS_CONTEXT report with your question meets it too). Merging, approvals, undrafting and checks you "
-            f"cannot fix are out of scope. Also try SendMessage to {hq} once; if it fails, don't retry.")
+            f"cannot fix are out of scope.{NO_PR_CLAUSE if no_pr else ''} Also try SendMessage to {hq} once; if it fails, don't retry.")
     if len(goal) > GOAL_MAX:
         raise SpawnError(f"the goal is {len(goal)} characters with its clauses; at most {GOAL_MAX}. Move detail to the brief")
     return goal
@@ -219,7 +222,7 @@ def _wait_started(backend, record, timeout):
 
 def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, linear=None, title=None, model=None,
           effort=None, force=False, setup=True, ultracode=False, workflow_size=None, brief_check=True, gate=True,
-          fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude") -> dict:
+          fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude", no_pr=False) -> dict:
     repo = Path(os.path.expanduser(str(repo))).resolve()
     agent = agent or "claude"
     _check_agent(agent, ultracode)
@@ -254,13 +257,13 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
             raise SpawnError(f"the brief {brief_path} can't be read as text: {exc}")
     briefs = caps.get("brief")
     if briefs and brief_path:
-        found = briefs.problems(brief_path, goal or "")
+        found = briefs.problems(brief_path, goal or "", no_pr)
         if found and brief_check:
             raise SpawnError("the brief or goal would keep the goal evaluator saying not met:\n"
                              + "\n".join(f"- {p}" for p in found) + "\n(--skip-brief-check overrides)")
         skipped = found or None
     if goal and brief_path:
-        goal_for(agent, goal, store.path("briefs", f"{name}.md"))  # the path it is sent with: a launch never stops at its length
+        goal_for(agent, goal, store.path("briefs", f"{name}.md"), no_pr)  # the path it is sent with: a launch never stops at its length
     held = budget.over(3 if ultracode else 1)
     if held and not force_budget:
         raise SpawnError("this Mac has no room for another worker: " + "; ".join(held) + " (--force-budget goes past it)")
@@ -285,6 +288,8 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
               "label": label}
     if agent != "claude":
         record["agent"] = agent
+    if no_pr:
+        record["no_pr"] = True
     if ultracode:
         record.update(ultracode=True, workflow_size=workflow_size)
     if skipped:
@@ -314,7 +319,7 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
     except KeyboardInterrupt as exc:  # Ctrl-C in a long setup or start: the worker is not left live on record with its leftovers
         _fail(ctx, name, record, exc)
         raise
-    text = (goal_for(agent, goal, brief) if goal else prompt) or ""
+    text = (goal_for(agent, goal, brief, no_pr) if goal else prompt) or ""
     if outcome == "pending" and record.get("trust_skipped"):
         why = f"{why}; folder trust was not written: {record['trust_skipped']}"
     if outcome == "pending":
@@ -452,14 +457,29 @@ def _send_goal(backend, name, wait_box=0.0, busy_ok=False) -> dict:
         return {"name": name, "outcome": "sent"}
 
 
-def amend(ctx, name, condition) -> dict:
-    """A running worker's goal restated. It goes out when its Claude is next ready, so a busy worker is not interrupted."""
+def amend(ctx, name, condition=None, no_pr=False) -> dict:
+    """A running worker's goal restated. It goes out when its Claude is next ready, so a busy worker is not interrupted.
+    `no_pr`: its work needs no PR, from its next DONE on. With no condition, a goal it already has is left as it is, and one not
+    sent yet, or that may have to be sent again, says it too."""
+    if not condition and not no_pr:
+        raise SpawnError("amend needs a condition, or --no-pr")
     worker = ledger.get(name)
     if not worker or worker.get("state") != "live":
         raise SpawnError(f"no live worker named {name}")
     if not ledger.managed(worker):
         raise SpawnError(f"{name} is not on this backend; it belongs to the old athena")
-    text = goal_for(agents.agent_of(worker), condition, store.path("briefs", f"{name}.md"))
+    if no_pr and os.environ.get("ATHENA_WORKER") == name:
+        raise SpawnError("whether your work needs a PR is the chief of staff's to say: file BLOCKED and ask")
+    if not condition:
+        with _goal_lock(name):
+            now = ledger.get(name)
+            waiting = {k: now[k] + NO_PR_CLAUSE for k in ("goal_pending", "goal_unconfirmed") if now.get(k) and NO_PR_CLAUSE not in now[k]}
+            ledger.append("update", name, no_pr=True, **waiting)
+        return {"name": name, "no_pr": True}
+    no_pr = no_pr or bool(worker.get("no_pr"))
+    text = goal_for(agents.agent_of(worker), condition, store.path("briefs", f"{name}.md"), no_pr)
+    if no_pr:
+        ledger.append("update", name, no_pr=True)
     with _goal_lock(name):
         ledger.append("update", name, goal_amended=condition, pending_reason="its amended goal waits for it to be ready",
                       **ledger.goal_fields("amend", text, ledger.get(name)))
@@ -496,6 +516,7 @@ def _configure(p):
     p.add_argument("--skip-brief-check", action="store_true")
     p.add_argument("--no-fetch", action="store_true")
     p.add_argument("--no-gate", action="store_true", help="no report gate for this worker")
+    p.add_argument("--no-pr", action="store_true", help="this work ends without a PR: its DONE needs none")
     p.add_argument("--timeout", type=float, default=120.0)
     p.add_argument("--json", action="store_true")
 
@@ -518,7 +539,7 @@ def _run(args):
     out = spawn(caps.CTX, args.repo, args.branch, args.name, args.brief, args.goal, args.prompt, args.linear, args.title,
                 args.model, args.effort, args.force, not args.no_setup, args.ultracode, args.workflow_size,
                 not args.skip_brief_check, not args.no_gate, not args.no_fetch, args.timeout,
-                force_budget=args.force_budget, agent=args.agent)
+                force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr)
     _say_trust(out)
     if args.json:
         print(json.dumps(out, indent=1))
@@ -558,11 +579,12 @@ def _resume(args):
 
 def _amend_cfg(p):
     p.add_argument("name")
-    p.add_argument("condition", help="the new /goal condition")
+    p.add_argument("condition", nargs="?", help="the new /goal condition")
+    p.add_argument("--no-pr", action="store_true", help="its work needs no PR: its next DONE is accepted without one")
 
 
 def _amend(args):
-    out = amend(caps.CTX, args.name, args.condition)
+    out = amend(caps.CTX, args.name, args.condition, args.no_pr)
     print(json.dumps(out))
     return 0
 
@@ -591,4 +613,4 @@ def commands():
     return {"spawn": caps.Command(SUMMARY, _configure, _run),
             "resume": caps.Command("send a worker's waiting goal (Rex runs the sessions: a gone Claude comes back in Rex)",
                                    _resume_cfg, _resume),
-            "amend": caps.Command("restate a running worker's goal", _amend_cfg, _amend)}
+            "amend": caps.Command("restate a running worker's goal, or say its work needs no PR", _amend_cfg, _amend)}

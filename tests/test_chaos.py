@@ -1098,7 +1098,7 @@ esac
         self.assertEqual(self.cli("amend", "w", "a new condition").returncode, 0)
         self.assertEqual(len(self._fake()["typed"]), 1)
 
-    def test_i14_done_on_github_needs_a_pr_unless_the_brief_says_none(self):
+    def test_i14_done_on_github_needs_a_pr_unless_the_ledger_says_none(self):
         repo = self.repo()
         git(repo, "remote", "set-url", "--add", "--push", "origin", str(repo.parent / "origin.git"))
         path = self.worktree(repo)
@@ -1108,10 +1108,10 @@ esac
         report = {"status": "DONE", "verify": "x -> pass", "head": head, "pr": ""}
         self.assertIn("PR", hooks.refusal("x", report, str(path)))
         self.assertIsNone(hooks.refusal("x", {**report, "pr": "https://github.com/someone/thing/pull/3"}, str(path)))
-        brief_file = self.tmp / "brief.md"
-        brief_file.write_text("NOTES: There is no PR for this one.\n")
-        os.environ["ATHENA_BRIEF"] = str(brief_file)
-        self.assertIsNone(hooks.refusal("x", report, str(path)))
+        ledger.append("spawn", "w", repo=str(repo), path=str(path))
+        self.assertIn("PR", hooks.refusal("x", report, str(path), "w"))
+        ledger.append("update", "w", no_pr=True)
+        self.assertIsNone(hooks.refusal("x", report, str(path), "w"))
 
     def test_i14_a_repo_not_on_github_needs_no_pr(self):
         repo = self.repo()
