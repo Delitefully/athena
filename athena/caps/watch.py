@@ -74,6 +74,7 @@ def diff(prev: dict, cur: dict, retiring=frozenset()) -> list:
                 kind = "quiet"
             lines.append(Line(f"{name} report {status}", kind, name, "|".join(_told_as(report))))
         lines.extend(_pr_lines(name, before.get("pr") or {}, now.get("pr") or {}))
+        lines.extend(_conflict_lines(name, before, now))
     for name, before in prev.items():
         if name not in cur:
             lines.append(Line(f"{name} gone from the ledger", "quiet" if name in retiring else "wake", name))
@@ -103,11 +104,38 @@ def _pr_lines(name, was, now) -> list:
         lines.append(Line(f"{name} review {now['review']}", "wake", name))
     if now.get("state") != was.get("state"):
         lines.append(Line(f"{name} pr {str(now.get('state')).lower()}", "wake", name))
-    if now.get("mergeable") == "CONFLICTING" and was.get("mergeable") != "CONFLICTING":
-        lines.append(Line(f"{name} pr conflicts #{now.get('number')}", "wake", name))
-    elif was.get("mergeable") == "CONFLICTING" and now.get("mergeable") == "MERGEABLE":
-        lines.append(Line(f"{name} pr mergeable #{now.get('number')}", "routine", name))
     return lines
+
+
+def _answered(pr, before):
+    """GitHub's last word on whether the PR merges, and the head it was about. It forgets each time the base moves, and says UNKNOWN
+    until it has worked it out again: that is no word, so the one before it stands."""
+    if not pr:
+        return None
+    if pr.get("mergeable") in ("MERGEABLE", "CONFLICTING"):
+        return {"mergeable": pr["mergeable"], "head": pr.get("head")}
+    return _last_answer(before)
+
+
+def _last_answer(row):
+    """What a worker's snapshot row keeps. One written by 1.0.3 or before kept only that round's answer: an UNKNOWN there may hide a
+    conflict already told, so it stands as it is until GitHub says more."""
+    pr = row.get("pr")
+    return row["answered"] if "answered" in row else pr and {"mergeable": pr.get("mergeable"), "head": pr.get("head")}
+
+
+def _conflict_lines(name, before, now) -> list:
+    """A conflict is news once at each head, and again once the PR merged cleanly in between."""
+    was, answer = _last_answer(before), _last_answer(now)
+    if not answer:
+        return []
+    number = now["pr"].get("number")
+    if answer["mergeable"] == "CONFLICTING":
+        if not was or was["mergeable"] == "MERGEABLE" or was["head"] != answer["head"]:
+            return [Line(f"{name} pr conflicts #{number}", "wake", name, _short(answer["head"]))]
+    elif answer["mergeable"] == "MERGEABLE" and was and was["mergeable"] == "CONFLICTING":
+        return [Line(f"{name} pr mergeable #{number}", "routine", name)]
+    return []
 
 
 class Dedupe:
@@ -164,6 +192,7 @@ def snapshot(ctx, prev: dict, now: float, fetch=None) -> dict:
     return {r["name"]: {"state": r["state"], "detail": r.get("detail"), "report": r.get("report"),
                         "last_report": r.get("last_report"), "pr": pr_of.get(r["name"]),
                         "mergeable": (pr_of.get(r["name"]) or {}).get("mergeable"),
+                        "answered": _answered(pr_of.get(r["name"]), prev.get(r["name"]) or {}),
                         "quiet_s": quiet_seconds(r, now)} for r in rows}
 
 
