@@ -13,8 +13,8 @@ CONFLICTS, MERGEABLE = ("w pr conflicts #41", "wake"), ("w pr mergeable #41", "r
 OPENED = ("w pr opened https://github.com/o/r/pull/41", "wake")
 
 
-def pr(mergeable, head=A):
-    data = {"number": 41, "url": "https://github.com/o/r/pull/41", "state": "OPEN", "headRefOid": head, "headRefName": "b"}
+def pr(mergeable, head=A, number=41):
+    data = {"number": number, "url": f"https://github.com/o/r/pull/{number}", "state": "OPEN", "headRefOid": head, "headRefName": "b"}
     return prs.reduce(data if mergeable is None else {**data, "mergeable": mergeable})
 
 
@@ -72,6 +72,11 @@ class OneLineAConflict(Case):
                 self.known()
                 self.assertEqual(self.rounds(pr("CONFLICTING", A), *between, pr("CONFLICTING", B), pr("UNKNOWN", B), pr("CONFLICTING", B),
                                              every=60), [CONFLICTS, CONFLICTS])
+
+    def test_another_pr_from_the_same_head_is_told_for_itself(self):
+        self.known()
+        self.assertEqual(self.rounds(pr("CONFLICTING"), pr("UNKNOWN", number=42), pr("CONFLICTING", number=42)),
+                         [CONFLICTS, ("w pr conflicts #42", "wake")])
 
     def test_a_first_look_that_says_unknown_then_conflicting_is_told_once(self):
         self.assertEqual(self.rounds(pr("UNKNOWN"), pr("CONFLICTING"), pr("UNKNOWN"), pr("CONFLICTING")), [OPENED, CONFLICTS])

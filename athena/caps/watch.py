@@ -108,30 +108,34 @@ def _pr_lines(name, was, now) -> list:
 
 
 def _answered(pr, before):
-    """GitHub's last word on whether the PR merges, and the head it was about. It forgets each time the base moves, and says UNKNOWN
+    """GitHub's last word on whether the PR merges, and the PR and head it was about. It forgets each time the base moves, and says UNKNOWN
     until it has worked it out again: that is no word, so the one before it stands."""
     if not pr:
         return None
     if pr.get("mergeable") in ("MERGEABLE", "CONFLICTING"):
-        return {"mergeable": pr["mergeable"], "head": pr.get("head")}
+        return _answer(pr)
     return _last_answer(before)
+
+
+def _answer(pr):
+    return {key: pr.get(key) for key in ("mergeable", "number", "head")}
 
 
 def _last_answer(row):
     """What a worker's snapshot row keeps. One written by 1.0.3 or before kept only that round's answer: an UNKNOWN there may hide a
     conflict already told, so it stands as it is until GitHub says more."""
     pr = row.get("pr")
-    return row["answered"] if "answered" in row else pr and {"mergeable": pr.get("mergeable"), "head": pr.get("head")}
+    return row["answered"] if "answered" in row else pr and _answer(pr)
 
 
 def _conflict_lines(name, before, now) -> list:
-    """A conflict is news once at each head, and again once the PR merged cleanly in between."""
+    """A conflict is news once at each head of a PR, and again once the PR merged cleanly in between."""
     was, answer = _last_answer(before), _last_answer(now)
     if not answer:
         return []
-    number = now["pr"].get("number")
+    number = answer["number"]
     if answer["mergeable"] == "CONFLICTING":
-        if not was or was["mergeable"] == "MERGEABLE" or was["head"] != answer["head"]:
+        if not was or was["mergeable"] == "MERGEABLE" or (was["number"], was["head"]) != (number, answer["head"]):
             return [Line(f"{name} pr conflicts #{number}", "wake", name, _short(answer["head"]))]
     elif answer["mergeable"] == "MERGEABLE" and was and was["mergeable"] == "CONFLICTING":
         return [Line(f"{name} pr mergeable #{number}", "routine", name)]
