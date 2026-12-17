@@ -12,6 +12,9 @@ DEFAULTS = {
     "model": "opus",
     "effort": "high",
     "slack_channels": [],
+    # Ring HQ on replies in a thread the human started or replied in, in every channel they are in but external ones (named ext-...
+    # or ...-ext-..., or shared with another organization). False: only in slack_channels, as before.
+    "slack_threads": True,
     "slack_allow_bots": [],
     "slack_dm_active_minutes": 15,
     # The Claude app's Slack user id in this workspace (U...): a mention of it rings like "Claude, ...". None: names only.

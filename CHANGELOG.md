@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Replies in any of your Slack threads ring HQ.** A reply in a thread you started or replied in now rings
+  `slack-new <channel> <n> thread <ts>` in every channel you are in, not only `slack_channels`: within about two minutes when the
+  thread was active in the last day, five otherwise, and it is no longer held with a channel's other messages. `open_prs_channel`'s
+  threads ring too. External channels (`ext-…`, `…-ext-…`, or shared with another organization) are never read for it. A thread
+  stays followed until a week after its last reply. No Slack method is called more than 50 times a minute. On by default; config
+  `"slack_threads": false` turns it off. See `docs/watch.md`.
 - **Work that needs no PR can finish as DONE.** `athena spawn --no-pr` records it in the ledger, and `athena amend <w> --no-pr`
   sets it on a live worker. Such a worker's DONE needs no PR (VERIFY must still pass at its HEAD), and its row shows as
   `finished, not retired yet` under Done. The gate no longer looks for "no PR" in the brief, so a worker already running on such
