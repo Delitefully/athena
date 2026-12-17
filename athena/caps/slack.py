@@ -146,8 +146,17 @@ class _Metered:
         self._client, self._calls, self._now, self._began = client, calls, now, time.time()
         client.again = self.take
 
+    def age(self) -> float:
+        """Seconds into the pass."""
+        return time.time() - self._began
+
     def now(self) -> float:
-        return self._now + time.time() - self._began
+        return self._now + self.age()
+
+    def timed_out(self):
+        """Whether the last call did, taking it back: one made for the human's threads alone is no failed poll (`_follow`)."""
+        method, self._client.timed_out = getattr(self._client, "timed_out", None), None
+        return method
 
     def room(self, method) -> int:
         now = self.now()
@@ -175,7 +184,7 @@ CHANNEL_HOLD = 300
 CALLS_A_MINUTE = 50  # to any one method: Slack's documented floor for each one used here (Tier 3)
 CALL_WAIT = 15  # at that limit, the longest wait for a call's turn; past it the pass stops and the rest waits for the next
 DM_REPLIES = 10  # of a minute's conversations.replies, kept for the DMs' threads
-FOLLOW_UNTIL = 45  # seconds into a pass after which no channel or thread is begun, so a slow one never runs into READ_LIMIT
+FOLLOW_UNTIL = 55  # seconds into a pass after which no call is begun for the human's threads: READ_LIMIT, less a slow call
 ACTIVE = 86400  # a thread someone posted in this recently is read every pass, or every other one when there are too many
 ACTIVE_WITHIN = 2 * POLL_EVERY
 QUIET_AFTER, QUIET_WITHIN = 120, 240  # any other followed thread: not again before the first, and by the second
@@ -198,7 +207,7 @@ def _pages(client, method, key, **params) -> list:
 
 
 def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=None, open_prs=None, claude_user=None,
-         follow=False) -> list:
+         follow=False, late=0.0) -> list:
     """One pass, on any client with `call`: the conversations to ring, as (id, count, dm, active), and a thread's new replies as
     (id, count, dm, active, thread_ts). First sight starts at now. At most MOST conversations a pass, taken in turn, so every DM is
     read within a few passes. A rate limit stops the pass (RateLimited). A DM the human is replying in, at the top or in a thread,
@@ -207,10 +216,10 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
     not ring, unless it addresses Claude or athena (`_addressed`): a conversation with something new reads its `last_read`
     (`_last_read`), one call; without it, it rings as before. Each conversation is read newest first back to its cursor (`_read`);
     one more than a page behind catches up in one line, its count real. With `follow`, the human's threads in every internal channel
-    ring too, after those conversations are read (`_follow`)."""
+    ring too, after those conversations are read (`_follow`). `late`: how long after `now` the pass really begins."""
     now = time.time() if now is None else now
     state.pop("rate_limited", None)
-    client = _Metered(client, state.setdefault("calls", {}), now)
+    client = _Metered(client, state.setdefault("calls", {}), now + late)
     if not state.get("me"):
         state["me"] = client.call("auth.test").get("user_id")
     me, seen, last_mine = state["me"], state.setdefault("seen", {}), state.setdefault("mine", {})
@@ -253,7 +262,7 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
             done += 1
             continue
         done += 1
-        counted, app_posts = [], []
+        counted, app_posts = [], (state.get("app_posted") or {}).pop(conversation, [])  # those `_follow` read in its threads
         newest = oldest
         messages = sorted(history, key=lambda m: float(m.get("ts") or 0))
         followed = not dm and conversation in internal
@@ -282,11 +291,17 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
         seen[conversation] = newest
         threads, limited = [], False
         if followed:
-            found, limited = _read_due(client, state, [(conversation, t) for t, e in _followed(state, conversation).items() if _moved(e)],
-                                       me, now, allow_bots, claude_user, app_posts)
+            table = _followed(state, conversation)
+            found, stopped = _read_due(client, state, [(conversation, t) for t, e in table.items() if _moved(e)],
+                                       me, now, allow_bots, claude_user, {conversation: app_posts})
+            if stopped:
+                state["rate_limited"], limited = stopped.retry_after, True
             threads = [(thread, replies) for _, thread, replies in found]
-            theirs = {t for t, e in _followed(state, conversation).items() if e["whose"] == "me"}
-            counted = [c for c in counted if c[2] not in theirs]  # a reply also sent to the channel rings once, as its thread's
+            # a reply also sent to the channel rings once: as its thread's, or here while whose thread it is isn't settled
+            counted = [c for c in counted if (table.get(c[2]) or {}).get("whose") != "me"]
+            for ts, _, thread in counted:
+                if (table.get(thread) or {}).get("whose") == "?":
+                    table[thread].setdefault("told", []).append(ts)
         elif not (conversation == open_prs and conversation not in channels):
             parents = [m for m in messages if float(m.get("ts") or 0) >= now - THREAD_LOOKBACK]
             threads, limited = _threads(client, state, conversation, dm, parents, oldest, me, allow_bots, now, app_posts, claude_user)
@@ -449,10 +464,11 @@ def _threads(client, state, conversation, dm, messages, oldest, me, allow_bots, 
     return found, False
 
 
-def _new_replies(messages, thread, cursor, read, me, allow_bots, claude_user, broadcasts=False) -> tuple:
+def _new_replies(messages, thread, cursor, read, me, allow_bots, claude_user, broadcasts=False, told=()) -> tuple:
     """What one read of a thread says, by the rules of `_threads`: (replies that ring, the cursor after them, when the human replied
     through an app, when they last typed one). `read` is the human's read cursor there, unless the parent in `messages` has its own.
-    A reply also sent to the channel counts only with `broadcasts`; without it, it counts at the top."""
+    A reply also sent to the channel counts only with `broadcasts`, and not if it rang at the top already (`told`); without it, it counts
+    at the top."""
     head = next((m for m in messages if str(m.get("ts")) == thread), None) or {}
     read = _ts(head.get("last_read")) if "last_read" in head else read
     replies = sorted((m for m in messages if str(m.get("ts")) != thread and float(m.get("ts") or 0) > float(cursor)),
@@ -469,6 +485,8 @@ def _new_replies(messages, thread, cursor, read, me, allow_bots, claude_user, br
         if read is not None and float(newest) <= read and not _addressed(reply, claude_user):  # the human read it, and it is not to HQ
             continue
         if reply.get("subtype") not in COUNTED or (reply.get("subtype") == "thread_broadcast" and not broadcasts):
+            continue
+        if float(newest) in told:
             continue
         if reply.get("bot_id") and reply.get("bot_id") not in allow_bots:
             continue
@@ -502,6 +520,8 @@ def _list_channels(client, state, channels, now) -> list:
     internal = [str(c["id"]) for c in listed if not _external(c) and not c.get("is_archived")]
     first, seen = state.setdefault("follow_from", {}), state.setdefault("seen", {})
     for conversation in [c for c in first if c not in internal]:
+        if conversation in channels:
+            _give_back(state, conversation)
         for table in (first, state.get("followed") or {}, state.get("channel_read") or {}):
             table.pop(conversation, None)
     for conversation in internal:
@@ -520,16 +540,22 @@ def _list_channels(client, state, channels, now) -> list:
     return internal
 
 
+def _give_back(state, conversation):
+    """A configured channel's threads, as `_threads` keeps them: it reads them on from there, and tells nothing twice."""
+    for key, whose in (("threads", "me"), ("unsure_from", "?"), ("not_mine", "other")):
+        table = (state.get("followed") or {}).get(conversation) or {}
+        state.setdefault(key, {})[conversation] = {t: e["from"] for t, e in table.items() if e["whose"] == whose}
+
+
 def _unfollow(state, channels, rotation):
     """`slack_threads` turned off: what was kept for it goes, so turning it on again starts at now, and a configured channel's threads go
     on as they were read without it."""
     for conversation in state.pop("follow_from", None) or {}:
-        table = (state.get("followed") or {}).get(conversation) or {}
         if conversation in channels:
-            state.setdefault("threads", {})[conversation] = {t: e["from"] for t, e in table.items() if e["whose"] == "me"}
+            _give_back(state, conversation)
         elif conversation not in rotation:
             state["seen"].pop(conversation, None)
-    for key in ("followed", "internal", "channel_read"):
+    for key in ("followed", "internal", "channel_read", "app_posted", "follow_retry_at"):
         state.pop(key, None)
 
 
@@ -550,7 +576,7 @@ def _find(state, conversation, messages, oldest, me, now):
             if entry and entry["whose"] == "?":
                 since = entry["from"]
             if me in users or (parent.get("user") == me and parent.get("subtype") in COUNTED):
-                entry = table[thread] = {"whose": "me", "from": since, "last": latest, "read": 0}
+                entry = table[thread] = {"whose": "me", "from": since, "last": latest, "read": 0, "told": (entry or {}).get("told") or []}
             elif not parent.get("latest_reply") or int(parent.get("reply_users_count") or 0) <= len(users):
                 table.pop(thread, None)
                 continue
@@ -564,12 +590,13 @@ def _find(state, conversation, messages, oldest, me, now):
             entry["read"] = 0 if float(latest) > float(entry["from"]) else now
 
 
-def _read_due(client, state, due, me, now, allow_bots, claude_user, app_posts=None) -> tuple:
+def _read_due(client, state, due, me, now, allow_bots, claude_user, app_posts) -> tuple:
     """Reads each (channel, thread) of `due`, one conversations.replies call each, while the minute and the pass have room: the new
-    replies as [(channel, thread, count)], and whether a rate limit stopped it. Whatever was not read keeps its cursor and its turn."""
+    replies as [(channel, thread, count)], and the rate limit that stopped it, if one did. Whatever was not read keeps its cursor; one
+    that failed was `tried`, so the others go before it. The human's own replies through an app go in `app_posts`, by channel."""
     found = []
     for conversation, thread in due:
-        if client.room("conversations.replies") <= DM_REPLIES or client.now() - now > FOLLOW_UNTIL:
+        if client.room("conversations.replies") <= DM_REPLIES or client.age() > FOLLOW_UNTIL:
             break
         table = _followed(state, conversation)
         entry = table[thread]
@@ -577,13 +604,15 @@ def _read_due(client, state, due, me, now, allow_bots, claude_user, app_posts=No
         try:
             data = client.call("conversations.replies", channel=conversation, ts=thread, limit=200, **({"oldest": since} if since else {}))
         except RateLimited as exc:
-            state["rate_limited"] = exc.retry_after
-            return found, True
+            entry["tried"] = now
+            return found, exc
         except SlackError as exc:
             _skipped(exc)
+            entry["tried"] = now
             if str(exc).endswith(GONE):
                 del table[thread]
             continue
+        entry.pop("tried", None)
         messages = [m for m in data.get("messages") or [] if isinstance(m, dict)]
         more = bool(data.get("has_more") or (data.get("response_metadata") or {}).get("next_cursor"))
         newest = max([entry["last"], *(str(m.get("ts") or 0) for m in messages)], key=float)
@@ -599,14 +628,14 @@ def _read_due(client, state, due, me, now, allow_bots, claude_user, app_posts=No
                 table[thread] = {"whose": "other", "from": newest, "last": newest, "read": now}
                 continue
         count, cursor, by_app, _ = _new_replies(messages, thread, entry["from"], entry.get("last_read"), me, allow_bots, claude_user,
-                                                broadcasts=True)
-        if app_posts is not None:
-            app_posts += by_app
+                                                broadcasts=True, told=entry.get("told") or ())
+        if by_app:
+            app_posts.setdefault(conversation, []).extend(by_app)
         more = more and float(cursor) > float(entry["from"])
         entry.update({"from": cursor, "last": newest, "read": 0 if more else now})
         if count:
             found.append((conversation, thread, count))
-    return found, False
+    return found, None
 
 
 def _follow(client, state, channels, rotation, me, now, allow_bots, claude_user) -> list:
@@ -614,27 +643,36 @@ def _follow(client, state, channels, rotation, me, now, allow_bots, claude_user)
     one call each for the newest PAGE messages, to find threads and see which moved: as many as the minute has calls left, the one
     longest past its turn first, and a channel where the human has an active thread has its turn sooner. Then the threads themselves,
     whether or not their parent is still on that page: the moved ones, then whichever is due first. A channel's own messages never
-    ring from here. A thread is let go once a read found its last post THREAD_LOOKBACK old."""
+    ring from here. A thread is let go once a read found its last post THREAD_LOOKBACK old. What goes wrong here stays here
+    (`_stopped`): the DMs are read at their next pass as if it had not."""
     rings, active = [], lambda entry: now - float(entry["last"]) < ACTIVE
+    if now < float(state.get("follow_retry_at") or 0):
+        return rings
+    if client.age() > FOLLOW_UNTIL:
+        from athena.caps.watch import suppress
+        suppress("slack threads not read: no time left in this pass", f"the conversations before them took {client.age():.0f}s")
+        return rings
     try:
         internal = _list_channels(client, state, channels, now)
     except RateLimited as exc:
-        state["rate_limited"] = exc.retry_after
+        _stopped(client, state, exc, now)
         return rings
     except SlackError as exc:  # whose channels turned external can't be told: only those read anyway
         _skipped(exc)
         internal = [c for c in state.get("internal") or [] if c in rotation]
     read, seen = state.setdefault("channel_read", {}), state["seen"]
-    half = (client.now() - now + FOLLOW_UNTIL) / 2  # of the time left: however slow Slack is, the threads found before are read too
+    half = (client.age() + FOLLOW_UNTIL) / 2  # of the time left: however slow Slack is, the threads found before are read too
     hot = {c for c in internal if any(e["whose"] == "me" and active(e) for e in _followed(state, c).values())}
     for conversation in sorted((c for c in internal if c not in rotation),
                                key=lambda c: float(read.get(c) or 0) + (HOT_WITHIN if c in hot else COLD_WITHIN)):
-        if client.room("conversations.history") <= 0 or client.now() - now > half:
+        if client.room("conversations.history") <= 0 or client.age() > half:
             break
         try:
             page = client.call("conversations.history", channel=conversation, limit=PAGE)
         except RateLimited as exc:
-            state["rate_limited"] = exc.retry_after
+            read[conversation] = now  # its turn is over, so one that always hangs never keeps the others waiting
+            if _stopped(client, state, exc, now):
+                break  # only this step: the threads known are read yet
             return rings
         except SlackError as exc:
             _skipped(exc)
@@ -651,10 +689,15 @@ def _follow(client, state, channels, rotation, me, now, allow_bots, claude_user)
                 paged = entry.get("paged")
                 if conversation in rotation and paged and paged == read.get(conversation) and now - paged < ACTIVE_WITHIN:
                     within = now  # its channel's next turn shows whether it moved, the pass after this at the latest: after all others
-                due.append((entry["read"] + within, conversation, thread))
+                due.append((max(entry["read"], entry.get("tried") or 0) + within, conversation, thread))
             elif entry["whose"] == "?":
-                due.append((ACTIVE_WITHIN if _moved(entry) else now + QUIET_WITHIN, conversation, thread))
-    found, _ = _read_due(client, state, [(c, t) for _, c, t in sorted(due)], me, now, allow_bots, claude_user)
+                due.append(((entry.get("tried") or 0) + ACTIVE_WITHIN if _moved(entry) else now + QUIET_WITHIN, conversation, thread))
+    posted = {}
+    found, stopped = _read_due(client, state, [(c, t) for _, c, t in sorted(due)], me, now, allow_bots, claude_user, posted)
+    if stopped:
+        _stopped(client, state, stopped, now)
+    for conversation in [c for c in posted if c in channels]:
+        state.setdefault("app_posted", {}).setdefault(conversation, []).extend(posted[conversation])
     rings += [(conversation, count, False, False, thread) for conversation, thread, count in found]
     for table in (state.get("followed") or {}).values():
         for thread in [t for t, e in table.items() if (e["read"] if e["whose"] == "me" else now) - float(e["last"]) > THREAD_LOOKBACK]:
@@ -677,14 +720,28 @@ def _record_posts(message):
         store.write_json(target, data, indent=2)
 
 
-def hold_channels(state, rings, now, follow=False) -> list:
-    """A channel wakes HQ at most once in CHANNEL_HOLD, its count summed meanwhile; a DM at once, and with `follow` a thread too: it is
-    the human's own. Without it a channel's thread is held on its own, as `<channel> <thread_ts>`."""
+def _stopped(client, state, exc, now) -> bool:
+    """Whether it was a timeout. A call made for the human's threads alone hung, or Slack asked for a pause. Their reading stops for this pass and, after a 429,
+    for as long as Slack said; the DMs go on, unless what Slack limited is the method that reads them."""
+    if client.timed_out():
+        from athena.caps.watch import suppress
+        suppress(f"slack {exc.method} timed out reading the human's threads", "what it was for waits for the next pass")
+        return True
+    if str(exc).startswith("conversations.history") and exc.retry_after:
+        state["rate_limited"] = exc.retry_after
+    else:
+        state["follow_retry_at"] = now + float(exc.retry_after)
+    return False
+
+
+def hold_channels(state, rings, now, at_once=()) -> list:
+    """A channel wakes HQ at most once in CHANNEL_HOLD, its count summed meanwhile; a DM at once, and a thread of a channel in `at_once`
+    too: it is the human's own. Any other channel's thread is held on its own, as `<channel> <thread_ts>`."""
     told, waiting = state.setdefault("channel_told", {}), state.setdefault("channel_held", {})
     out = []
     for ring in rings:
         conversation, count, dm = ring[:3]
-        if dm or (follow and len(ring) > 4):
+        if dm or (len(ring) > 4 and conversation in at_once):
             out.append(ring)
             continue
         key = " ".join((conversation, *ring[4:]))
@@ -731,8 +788,8 @@ def tick(ctx, now):
     try:
         rings = poll(client, state, config.get("slack_channels") or [], config.get("slack_allow_bots") or [],
                      config.get("slack_dm_active_minutes"), now, config.get("open_prs_channel") or None,
-                     config.get("slack_claude_user") or None, follow)
-        rings = hold_channels(state, rings, now, follow)
+                     config.get("slack_claude_user") or None, follow, max(0.0, time.time() - now))
+        rings = hold_channels(state, rings, now, state.get("internal") or ())
         limited = state.pop("rate_limited", None)
         if limited:
             state["retry_at"] = now + float(limited)

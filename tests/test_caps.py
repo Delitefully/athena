@@ -1101,6 +1101,115 @@ class SlackMyThreads(Case):
         self.assertLess(max(took[True]), 300)
         self.assertLess(max(took[False]), 600)
 
+    def test_a_configured_channel_that_turns_external_or_is_left_rings_nothing_again(self):
+        for change in (lambda c: self.slack.channels[c].update(is_ext_shared=True), lambda c: self.slack.channels.pop(c)):
+            self.state, self.slack = {}, Workspace(self.T0)
+            self.slack.channel("C0WATCHED")
+            mine = self.slack.post("C0WATCHED", self.T0 - 50, "ME")
+            self.lines(0, ("C0WATCHED",)), self.lines(60, ("C0WATCHED",))
+            for at in (120, 180, 240):
+                self.slack.reply("C0WATCHED", mine, self.T0 + at - 10, "U1")
+                self.assertEqual(self.lines(at, ("C0WATCHED",)), [f"slack-new C0WATCHED 1 thread {mine}"])
+            change("C0WATCHED")
+            self.assertEqual([line for at in (300, 360, 420) for line in self.lines(at, ("C0WATCHED",))], [])
+
+    def test_the_cap_holds_on_the_real_clock_when_the_watchs_loop_runs_late(self):
+        self.slack = Workspace(self.T0, dms=[f"D{n:03}" for n in range(71)], takes=0.15)
+        for n in range(49):
+            self.slack.channel(f"C0PUB{n:03}")
+        for n in range(20):  # `now` is taken as a loop begins; a worker's retire may hold Slack's turn in it for seconds
+            self.slack.clock = self.T0 + n * 61 + (n % 2) * 10
+            with mock.patch.object(slack.time, "time", lambda: self.slack.clock), mock.patch.object(slack.time, "sleep", self.sleep):
+                slack.poll(self.slack, self.state, [], now=self.T0 + n * 61, follow=True, late=(n % 2) * 10)
+        self.assertLessEqual(self.most_a_minute("conversations.history"), 50)
+
+    def sleep(self, seconds):
+        self.slack.clock += seconds
+
+    def test_a_channel_that_always_hangs_costs_the_dms_nothing_and_the_other_threads_little(self):
+        real_tick, real = slack.tick, self.slack.call
+        self.slack.dms = ["D0ABCDEF1"]
+        self.slack.channel("C0HANGS"), self.slack.channel("C0PUBLIC")
+        mine = self.slack.post("C0PUBLIC", self.T0 - 50, "ME")
+        hung = self.slack.post("C0PUBLIC", self.T0 - 60, "ME")
+
+        def call(method, **params):
+            if params.get("channel") == "C0HANGS" or (self.slack.clock > self.T0 + 600 and params.get("ts") == hung):
+                self.slack.clock += 30
+                self.slack.timed_out = method
+                raise slack.TimedOut(method, 30)
+            return real(method, **params)
+        self.slack.call = call
+        self.stub("security", "a-token")
+        told = []
+        with mock.patch.object(slack, "Client", lambda token: self.slack), mock.patch.object(slack.time, "time", lambda: self.slack.clock):
+            for n in range(30):
+                self.slack.clock, self.slack.timed_out = self.T0 + n * 80, None
+                if n == 12:
+                    self.slack.reply("C0PUBLIC", hung, self.T0 + n * 80 - 20, "U1")
+                if n >= 12 and n % 4 == 0:
+                    self.slack.reply("C0PUBLIC", mine, self.T0 + n * 80 - 10, "U1")
+                told.append([line.text for line in real_tick(caps.CTX, self.slack.clock)])
+        self.assertEqual(len([c for c in self.slack.asked("conversations.history") if c == "D0ABCDEF1"]), 29, "read every pass but the first")
+        rang = [n for n, lines in enumerate(told) if lines]
+        self.assertEqual([line for lines in told for line in lines], [f"slack-new C0PUBLIC 1 thread {mine}"] * 5)
+        self.assertTrue(all(n % 4 <= 2 for n in rang), f"each within two passes: {rang}")
+        self.assertIn("timed out", store.path("logs", "watch-suppressed.log").read_text())
+
+    def test_a_rate_limit_on_threads_alone_pauses_threads_alone(self):
+        self.slack.dms = ["D0ABCDEF1"]
+        self.slack.channel("C0PUBLIC")
+        mine = self.slack.post("C0PUBLIC", self.T0 - 50, "ME")
+        self.lines(0), self.lines(60)
+        self.slack.reply("C0PUBLIC", mine, self.T0 + 70, "U1")
+        self.slack.limit = {"conversations.replies": 0}
+        self.assertEqual(self.lines(120), [])
+        self.assertNotIn("rate_limited", self.state, "`tick` would put off the DMs too")
+        self.slack.limit = {}
+        self.assertEqual(self.lines(140), [], "not before Slack's Retry-After")
+        self.assertEqual(self.lines(180), [f"slack-new C0PUBLIC 1 thread {mine}"])
+
+    def test_threads_are_read_on_a_slow_slack_too_and_a_pass_with_no_time_for_them_says_so(self):
+        for takes in (0.8, 1.15):
+            self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(71)], takes=takes)
+            mine = self.slack.post(self.slack.channel("C0PUBLIC"), self.T0 - 50, "ME")
+            for n in range(6):
+                self.lines(n * 80)
+            self.slack.reply("C0PUBLIC", mine, self.T0 + 470, "U1")
+            self.assertEqual(self.lines(480) + self.lines(560), [f"slack-new C0PUBLIC 1 thread {mine}"], takes)
+        self.slack.takes = 1.45
+        self.lines(640)
+        self.assertIn("no time left", store.path("logs", "watch-suppressed.log").read_text())
+
+    def test_what_hq_posted_in_a_thread_still_leaves_the_channels_read_cursor_untrusted(self):
+        self.slack.dms = [f"D{n:03}" for n in range(60)]
+        for first in range(4):
+            self.state = {}
+            self.slack.channels, self.slack.messages, self.slack.threads = {}, {}, {}
+            mine = self.slack.post(self.slack.channel("C0WATCHED"), self.T0 - 50, "ME")
+            at = 60 * (6 + first)
+            for n in range(6 + first):
+                self.lines(n * 60, ("C0WATCHED",))
+            self.slack.post("C0WATCHED", self.T0 + at - 30, "U1")
+            self.slack.reply("C0WATCHED", mine, self.T0 + at - 20, "ME", app_id=CLAUDE_APP)
+            real = Workspace.call
+
+            def call(method, **params):
+                found = real(self.slack, method, **params)
+                return {"channel": {"last_read": f"{self.T0 + at - 20:.6f}"}} if method == "conversations.info" else found
+            with mock.patch.object(self.slack, "call", call):
+                self.assertEqual(self.lines(at, ("C0WATCHED",)) + self.lines(at + 60, ("C0WATCHED",)), ["slack-new C0WATCHED 1"], first)
+
+    def test_a_reply_also_sent_to_the_channel_rings_once_in_a_thread_not_settled_yet(self):
+        joined = self.slack.post(self.slack.channel("C0WATCHED"), self.T0 - 900, "U1")
+        self.lines(0, ("C0WATCHED",)), self.lines(60, ("C0WATCHED",))
+        for n in range(260):
+            self.slack.reply("C0WATCHED", joined, self.T0 + 61 + n / 10, f"U{n % 9}")
+        self.slack.reply("C0WATCHED", joined, self.T0 + 90, "ME")  # past the first page of 200
+        self.slack.reply("C0WATCHED", joined, self.T0 + 100, "U2", subtype="thread_broadcast")
+        told = [r for at in (120, 180, 240, 300) for r in self.pass_at(at, ("C0WATCHED",))]
+        self.assertEqual(sum(r[1] for r in told), 261, told)
+
     def test_a_slow_pass_begins_nothing_new_near_its_limit(self):
         self.slack = Workspace(self.T0, dms=[f"D{n:03}" for n in range(30)], takes=0.9)
         threads = [(c, self.slack.post(c, self.T0 - 50, "ME")) for c in (self.slack.channel(f"C0PUB{n:03}") for n in range(40))]
