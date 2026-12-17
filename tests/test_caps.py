@@ -1025,8 +1025,8 @@ class SlackMyThreads(Case):
         kept = store.path("slack-rex.json").read_text()
         self.assertNotIn("secret", kept)
 
-    def simulate(self, takes, every=60, dms=71, channels=49, hours=2, threads_in=range(8), each=3, quiet_in=range(8, 20)):
-        """Hours of passes with the human's real counts, each call taking `takes` s: (seconds from each reply to the end of the pass
+    def simulate(self, takes, every=60, dms=80, channels=50, hours=2, threads_in=range(8), each=3, quiet_in=range(8, 20)):
+        """Hours of passes with many DMs and channels, each call taking `takes` s: (seconds from each reply to the end of the pass
         that rang it, by kind), the calls, and the times each DM was read."""
         self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(dms)], takes=takes)
         names = [self.slack.channel(f"C0PUB{n:03}", name=f"room-{n}") for n in range(channels)]
@@ -1069,8 +1069,8 @@ class SlackMyThreads(Case):
     def test_the_dms_are_read_exactly_as_without_it(self):
         read = {}
         for follow in (False, True):
-            self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(71)], takes=0.15)
-            for n in range(49):
+            self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(80)], takes=0.15)
+            for n in range(50):
                 channel = self.slack.channel(f"C0PUB{n:03}")
                 for m in range(3):
                     self.slack.post(channel, self.T0 - 50 - m, "ME")
@@ -1080,15 +1080,15 @@ class SlackMyThreads(Case):
         self.assertEqual(read[True], read[False], "the same DMs, at the same second")
 
     def test_how_soon_a_thread_they_just_started_is_found(self):
-        self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(71)], takes=0.15)
-        names = [self.slack.channel(f"C0PUB{n:03}") for n in range(49)]
+        self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(80)], takes=0.15)
+        names = [self.slack.channel(f"C0PUB{n:03}") for n in range(50)]
         for n in range(8):  # where they have an active thread
             self.slack.post(names[n], self.T0 - 100, "ME")
         posted, took = {}, {True: [], False: []}
         for n in range(150):
             at = n * 80
             if n > 15:
-                channel = names[n * 7 % 49]
+                channel = names[n * 7 % 50]
                 if all(channel != c for c, _ in posted):
                     posted[(channel, self.slack.post(channel, self.T0 + at - 79, "ME"))] = self.T0 + at - 79
             self.pass_at(at)
@@ -1114,8 +1114,8 @@ class SlackMyThreads(Case):
             self.assertEqual([line for at in (300, 360, 420) for line in self.lines(at, ("C0WATCHED",))], [])
 
     def test_the_cap_holds_on_the_real_clock_when_the_watchs_loop_runs_late(self):
-        self.slack = Workspace(self.T0, dms=[f"D{n:03}" for n in range(71)], takes=0.15)
-        for n in range(49):
+        self.slack = Workspace(self.T0, dms=[f"D{n:03}" for n in range(80)], takes=0.15)
+        for n in range(50):
             self.slack.channel(f"C0PUB{n:03}")
         for n in range(20):  # `now` is taken as a loop begins; a worker's retire may hold Slack's turn in it for seconds
             self.slack.clock = self.T0 + n * 61 + (n % 2) * 10
@@ -1191,7 +1191,7 @@ class SlackMyThreads(Case):
 
     def test_threads_are_read_on_a_slow_slack_too_and_a_pass_with_no_time_for_them_says_so(self):
         for takes in (0.8, 1.15):
-            self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(71)], takes=takes)
+            self.state, self.slack = {}, Workspace(self.T0, dms=[f"D{n:03}" for n in range(80)], takes=takes)
             mine = self.slack.post(self.slack.channel("C0PUBLIC"), self.T0 - 50, "ME")
             for n in range(6):
                 self.lines(n * 80)
@@ -1278,7 +1278,7 @@ class SlackMyThreads(Case):
         self.assertEqual(sorted(told), [f"slack-new {dm} 1850 dm" for dm in self.slack.dms])
         self.assertLessEqual(self.most_a_minute("conversations.history"), 50)
 
-    def test_the_call_budget_and_the_latency_at_the_humans_own_counts(self):
+    def test_the_call_budget_and_the_latency_with_many_dms_and_channels(self):
         for takes, every in ((0.15, 60), (0.3, 80)):
             with self.subTest(takes=takes, every=every):
                 took, spent = self.simulate(takes, every)
