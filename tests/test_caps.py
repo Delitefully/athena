@@ -1156,6 +1156,26 @@ class SlackMyThreads(Case):
         self.assertTrue(all(n % 4 <= 2 for n in rang), f"each within two passes: {rang}")
         self.assertIn("timed out", store.path("logs", "watch-suppressed.log").read_text())
 
+    def test_a_thread_read_that_fails_in_open_prs_never_holds_back_a_dm(self):
+        for error in (slack.RateLimited("conversations.replies", 30), slack.TimedOut("conversations.replies", 30)):
+            self.state, self.slack = {}, Workspace(self.T0, dms=["D0ABCDEF1"])
+            mine = self.slack.post(self.slack.channel("C0PRS"), self.T0 - 50, "ME")
+            for at in (0, 60, 120):
+                self.lines(at, open_prs="C0PRS")
+            self.slack.reply("C0PRS", mine, self.T0 + 130, "U1"), self.slack.post("D0ABCDEF1", self.T0 + 131, "U1")
+            real = self.slack.call
+
+            def call(method, **params):
+                if method == "conversations.replies":
+                    self.slack.timed_out = method if isinstance(error, slack.TimedOut) else None
+                    raise error
+                return real(method, **params)
+            with mock.patch.object(self.slack, "call", call):
+                self.assertEqual(self.lines(180, open_prs="C0PRS"), ["slack-new D0ABCDEF1 1 dm"])
+            self.assertNotIn("rate_limited", self.state)
+            self.assertIsNone(getattr(self.slack, "timed_out", None))
+            self.assertEqual(self.lines(240, open_prs="C0PRS"), [f"slack-new C0PRS 1 thread {mine}"])
+
     def test_a_rate_limit_on_threads_alone_pauses_threads_alone(self):
         self.slack.dms = ["D0ABCDEF1"]
         self.slack.channel("C0PUBLIC")

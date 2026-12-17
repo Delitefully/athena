@@ -237,6 +237,7 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
             try:
                 _list_channels(client, state, channels, now)
             except SlackError as exc:  # the next pass lists them, and their first sight is then
+                client.timed_out()
                 _skipped(exc)
         state["polled"] = now
         return []
@@ -292,7 +293,9 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
         threads, limited = [], False
         if followed:
             table = _followed(state, conversation)
-            found, stopped = _read_due(client, state, [(conversation, t) for t, e in table.items() if _moved(e)],
+            # #open-prs's, read for nothing else, wait for `_follow`, where a hang or a 429 is kept off the DMs
+            moved = [(conversation, t) for t, e in table.items() if _moved(e)] if conversation in channels else []
+            found, stopped = _read_due(client, state, moved,
                                        me, now, allow_bots, claude_user, {conversation: app_posts})
             if stopped:
                 state["rate_limited"], limited = stopped.retry_after, True
@@ -721,8 +724,8 @@ def _record_posts(message):
 
 
 def _stopped(client, state, exc, now) -> bool:
-    """Whether it was a timeout. A call made for the human's threads alone hung, or Slack asked for a pause. Their reading stops for this pass and, after a 429,
-    for as long as Slack said; the DMs go on, unless what Slack limited is the method that reads them."""
+    """Whether it was a timeout. A call made for the human's threads alone hung, or Slack asked for a pause. Their reading stops, for this
+    pass or, after a 429, as long as Slack said. The DMs go on, unless what Slack limited is the method that reads them."""
     if client.timed_out():
         from athena.caps.watch import suppress
         suppress(f"slack {exc.method} timed out reading the human's threads", "what it was for waits for the next pass")
@@ -730,7 +733,7 @@ def _stopped(client, state, exc, now) -> bool:
     if str(exc).startswith("conversations.history") and exc.retry_after:
         state["rate_limited"] = exc.retry_after
     else:
-        state["follow_retry_at"] = now + float(exc.retry_after)
+        state["follow_retry_at"] = client.now() + float(exc.retry_after)
     return False
 
 

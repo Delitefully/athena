@@ -179,9 +179,9 @@ When calls take a second or more, the DMs use up most of the pass and threads ca
 says so in `logs/watch-suppressed.log`.
 
 **Calls.** No Slack method is called more than 50 times in any minute (`CALLS_A_MINUTE`), Slack's documented floor for each, with pages
-and retries counted. DMs come first: they are read at the very moments they were before, unless they alone would pass the limit. At the limit, or at a 429, the pass stops, and
-what it did not read keeps its cursor for the next. A call made only for these threads that hangs, or that Slack limits, stops them and
-not the DMs, unless the limit is on `conversations.history`, which the DMs need too.
+and retries counted. DMs come first: they are read at the very moments they were before, unless they alone would pass the limit, or
+Slack answers 429 to `conversations.history`, which both need. At the limit, or at a 429, the pass stops, and what it did not read
+keeps its cursor for the next. Any other call made only for these threads that hangs, or that Slack limits, stops them and not the DMs.
 
 **Still missed**, and left to the sweep: a thread whose parent was over seven days old, or not among its channel's newest 100 messages,
 when its channel was read; one that got a reply after seven quiet days; and replies in external channels.
