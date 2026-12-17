@@ -3,7 +3,7 @@
 `athena watch` is the long-running loop that turns state changes into lines and wakes HQ for the ones that matter
 (`athena/caps/watch.py`; HQ's side is the line table in `plugin/skills/athena/SKILL.md` §3). This page covers
 acting when the human closes a worker's window in Rex, the AI reviewers' threads on followed PRs, the CI doorbell on main, lines
-held while HQ is busy, and how the Slack doorbell reads a conversation.
+held while HQ is busy, how the Slack doorbell reads a conversation, and the human's threads in every channel.
 
 ## A worker's window closed in Rex
 
@@ -126,8 +126,9 @@ Each pass reads up to 40 conversations in turn (`athena/caps/slack.py`). One con
 back to its cursor (`seen` in `slack-rex.json`): one call when fewer than 100 messages came since, at most 20 pages. It never passes
 Slack's `oldest`: given without `latest`, Slack answers with the oldest page after it, so a conversation with more than 100 messages
 in seven days never showed its newest ones and its cursor stuck. The first page, at least the newest 100
-messages, is where threads' parents within seven days are found. A conversation more than a page behind its cursor catches up in one
-line, `slack-new <id> <n>`, `n` its real count with its threads' new replies in it, rather than a line per thread.
+messages, is where threads' parents within seven days are found. A DM more than a page behind its cursor catches up in one
+line, `slack-new <id> <n>`, `n` its real count with its threads' new replies in it, rather than a line per thread. A channel does
+too with `slack_threads` off; with it on, its threads keep their own lines.
 
 What the human sent through an app is not the human: a message from their account that carries an `app_id`, as HQ's sends through
 the Claude connector do (a typed one never has one), does not mark the DM active, so a reply to it rings at once.
@@ -139,6 +140,61 @@ as before, and says why once in `logs/watch-suppressed.log`; a cursor at or past
 send may have moved it) is not trusted either, and rings as before. A message or reply whose text addresses Claude or athena (the word
 `claude` or `athena`, any case, or a mention of the Claude app's user, config `slack_claude_user`) rings whether the human read it or not, as HQ must
 answer it; the text is only matched in memory, and nothing of it is kept or logged.
+
+## The human's threads in every channel
+
+A reply by someone else in a thread the human started or replied in rings `slack-new <channel> <n> thread <ts>`, in every public or
+private channel they are in, whether or not it is in `slack_channels`, and is never held for five minutes. What HQ posted from their
+account through the Claude app is theirs too, so a reply under it rings. On by default; `"slack_threads": false` in config.json turns
+it off, and threads are then followed only in DMs and `slack_channels`, as before. Turning it on, or joining a channel, starts at now:
+no older reply rings.
+
+**External channels are left out**: one whose name starts with `ext-` or contains `-ext-`, or that Slack marks as shared with another
+organization (`is_ext_shared`). They are looked for in the channel listing on every turn, and not one of their messages is read. The
+one exception is a channel listed by hand in `slack_channels`, which goes on ringing as it did.
+
+In a channel followed only for its threads, `open_prs_channel` among them, top-level messages never ring. A reply also sent to the
+channel rings once, as its thread's reply (in `slack_channels` too). The rules above hold here: the human's own posts, bots, what they
+already read, and what addresses Claude or athena.
+
+**How it reads them.** A pass (`poll` in `athena/caps/slack.py`) reads the DMs and `slack_channels` as ever, the latter with their
+threads, and its lines go out. The other threads are read on the watch's next turn, about 20 seconds later (`read_threads`), so no DM's
+line waits for them:
+
+1. It finds threads. One `conversations.history` call reads a channel's newest 100 messages, for as many channels as the minute has
+   calls left after the pass, which takes 40 and has two more kept for it. A channel where the human has a thread active in the last 24 hours has its turn sooner.
+2. It reads the threads it knows, with `conversations.replies`, whether or not their parent is still among those 100: first those
+   that have something new, then the ones waiting longest. A thread is kept until seven days after its last reply.
+
+When both a pass and the threads' turn are due, the pass goes first, and the log says the threads were not read. After three such
+passes in a row the threads have a short turn (15 seconds).
+
+**How soon.** The threads have one turn after each pass, so about every 60 to 80 seconds:
+
+| A reply in | Reaches HQ within | Why |
+|---|---|---|
+| a followed thread someone posted in during the last 24 hours | 220 s; usually one turn | read every turn, or every other one when calls run short: two turns, and the second one's length |
+| any other followed thread | 300 s | read again 120 to 240 s after its last read, then that turn's length |
+| a thread the human has only just started or joined | two passes in `slack_channels` and `open_prs_channel`; else 4 to 7 minutes in a channel where they have an active thread, and 8 to 10 in any other | it must be found first, and only about 8 channels are read a turn |
+
+The last row is the price of the call limit, in an example with 80 DMs and 50 channels, 8 to 35 of them with an active thread. The
+first two hold up to about 40 active and 50 other threads whose parents are no longer in their channel's newest 100, while a Slack call
+takes 0.3 s or less; at 0.5 s, up to about 16 and 20. Past that, both stretch, to many minutes when a call takes a second.
+
+**Calls.** No Slack method is called more than 50 times in any minute (`CALLS_A_MINUTE`), Slack's documented floor for each, with pages
+and retries counted. At the limit, or at a 429, the reading stops, and what was not read keeps its cursor for the next turn. A call in
+the threads' turn that hangs, or that Slack limits, stops the threads and not the DMs, unless the limit is on `conversations.history`,
+which the DMs need too. An error nobody expected in reading a thread drops no DM's line and no reply: that thread or channel is read
+again from where it was.
+
+**What it costs the DMs.** A pass takes as long as it did without this, and its lines go out as soon as it is done. (Only one that
+needs many more calls than the last, with several reads tried again, can wait for the minute's limit, up to 15 seconds a call, or
+leave its last DMs to the next pass.) But the watch naps 20 seconds after each turn, and the threads' turn is one more, so the next
+pass can begin some seconds later, or sooner, than it would have. In a simulation with 80 DMs, the longest time between two reads of
+one DM went from 135 to 150 seconds when a call takes 0.15 s, and from 123 to 162 when it takes 0.5 s.
+
+**Still missed**, and left to the sweep: a thread whose parent was over seven days old, or not among its channel's newest 100 messages,
+when its channel was read; one that got a reply after seven quiet days; and replies in external channels.
 
 ## When GitHub or Slack hangs
 
