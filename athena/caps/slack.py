@@ -144,6 +144,7 @@ class _Metered:
 
     def __init__(self, client, calls, now, until):
         self._client, self._calls, self._now, self._began, self.until = client, calls, now, time.time(), until
+        self._made = {}
         client.again = self.take
 
     def age(self) -> float:
@@ -163,6 +164,10 @@ class _Metered:
         self._calls[method] = [at for at in self._calls.get(method) or [] if now - 60 < at <= now]
         return CALLS_A_MINUTE - len(self._calls[method])
 
+    def made(self, method) -> int:
+        """The calls made with this client so far."""
+        return self._made.get(method, 0)
+
     def take(self, method):
         while self.room(method) <= 0:
             wait = self._calls[method][0] + 60 - self.now()
@@ -170,6 +175,7 @@ class _Metered:
                 raise Spent(method)
             time.sleep(max(wait, 0.01))
         self._calls[method].append(self.now())
+        self._made[method] = self.made(method) + 1
 
     def call(self, method, **params) -> dict:
         self.take(method)
@@ -184,6 +190,7 @@ CHANNEL_HOLD = 300
 CALLS_A_MINUTE = 50  # to any one method: Slack's documented floor for each one used here (Tier 3)
 CALL_WAIT = 15  # at that limit, the longest wait for a call's turn; past it the pass stops and the rest waits for the next
 DM_REPLIES = 10  # of a minute's conversations.replies, kept for the DMs' threads
+PASS_SPARE = 2  # of a minute's conversations.history, kept for a pass beyond what the last one took: a read tried again, a second page
 THREADS_UNTIL = 55  # seconds into a pass after which no thread of a channel is begun: READ_LIMIT, less a slow call
 THREADS_LEAST = 15  # seconds the human's threads have at least, when their turn comes late
 THREADS_WAIT = 3  # passes after which their turn comes before the next one, should each have taken the loop's every turn
@@ -232,7 +239,7 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
     if open_prs and open_prs not in channels:
         conversations.append((open_prs, False))
     conversations += [(c["id"], True) for c in _pages(client, "users.conversations", "channels", types="im,mpim", exclude_archived="true")]
-    state["pass_reads"] = min(len(conversations), MOST)
+    state["pass_reads"], began = min(len(conversations), MOST), client.made("conversations.history")
     if first_poll:  # first sight starts at now, for every conversation listed, read this pass or not
         for conversation, _ in conversations:
             seen.setdefault(conversation, str(now))
@@ -260,15 +267,17 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
             done += 1
             continue
         done += 1
-        counted, app_posts = [], (state.get("app_posted") or {}).pop(conversation, [])  # those `read_threads` found in its threads
+        counted, app_posts = [], []
         newest = oldest
         messages = sorted(history, key=lambda m: float(m.get("ts") or 0))
         followed = not dm and conversation in internal
         if followed:
             try:
                 _find(state, conversation, messages, oldest, me, now)
-            except Exception as exc:  # whatever breaks here, the DMs ring
+            except Exception as exc:  # whatever breaks here, the DMs ring, and the channel is read again from where it was
                 _broke(exc)
+                continue
+            app_posts += (state.get("app_posted") or {}).pop(conversation, [])  # those `read_threads` found in its threads
         for message in messages:
             if float(message.get("ts") or 0) <= float(oldest):
                 continue
@@ -292,22 +301,21 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
         seen[conversation] = newest
         threads, limited = [], False
         if followed:
+            table = _followed(state, conversation)
             try:
-                table = _followed(state, conversation)
                 # #open-prs's, read for nothing else, wait for `read_threads`, where a hang or a 429 is kept off the DMs
                 moved = [(conversation, t) for t, e in table.items() if _moved(e)] if conversation in channels else []
-                found, stopped = _read_due(client, state, moved,
-                                           me, now, allow_bots, claude_user, {conversation: app_posts})
+                found, stopped = _read_due(client, state, moved, me, now, allow_bots, claude_user, {conversation: app_posts})
                 if stopped:
                     state["rate_limited"], limited = stopped.retry_after, True
                 threads = [(thread, replies) for _, thread, replies in found]
-                # a reply also sent to the channel rings once: as its thread's, or here while whose thread it is isn't settled
-                counted = [c for c in counted if (table.get(c[2]) or {}).get("whose") != "me"]
-                for ts, _, thread in counted:
-                    if (table.get(thread) or {}).get("whose") == "?":
-                        table[thread].setdefault("told", []).append(ts)
             except Exception as exc:
                 _broke(exc)
+            # a reply also sent to the channel rings once: as its thread's, or here while whose thread it is isn't settled
+            counted = [c for c in counted if (table.get(c[2]) or {}).get("whose") != "me"]
+            for ts, _, thread in counted:
+                if (table.get(thread) or {}).get("whose") == "?":
+                    table[thread].setdefault("told", []).append(ts)
         elif not (conversation == open_prs and conversation not in channels):
             parents = [m for m in messages if float(m.get("ts") or 0) >= now - THREAD_LOOKBACK]
             threads, limited = _threads(client, state, conversation, dm, parents, oldest, me, allow_bots, now, app_posts, claude_user)
@@ -337,6 +345,7 @@ def poll(client, state: dict, channels, allow_bots=(), active_minutes=15, now=No
         if stop:  # read whole, its read cursor rate-limited: it rang as before, and the rest waits for the next pass
             break
     state["next"] = start + done
+    state["pass_reads"] = max(state["pass_reads"], client.made("conversations.history") - began)
     lapsed = lambda c: not active_minutes or now - float(last_mine.get(c) or 0) >= active_minutes * 60
     for conversation in list(held):
         if lapsed(conversation):
@@ -675,7 +684,7 @@ def read_threads(client, state, channels, allow_bots=(), now=None, open_prs=None
         _skipped(exc)
         internal = [c for c in state.get("internal") or [] if c in rotation]
     read, seen = state.setdefault("channel_read", {}), state["seen"]
-    spare = CALLS_A_MINUTE - int(state.get("pass_reads") or 0)  # a minute's history calls, less those the next pass needs for the DMs
+    spare = CALLS_A_MINUTE - PASS_SPARE - int(state.get("pass_reads") or 0)  # so the next pass never waits for a call of this turn's
     half = (client.age() + until) / 2  # of the time left: however slow Slack is, the threads found before are read too
     hot = {c for c in internal if any(e["whose"] == "me" and active(e) for e in _followed(state, c).values())}
     for conversation in sorted((c for c in internal if c not in rotation),
@@ -811,6 +820,8 @@ def tick(ctx, now):
     if not world.available("security"):
         return []
     token = read_token()
+    if not token and not due:
+        return []  # the pass says so
     if not token:
         store.write_json(_file(), {**state, "polled": now, "off": "no athena-slack keychain item, or the keychain is locked"})
         return []

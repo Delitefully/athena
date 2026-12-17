@@ -1040,7 +1040,7 @@ class SlackMyThreads(Case):
                 self.slack.clock += step + 20
         return told, took
 
-    def simulate(self, takes, dms=80, channels=50, hours=1.2, threads_in=range(8), each=5, quiet_in=range(8, 20)):
+    def simulate(self, takes, dms=80, channels=50, hours=1.2, threads_in=range(8), each=5, quiet_in=range(8, 18), step=0.5):
         """Hours of the watch's loop with many DMs and channels, each call taking `takes` s: the seconds from each reply to the end of the
         turn that rang it, by kind."""
         store.path("slack-rex.json").unlink() if store.path("slack-rex.json").exists() else None
@@ -1058,7 +1058,7 @@ class SlackMyThreads(Case):
             if at < end - 600:
                 self.slack.reply(channel, thread, self.T0 + at, "U1")
                 sent.setdefault((channel, thread), []).append((self.T0 + at, kind))
-        for at, lines in self.watch(end)[0]:
+        for at, lines in self.watch(end, step=step)[0]:
             for _, channel, count, _, thread in map(str.split, lines):
                 for _ in range(int(count)):
                     posted, kind = sent[(channel, thread)].pop(0)
@@ -1109,7 +1109,7 @@ class SlackMyThreads(Case):
                     del posted[(channel, thread)]
                     if channel not in names[:8]:  # forgotten again, so its channel stays one without an active thread
                         self.slack.messages[channel].clear(), self.state["followed"][channel].clear()
-        self.assertLess(max(took[True]), 300)
+        self.assertLess(max(took[True]), 420)
         self.assertLess(max(took[False]), 600)
 
     def test_a_configured_channel_that_turns_external_or_is_left_rings_nothing_again(self):
@@ -1282,9 +1282,10 @@ class SlackMyThreads(Case):
         self.assertLessEqual(self.most_a_minute("conversations.history"), 50)
 
     def test_the_call_budget_and_the_latency_with_many_dms_and_channels(self):
-        for takes, each in ((0.15, 5), (0.3, 5), (0.5, 2)):  # 40 active and 60 quiet threads off their channel's page, then 16 and 24
-            with self.subTest(takes=takes):
-                took = self.simulate(takes, each=each)
+        # what docs/watch.md says they hold for: 40 active and 50 quiet threads off their channel's page, at 0.5 s a call 16 and 20
+        for takes, each, step in ((0.15, 5, 0.5), (0.15, 5, 2), (0.3, 5, 8), (0.5, 2, 2)):
+            with self.subTest(takes=takes, step=step):
+                took = self.simulate(takes, each=each, step=step)
                 used = {m: self.most_a_minute(m) for m in ("conversations.history", "conversations.replies", "users.conversations", "conversations.info")}
                 self.assertLessEqual(max(used.values()), 50)
                 self.assertLessEqual(used["conversations.replies"], 40, "the rest is kept for the DMs' threads")
@@ -1342,6 +1343,40 @@ class SlackMyThreads(Case):
                 rings = slack.poll(self.slack, self.state, ["C0WATCHED"], now=self.T0 + 120, follow=True)
             self.assertEqual(rings, [("D0ABCDEF1", 1, True, False)], broken)
             self.assertEqual(self.lines(180, ("C0WATCHED",)), [f"slack-new C0WATCHED 1 thread {mine}"], broken)
+
+    def test_a_channel_that_breaks_in_a_pass_loses_nothing_and_tells_nothing_twice(self):
+        for broken in ("_find", "_moved"):
+            with self.subTest(broken=broken):
+                self.state, self.slack = {}, Workspace(self.T0)
+                mine = self.slack.post(self.slack.channel("C0WATCHED"), self.T0 - 50, "ME")
+                self.lines(0, ("C0WATCHED",)), self.lines(60, ("C0WATCHED",))
+                fresh = self.slack.post("C0WATCHED", self.T0 + 90, "ME")
+                self.slack.reply("C0WATCHED", fresh, self.T0 + 95, "U1"), self.slack.reply("C0WATCHED", mine, self.T0 + 96, "U1", subtype="thread_broadcast")
+                self.slack.post("C0WATCHED", self.T0 + 100, "U2")
+                real, fails = getattr(slack, broken), [KeyError("x")]
+
+                def once(*args):
+                    if fails:
+                        raise fails.pop()
+                    return real(*args)
+                with mock.patch.object(slack, broken, once):
+                    told = self.lines(120, ("C0WATCHED",)) + self.lines(180, ("C0WATCHED",)) + self.lines(240, ("C0WATCHED",))
+                self.assertCountEqual(told, ["slack-new C0WATCHED 1", f"slack-new C0WATCHED 1 thread {mine}", f"slack-new C0WATCHED 1 thread {fresh}"])
+
+    def test_a_dm_read_tried_again_never_waits_for_a_call_the_threads_made(self):
+        self.slack = Workspace(self.T0, dms=[f"D0ABC{n:03}" for n in range(80)], takes=0.15)
+        for n in range(50):
+            self.slack.post(self.slack.channel(f"C0PUB{n:03}"), self.T0 - 50, "ME")
+        waits, real = [], self.sleep
+
+        def call(method, **params):  # each pass, one DM's read drops and is tried again, as Client does
+            if params.get("channel") == "D0ABC007":
+                self.slack.again(method)
+            return Workspace.call(self.slack, method, **params)
+        self.slack.call, self.sleep = call, lambda s: (waits.append(s), real(s))
+        self.watch(2400)
+        self.assertEqual(waits, [])
+        self.assertNotIn("not read", store.path("logs", "watch-suppressed.log").read_text() if store.path("logs", "watch-suppressed.log").exists() else "")
 
     def test_one_thread_that_breaks_loses_none_of_the_others_read_with_it(self):
         threads = [self.slack.post(self.slack.channel("C0WATCHED"), self.T0 - 50 - n, "ME") for n in range(3)]

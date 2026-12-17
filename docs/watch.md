@@ -162,7 +162,7 @@ threads, and its lines go out. The other threads are read on the watch's next tu
 line waits for them:
 
 1. It finds threads. One `conversations.history` call reads a channel's newest 100 messages, for as many channels as the minute has
-   calls left after the DMs' 40. A channel where the human has a thread active in the last 24 hours has its turn sooner.
+   calls left after the pass, which takes 40 and has two more kept for it. A channel where the human has a thread active in the last 24 hours has its turn sooner.
 2. It reads the threads it knows, with `conversations.replies`, whether or not their parent is still among those 100: first those
    that have something new, then the ones waiting longest. A thread is kept until seven days after its last reply.
 
@@ -175,21 +175,23 @@ passes in a row the threads have a short turn (15 seconds).
 |---|---|---|
 | a followed thread someone posted in during the last 24 hours | 220 s; usually one turn | read every turn, or every other one when calls run short: two turns, and the second one's length |
 | any other followed thread | 300 s | read again 120 to 240 s after its last read, then that turn's length |
-| a thread the human has only just started or joined | two passes in `slack_channels` and `open_prs_channel`; else 3 to 6 minutes in a channel where they have an active thread, and 7 to 9 in any other | it must be found first, and only about 10 channels are read a turn |
+| a thread the human has only just started or joined | two passes in `slack_channels` and `open_prs_channel`; else 4 to 7 minutes in a channel where they have an active thread, and 8 to 10 in any other | it must be found first, and only about 8 channels are read a turn |
 
 The last row is the price of the call limit, in an example with 80 DMs and 50 channels, 8 to 35 of them with an active thread. The
-first two hold up to about 40 active and 60 other threads whose parents are no longer in their channel's newest 100, while a Slack call
-takes 0.3 s or less; at 0.5 s, up to about 24 and 36. Past that, both stretch, to many minutes when a call takes a second.
+first two hold up to about 40 active and 50 other threads whose parents are no longer in their channel's newest 100, while a Slack call
+takes 0.3 s or less; at 0.5 s, up to about 16 and 20. Past that, both stretch, to many minutes when a call takes a second.
 
 **Calls.** No Slack method is called more than 50 times in any minute (`CALLS_A_MINUTE`), Slack's documented floor for each, with pages
 and retries counted. At the limit, or at a 429, the reading stops, and what was not read keeps its cursor for the next turn. A call in
 the threads' turn that hangs, or that Slack limits, stops the threads and not the DMs, unless the limit is on `conversations.history`,
-which the DMs need too. An error nobody expected in reading a thread drops no DM's line and no reply.
+which the DMs need too. An error nobody expected in reading a thread drops no DM's line and no reply: that thread or channel is read
+again from where it was.
 
-**What it costs the DMs.** A pass takes as long as it did without this, and its lines go out as soon as it is done. But the watch naps 20
-seconds after each turn, and the threads' turn is one more, so the next pass can begin some seconds later, or sooner, than it would
-have. In a simulation with 80 DMs, the longest time between two reads of one DM went from 136 to 151 seconds when a call takes 0.15 s,
-and from 124 to 164 when it takes 0.5 s.
+**What it costs the DMs.** A pass takes as long as it did without this, and its lines go out as soon as it is done. (Only one that
+needs many more calls than the last, with several reads tried again, can wait for the minute's limit, up to 15 seconds a call, or
+leave its last DMs to the next pass.) But the watch naps 20 seconds after each turn, and the threads' turn is one more, so the next
+pass can begin some seconds later, or sooner, than it would have. In a simulation with 80 DMs, the longest time between two reads of
+one DM went from 135 to 150 seconds when a call takes 0.15 s, and from 123 to 162 when it takes 0.5 s.
 
 **Still missed**, and left to the sweep: a thread whose parent was over seven days old, or not among its channel's newest 100 messages,
 when its channel was read; one that got a reply after seven quiet days; and replies in external channels.

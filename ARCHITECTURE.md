@@ -360,7 +360,8 @@ round in five minutes.
   `is_ours` decides, and other people's commits and scheduled runs only reach the suppressed log), main moving
   (config `watch_main_moved`), and AI reviewers' threads on every followed PR.
 - **Slack** (`slack.py`), at most once a minute: new messages for the human in their DMs and watched channels, as
-  `slack-new <id> <n>`, and, on a turn of their own, replies in their threads in every internal channel, counting only what the human hasn't read. The token comes from the Keychain, through the door
+  `slack-new <id> <n>`, and, on a turn of their own, replies in their threads in every internal channel, counting only
+  what the human hasn't read. The token comes from the Keychain, through the door
   below.
 - **Rex** (`sessions.py`): labels put back, sessions left behind. On its own thread the watch follows Rex's event
   stream, and acts when the human closes a worker's window: it retires that worker the safe way.
