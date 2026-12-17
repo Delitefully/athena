@@ -5,7 +5,7 @@
 - **Replies in any of your Slack threads ring HQ.** A reply in a thread you started or replied in now rings
   `slack-new <channel> <n> thread <ts>` in every channel you are in, not only `slack_channels`: within 220 seconds at
   worst when the thread was active in the last day (usually about one minute), and five minutes otherwise. The exception is a
-  thread you have only just started or joined outside `slack_channels` and `open_prs_channel`: it can take 4 to 10 minutes to be
+  thread you have only just started or joined outside `slack_channels` and `open_prs_channel`: it can take 3 to 9 minutes to be
   found the first time. A thread's replies are no longer held with a channel's other messages, and `open_prs_channel`'s threads
   ring too. External channels (`ext-…`, `…-ext-…`, or shared with another organization) are never read for it. A thread
   stays followed until a week after its last reply. No Slack method is called more than 50 times a minute. On by default; config

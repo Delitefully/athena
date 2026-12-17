@@ -150,44 +150,46 @@ it off, and threads are then followed only in DMs and `slack_channels`, as befor
 no older reply rings.
 
 **External channels are left out**: one whose name starts with `ext-` or contains `-ext-`, or that Slack marks as shared with another
-organization (`is_ext_shared`). They are looked for in the channel listing on every pass, and not one of their messages is read. The
+organization (`is_ext_shared`). They are looked for in the channel listing on every turn, and not one of their messages is read. The
 one exception is a channel listed by hand in `slack_channels`, which goes on ringing as it did.
 
 In a channel followed only for its threads, `open_prs_channel` among them, top-level messages never ring. A reply also sent to the
 channel rings once, as its thread's reply (in `slack_channels` too). The rules above hold here: the human's own posts, bots, what they
 already read, and what addresses Claude or athena.
 
-**How it reads them** (`_follow` in `athena/caps/slack.py`). Each pass first reads the same DMs and channels as ever. Then:
+**How it reads them.** A pass (`poll` in `athena/caps/slack.py`) reads the DMs and `slack_channels` as ever, the latter with their
+threads, and its lines go out. The other threads are read on the watch's next turn, about 20 seconds later (`read_threads`), so no DM's
+line waits for them:
 
 1. It finds threads. One `conversations.history` call reads a channel's newest 100 messages, for as many channels as the minute has
-   calls left. A channel where the human has a thread active in the last 24 hours has its turn sooner.
+   calls left after the DMs' 40. A channel where the human has a thread active in the last 24 hours has its turn sooner.
 2. It reads the threads it knows, with `conversations.replies`, whether or not their parent is still among those 100: first those
    that have something new, then the ones waiting longest. A thread is kept until seven days after its last reply.
 
-**How soon.** A pass comes every 60 to 80 seconds (`POLL_EVERY`, rounded up to the watch's 20-second loop) and takes up to 60
-(`READ_LIMIT`), usually under 15. These hold while a Slack call takes half a second or less:
+When both a pass and the threads' turn are due, the pass goes first, and the log says the threads were not read. After three such
+passes in a row the threads have a short turn (15 seconds).
+
+**How soon.** The threads have one turn after each pass, so about every 60 to 80 seconds:
 
 | A reply in | Reaches HQ within | Why |
 |---|---|---|
-| a followed thread someone posted in during the last 24 hours | 220 s: two passes, and the second one's length; usually one pass | read every pass, or every other one when calls run short |
-| any other followed thread | 300 s | read again 120 to 240 s after its last read, then that pass's length |
-| a thread the human has only just started or joined | two passes in `slack_channels` and `open_prs_channel`; else 4 to 7 minutes in a channel where they have an active thread, and 8 to 10 in any other | it must be found first, and only about 10 channels are read a pass |
+| a followed thread someone posted in during the last 24 hours | 220 s; usually one turn | read every turn, or every other one when calls run short: two turns, and the second one's length |
+| any other followed thread | 300 s | read again 120 to 240 s after its last read, then that turn's length |
+| a thread the human has only just started or joined | two passes in `slack_channels` and `open_prs_channel`; else 3 to 6 minutes in a channel where they have an active thread, and 7 to 9 in any other | it must be found first, and only about 10 channels are read a turn |
 
-The last row is the price of the call limit, in an example with 80 DMs and 50 channels, 8 to 35 of them with an active thread. The first two hold
-up to about 40 active and 60 other threads whose parents are no longer in their channel's newest 100; past that, both stretch evenly.
-When calls take a second or more, the DMs use up most of the pass and threads can take many minutes; a pass with no time left for them
-says so in `logs/watch-suppressed.log`.
+The last row is the price of the call limit, in an example with 80 DMs and 50 channels, 8 to 35 of them with an active thread. The
+first two hold up to about 40 active and 60 other threads whose parents are no longer in their channel's newest 100, while a Slack call
+takes 0.3 s or less; at 0.5 s, up to about 24 and 36. Past that, both stretch, to many minutes when a call takes a second.
 
 **Calls.** No Slack method is called more than 50 times in any minute (`CALLS_A_MINUTE`), Slack's documented floor for each, with pages
-and retries counted. At the limit, or at a 429, the pass stops, and what it did not read keeps its cursor for the next. A call made
-only for these threads that hangs, or that Slack limits, stops them and not the DMs, unless the limit is on `conversations.history`,
-which the DMs need too.
+and retries counted. At the limit, or at a 429, the reading stops, and what was not read keeps its cursor for the next turn. A call in
+the threads' turn that hangs, or that Slack limits, stops the threads and not the DMs, unless the limit is on `conversations.history`,
+which the DMs need too. An error nobody expected in reading a thread drops no DM's line and no reply.
 
-**What it costs the DMs.** Each pass still reads the DMs first, in the same turn as before. But the pass is longer, which shows in two
-ways. A DM's line goes out when the whole pass is done, so it waits for the threads too: about 8 seconds more when a call takes 0.15 s,
-about 25 when it takes 0.5 s. And the loop's 20-second nap starts only after the pass, so the next pass can begin some seconds later, or
-sooner, than it would have; passes stay 60 to 80 seconds apart. In a simulation with 80 DMs, the longest time between two reads of one
-DM went from 135 to 151 seconds.
+**What it costs the DMs.** A pass takes as long as it did without this, and its lines go out as soon as it is done. But the watch naps 20
+seconds after each turn, and the threads' turn is one more, so the next pass can begin some seconds later, or sooner, than it would
+have. In a simulation with 80 DMs, the longest time between two reads of one DM went from 136 to 151 seconds when a call takes 0.15 s,
+and from 124 to 164 when it takes 0.5 s.
 
 **Still missed**, and left to the sweep: a thread whose parent was over seven days old, or not among its channel's newest 100 messages,
 when its channel was read; one that got a reply after seven quiet days; and replies in external channels.
