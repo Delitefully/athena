@@ -108,13 +108,22 @@ prompt (`athena hq`, revive and `athena hq rotate`, from `athena-cli`) go the sa
   `CLAUDE_CODE_MESSAGING_SOCKET`. HQ's SessionStart hook writes it to `hq-start.json` with the pid of HQ's Claude.
 - **When it is used.** Only while that pid is still HQ's running, named Claude, and the socket is that Claude's own (Claude Code
   names it `<pid>.sock`). A socket an earlier HQ wrote down is never used, nor a dead HQ's socket under a reused pid, nor another
-  Claude's that ran HQ's hook.
+  Claude's that ran HQ's hook. A Claude that HQ runs inherits HQ's role, so a SessionStart counts only when the nearest Claude
+  above the hook is HQ's own (and its socket, if any, is named after HQ's pid). A record such a Claude wrote before this fix still finds HQ's own `<pid>.sock` beside it.
+- **A conversation moved to the background.** Claude Code can move HQ's conversation out of its pane's Claude into a background
+  job. The pane's Claude keeps answering on its own socket, but nothing said there reaches the conversation. Claude Code's
+  session file for the pane's pid (`~/.claude/sessions/<pid>.json`) then names the job (`parkedJobId`), and the job's own session
+  file, `<pid>.json` under the background Claude's pid, holds its inbox: the wake goes there, while a Claude running as a
+  background job has that pid, and only to a socket of the human's own in the folder HQ's own socket is in. Of several files for
+  one job, the newest such one counts. When no Claude runs the job any more (a conversation brought back to its pane, its file
+  not yet rewritten), the pane's own socket is used again.
 - **Why HQ takes it.** HQ's own `--settings` set `crossSessionInbound` to `accept`. A sender with no permission mode of its own (athena
   is no Claude session) is delivered, not held for the human's approval.
 - **The fallback.** When the inbox can't be reached (no socket on record, an HQ started before this release, a socket that
   refuses), the wake is typed as before. It goes in only while HQ is idle with an empty input box, and until then its lines are
-  held, in `run/watch-state.json`, across restarts too. Each held line is logged once to `logs/watch-suppressed.log` as `HQ busy,
-  held`. A held `slack-new` for a DM or group DM is urgent: it goes into athena's own inbox (`run/inbox.jsonl`, `athena watch
+  held, in `run/watch-state.json`, across restarts too. Each held line is logged once to `logs/watch-suppressed.log` as `held:
+  <why HQ was not reached>`. Once HQ is reached, every held line goes in one wake, each told once, and a conversation's or thread's
+  `slack-new` lines are summed into one. A held `slack-new` for a DM or group DM is urgent: it goes into athena's own inbox (`run/inbox.jsonl`, `athena watch
   --inbox`) at once, so HQ can see it mid-turn. It is still sent when HQ goes idle, and not written there a second time.
 
 `athena doctor` says which route the next notice takes, in its `hq-delivery` line: `to HQ's inbox at <socket>`, or `falling back to
@@ -130,7 +139,13 @@ messages, is where threads' parents within seven days are found. A conversation 
 line, `slack-new <id> <n>`, `n` its real count with its threads' new replies in it, rather than a line per thread.
 
 What the human sent through an app is not the human: a message from their account that carries an `app_id`, as HQ's sends through
-the Claude connector do (a typed one never has one), does not mark the DM active, so a reply to it rings at once.
+the Claude connector do (a typed one never has one), does not mark the DM active, so a reply to it rings at once. It is still the
+human's post: a thread under it is the human's thread.
+
+#open-prs (config `open_prs_channel`) is read even when it is not in `slack_channels`. Its own posts never ring, but a reply in a
+thread the human started there or replied in rings as `slack-new <channel> <n> thread <ts>`, whether the human typed the post or
+sent it through the Claude app. A catch-up of more than a page still rings its threads one by one there, never as one top-level
+line.
 
 What the human already read in Slack does not ring: a conversation with something new costs one `conversations.info` call for its
 `last_read`, and a thread's replies are checked against its parent's `last_read` in the `conversations.replies` already read (else in
