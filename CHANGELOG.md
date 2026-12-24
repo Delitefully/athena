@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A repo can make its worktrees with a command of its own.** `rex.repos.<repo>.worktree_command` runs in place of athena's `git
+  worktree add`, for one that is faster. athena checks what it made, and makes the worktree itself, as before, whenever the command
+  fails, takes over 120 s or leaves something else. `athena spawn --start <ref>` starts a new branch at an exact commit. `worktree_pre_remove` runs before a retire removes the worktree. Doctor says when
+  one is missing or not executable. Nothing changes without them. See `docs/configuration.md`.
 - **`athena heavy` can run several commands at once.** `rex.heavy_slots` in `config.json` says how many; the default is still 1.
   Commands run in the order they came, a waiter that died holds up nobody, and commands that start together can't all take the
   same free memory. With more than one slot, each command's `GOMAXPROCS` is capped at its share of the cores. `athena heavy

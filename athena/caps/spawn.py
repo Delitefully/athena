@@ -180,6 +180,18 @@ def with_preferences(text: str) -> str:
     return f"{text.rstrip()}\n{heading}\n{body}\n" if body else text
 
 
+def _made_words(made) -> str:
+    way = "worktree_command" if made["by"] == "command" else "git"
+    return f"made by {way} in {made['seconds']:.1f} s" + (f", as worktree_command {made['why']}" if made["why"] else "") + (
+        f": {made['said']}" if made["said"] else "")
+
+
+def _add_what_it_said(brief, made):
+    """A worktree's command may start the branch behind origin's, and only its line says how far."""
+    if made and made["said"] and brief.is_file():
+        store.write_text(brief, f"{brief.read_text().rstrip()}\nWORKTREE: made by this repo's worktree_command, which said: {made['said']}\n")
+
+
 def _run_setup(repo, path, name):
     """The human's own per-repo script beside config.json, in the new worktree. None means this repo has none."""
     script = config.config_file().parent / "repos" / f"{Path(repo).name}.setup"
@@ -222,7 +234,8 @@ def _wait_started(backend, record, timeout):
 
 def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, linear=None, title=None, model=None,
           effort=None, force=False, setup=True, ultracode=False, workflow_size=None, brief_check=True, gate=True,
-          fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude", no_pr=False) -> dict:
+          fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude", no_pr=False,
+          start=None) -> dict:
     repo = Path(os.path.expanduser(str(repo))).resolve()
     agent = agent or "claude"
     _check_agent(agent, ultracode)
@@ -273,6 +286,10 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         raise SpawnError(f"preflight failed for {repo}: {exc}")
     if pre:
         raise SpawnError(f"preflight failed for {repo}: " + "; ".join(pre))
+    if start and any(gitops.ok(repo, "show-ref", "--verify", "--quiet", ref) for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")):
+        raise SpawnError(f"--start is for a new branch, and {branch} is there already, here or on origin")
+    if start and not gitops.ok(repo, "rev-parse", "--verify", "--quiet", f"{start}^{{commit}}"):
+        raise SpawnError(f"--start {start}: no such commit in {repo}")
     path = config.path("worktree_root") / repo.name / gitops.slug(branch)
     if path.exists():
         raise SpawnError(f"{path} already exists; retire the old worker first")
@@ -301,10 +318,10 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         ledger.append("spawn", name, **record)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        gitops.add_worktree(repo, branch, path)
-        record.update(path=os.path.realpath(path), made_worktree=True)
-        ledger.append("update", name, path=record["path"])
-        if setup:
+        made = gitops.add_worktree(repo, branch, path, **({"start": start} if start else {}))
+        record.update(path=os.path.realpath(path), made_worktree=True, **({"worktree_made": _made_words(made)} if made else {}))
+        ledger.append("update", name, path=record["path"], **({"worktree_made": record["worktree_made"]} if made else {}))
+        if setup and (not made or made["setup"]):
             record["setup_log"] = _run_setup(repo, path, name)
         brief = store.ensure("briefs") / f"{name}.md"
         if brief_path:
@@ -313,6 +330,8 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
             _start_pi(backend, name, label, path, brief, gate, repo, model, effort, system_prompt, record)
         else:
             _start_claude(backend, name, label, path, brief, gate, ultracode, workflow_size, repo, model, effort, system_prompt, record)
+        if brief_path:
+            _add_what_it_said(brief, made)  # the goal, which has the worker read its brief, goes out after this
         outcome, why = _wait_started(backend, {**record, "name": name}, timeout)
     except (SpawnError, BackendError, gitops.GitError, OSError, subprocess.SubprocessError, ValueError) as exc:  # ValueError: a brief that won't decode
         raise SpawnError(_fail(ctx, name, record, exc))
@@ -497,6 +516,7 @@ def conversation(name, worker):
 def _configure(p):
     p.add_argument("--repo", required=True)
     p.add_argument("--branch", required=True)
+    p.add_argument("--start", help="the exact commit or ref a new branch starts from (default: origin's default branch)")
     p.add_argument("--name", required=True)
     p.add_argument("--brief")
     p.add_argument("--goal", help="the /goal condition; needs --brief")
@@ -539,7 +559,7 @@ def _run(args):
     out = spawn(caps.CTX, args.repo, args.branch, args.name, args.brief, args.goal, args.prompt, args.linear, args.title,
                 args.model, args.effort, args.force, not args.no_setup, args.ultracode, args.workflow_size,
                 not args.skip_brief_check, not args.no_gate, not args.no_fetch, args.timeout,
-                force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr)
+                force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start)
     _say_trust(out)
     if args.json:
         print(json.dumps(out, indent=1))
@@ -550,6 +570,8 @@ def _run(args):
         print(f"{args.name} is running in session \"{out['label']}\" ({out['path']})")
         if str(out.get("prompt", "")).startswith(("waiting", "unconfirmed")):
             print(f"its goal: {out['prompt']}; see athena status {args.name}")
+    if out.get("worktree_made") and not args.json:
+        print(f"its worktree: {out['worktree_made']}")
     return 3 if out.get("pending") else 0
 
 

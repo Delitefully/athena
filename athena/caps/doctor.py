@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-from athena.kernel import agents, budget, caps, config, ledger, store, world
+from athena.kernel import agents, budget, caps, config, ledger, repo_command, store, world
 from athena.kernel.backend import BackendError
 
 SUMMARY = "check everything athena needs; --fix repairs what it safely can"
@@ -69,12 +69,22 @@ def checks(ctx):
     trouble = "config.json does not parse; using the last good copy" if config.damaged else (
         f"config.json is version {newer}, newer than this build knows" if newer else "")
     out.append(caps.Check("config", not trouble, trouble or "ok"))
+    out.extend(_repo_commands())
     if not config.damaged:
         try:
             config.remember_good()
         except OSError:
             pass
     return out
+
+
+def _repo_commands() -> list:
+    """No line while no repo has one."""
+    repos = config.rex("repos")
+    found = [(f"{repo}'s {key}", profile[key]) for repo, profile in sorted(repos.items() if isinstance(repos, dict) else ())
+             if isinstance(profile, dict) for key in ("worktree_command", "worktree_pre_remove") if profile.get(key)]
+    broken = [f"{name}: {why}" for name, command in found for why in [repo_command.problem(command)] if why]
+    return [caps.Check("repo commands", not broken, "; ".join(broken) or "ok")] if found else []
 
 
 def _ledger_check():

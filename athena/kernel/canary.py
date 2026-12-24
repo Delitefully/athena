@@ -114,14 +114,20 @@ def _check_connect(address):
             _trip("called the live dashboard's port")
 
 
-def _check_signal(pid, sig):
-    """A test signals only what it started. Asking with signal 0 goes back through here and goes no further."""
+def _check_signal(pid, sig, group=False):
+    """A test signals only what it started. Asking with signal 0 goes back through here and goes no further. A group outlives the
+    process it is named for."""
     if pid <= 1:
         _trip(f"signalled pid {pid}")
     if sig:
         try:
             os.kill(pid, 0)
         except OSError as exc:
+            if group and isinstance(exc, ProcessLookupError):  # its leader is gone, not someone else's
+                try:
+                    return os.killpg(pid, 0)
+                except OSError:
+                    pass
             _trip(f"signalled pid {pid}, which this test did not start: {type(exc).__name__}")
 
 
@@ -144,7 +150,7 @@ def _hook(event, args):
     elif event == "socket.getaddrinfo" and args and args[0] not in ("127.0.0.1", "localhost", "::1", None, b"127.0.0.1"):
         _trip(f"looked up {args[0]}")
     elif event in ("os.kill", "os.killpg") and args:
-        _check_signal(int(args[0]), args[1] if len(args) > 1 else None)
+        _check_signal(int(args[0]), args[1] if len(args) > 1 else None, event == "os.killpg")
 
 
 _installed = False

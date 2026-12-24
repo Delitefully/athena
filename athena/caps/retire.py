@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from athena.cli import UserError
-from athena.kernel import agents, bus, caps, config, gitops, ledger, store
+from athena.kernel import agents, bus, caps, config, gitops, ledger, repo_command, store
 from athena.kernel.backend import BackendError
 
 SUMMARY = "save a worker's work, stop it, remove its worktree and session"
@@ -176,6 +176,18 @@ def _stop(ctx, name, worker, record, force, grace, result):
         result["leftovers"] = agents.stop_leftovers(kin, listed_at=listed)
 
 
+def _save_again(name, path, repo, force, result, copied=()) -> dict:
+    """Now that nothing is writing: a Claude mid-turn wrote until the moment it stopped. `copied` is ignored work that is safe already."""
+    late = _save_work(name, path, repo, force)
+    _note(result, backup=late["backup"], wip_backup=late["wip_backup"])
+    ignored = [entry for entry in late["ignored"] if entry not in copied]
+    if ignored:
+        target = store.trash_place(f"{name}-ignored")
+        _note(result, ignored_kept=str(target))
+        gitops.keep_ignored(path, ignored, target)
+    return late
+
+
 def _remove(name, worker, path, repo, force, keep_worktree, result):
     if keep_worktree:
         return
@@ -193,14 +205,21 @@ def _remove(name, worker, path, repo, force, keep_worktree, result):
         except gitops.GitError as exc:
             raise gitops.GitError(f"its folder is at {target}: {exc}")
     else:
-        # Saved again now that nothing is writing: a Claude mid-turn wrote until the moment it stopped.
-        late = _save_work(name, path, repo, force)
-        _note(result, backup=late["backup"], wip_backup=late["wip_backup"])
-        if late["ignored"]:
-            target = store.trash_place(f"{name}-ignored")
-            _note(result, ignored_kept=str(target))
-            gitops.keep_ignored(path, late["ignored"], target)
-        gitops.remove_worktree(repo, path, force=bool(late["wip_backup"]) or (force and gitops.needs_force(path)))
+        command = config.repo_profile(repo).get("worktree_pre_remove") if repo else None
+        late = _save_again(name, path, repo, force, result)
+        if command:  # the repo's own: it may stop what runs from the worktree, or remove it. Its failure stops nothing
+            ran = repo_command.run(command, [str(path)], repo, gitops.COMMAND_WAIT)
+            if ran.why:
+                result["pre_remove"] = ran.why
+            if os.path.isdir(path):
+                try:
+                    late = _save_again(name, path, repo, force, result, late["ignored"])  # what it wrote there
+                except (RetireError, gitops.GitError) as exc:
+                    raise type(exc)(f"{exc} (its repo's worktree_pre_remove ran just before this, and {ran.why or 'exited 0'})")
+        if command and not os.path.isdir(path):
+            gitops.prune(repo)
+        else:
+            gitops.remove_worktree(repo, path, force=bool(late["wip_backup"]) or (force and gitops.needs_force(path)))
     result["removed"] = True
     ledger.append("update", name, removed=True)
 
@@ -289,6 +308,8 @@ def _run(args):
             print(f"also kept: {', '.join(earlier)}")
         if out.get("leftovers"):
             print(f"stopped what it left running: {', '.join(out['leftovers'])}")
+        if out.get("pre_remove"):
+            print(f"its repo's worktree_pre_remove {out['pre_remove']}; the retire went on without it")
         if out.get("space_left_open"):
             print(f"its session {out['space_left_open']} did not close ({out['backend_error']}): close it by hand")
     return 0
