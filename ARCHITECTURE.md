@@ -76,13 +76,13 @@ The kernel (`athena/kernel/`):
 | `store.py` | The state dir (`~/Library/Application Support/athena`, or `ATHENA_STATE_DIR`): atomic JSON writes, appended lines that a torn write can't merge, `flock` locks (most under `locks/`; `ask.lock` and `doctor.lock` at the top of the state dir), and the trash, so nothing is deleted outright. |
 | `ledger.py` | `ledger.jsonl`, the append-only record of every worker, and the state machines read from it: `LIFECYCLE`, `phase`, and the goal's moves (`GOAL_MOVES`). It also keeps a snapshot of the live workers in `run/ledger-live.json` and restores from it. |
 | `bus.py` | `events.jsonl`: any process emits an event, readers follow it by byte offset. It rotates at 4 MiB, and `emit` never raises. |
-| `config.py` | `config.json` in the state dir. Top-level keys (`model`, `effort`, `hq_model`, `hq_rotate_tokens`, `human_merge_repos`, Slack and CI keys, ...) and a `rex` block for the rest (`binary`, `server`, `caps`, `modules`, `dash_port`, `max_workers`, `claude` and `pi`, the two agents' commands, ...). A file that doesn't parse falls back to the last good copy, `run/config.good.json`. |
+| `config.py` | `config.json` in the state dir. Top-level keys (`model`, `effort`, `hq_model`, `hq_rotate_tokens`, `human_merge_repos`, Slack and CI keys, ...) and a `rex` block for the rest (`binary`, `server`, `caps`, `modules`, `dash_port`, `max_workers`, `heavy_slots`, `claude` and `pi`, the two agents' commands, ...). A file that doesn't parse falls back to the last good copy, `run/config.good.json`. |
 | `backend.py` | The session backend interface: create a session or window, read a screen, type, press a key, close, label, follow events. |
 | `agents.py` | A Claude (or a Pi) in a place, independent of the backend: start it from a launcher, read what state it is in, type to it safely (a Pi: post to its inbox), make it exit, kill it. |
 | `inbox.py` | What athena says to HQ: a message to HQ's cross-session inbox socket, only while it is the running HQ's own; typed through `agents.py` only when that can't be reached. |
 | `gitops.py` | Git for what guards a launch and a removal: preflight, worktrees, unsaved work, backup refs under `refs/athena-backup/`, git-ignored work. Reads take no optional locks. |
-| `budget.py` | The machine budget checked before a launch: free memory, free disk, load. |
 | `repo_command.py` | Runs a command the human configured for one repo (`worktree_command`, `worktree_pre_remove`): no shell, a time limit, its whole process group ended past it. |
+| `budget.py` | The machine budget checked before a launch and before each `athena heavy` start: free memory, free disk, load. |
 | `caps.py` | The capability contract, discovery and loading. |
 | `modules.py` | Optional modules: which are listed, where they live, which are switched off. |
 | `world.py` | The one door to real side effects, shut unless the state dir's own config opens it. |
@@ -112,7 +112,7 @@ The capabilities, by what they are for:
 - **Following work:** `watch`, `prs`, `follow`, `reviews`, `slack`.
 - **The human's view:** `status`, `items`, `dash/`, `board`, `flame/`, `menubar`.
 - **Keeping it running:** `doctor`, `services`, `install/`, `config`, `modules`.
-- **The Mac:** `workspaces`, `disk`, `heavy`.
+- **The Mac:** `workspaces`, `disk`, `heavy` (its line of waiting and running commands is `run/heavy/`, one locked ticket each).
 
 `athena --help` lists every verb, and [docs/commands.md](docs/commands.md) covers the ones whose behaviour is more than
 their help line.
