@@ -373,6 +373,21 @@ class Status(Heavy):
         self.assertRegex(lines[1], r"^holds  an older athena +pid 4242 +started 04:55 ago  go build \./\.\.\.$")
         self.assertRegex(lines[2], r"^waits  an older athena +pid 4243 +started 03:00 ago  go test \./\.\.\.$")
 
+    def test_one_with_another_state_dir_is_not_ours(self):
+        run = "/x/Python -c import sys; ...\\012sys.exit(main()) /y/athena/current heavy -- "
+        spaced = self.tmp / "with a space"
+        spaced.symlink_to(self.state)
+        listed, shown = self.tmp / "listed", self.tmp / "shown"
+        listed.write_text("".join(f" {4242 + n} 1 04:55 {run}{name}\n" for n, name in enumerate(("one", "two", "three", "four"))))
+        shown.write_text(f" 4242 {run}env ATHENA_STATE_DIR={self.state} one PATH=/bin ATHENA_STATE_DIR=/private/tmp/other place/state HOME=/h\n"
+                         f" 4243 {run}two PATH=/bin ATHENA_STATE_DIR={spaced} HOME=/h\n"
+                         f" 4244 {run}three PATH=/bin HOME=/h\n 4245 {run}four\n")
+        script = self.tmp / "ps-env"
+        script.write_text(f'#!/bin/sh\nif [ "$1" = eww ]; then cat "{shown}"; else cat "{listed}"; fi\n')
+        script.chmod(0o755)
+        os.environ["ATHENA_PS"] = str(script)
+        self.assertEqual([o["command"] for o in heavy._older([])], ["two", "four"])  # the third's is the default one, not this test's
+
     def test_an_older_holder_ps_does_not_show_still_counts(self):
         with store.locked("locks/heavy.lock"):
             lines = self.cli("heavy", "--status").stdout.splitlines()

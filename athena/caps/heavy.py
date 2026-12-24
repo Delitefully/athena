@@ -28,6 +28,8 @@ GATE_WAIT = 5.0  # GATE is held for milliseconds; held longer, by one suspended 
 OLD_POLL = 3.0  # an older athena looks every 2 s: a free FIRST is left to one that waits for this long
 _OLDER = re.compile(r"sys\.exit\(main\(\)\) \S+ heavy (?!--status|-h)(.*)$")
 
+_STATE_DIR = re.compile(r" ATHENA_STATE_DIR=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|$)")
+
 
 def uptime() -> float:
     """One clock for every process, which stands still while the Mac sleeps. time.monotonic() isn't: Python 3.9 starts it with each process."""
@@ -156,20 +158,34 @@ def _first_free() -> bool:
         return bool(free)
 
 
-def _ps() -> list:
+def _ps(*args) -> list:
     """Any process's arguments can hold bytes that are no text, and none of them may stop a start."""
     try:
-        return subprocess.run([agents._ps_program(), "-axo", "pid=,ppid=,etime=,command="], capture_output=True, text=True,
+        return subprocess.run([agents._ps_program(), *args], capture_output=True, text=True,
                               errors="replace", timeout=10).stdout.splitlines()
     except (OSError, subprocess.SubprocessError):
         return []
+
+
+def _elsewhere(pids) -> set:
+    """Those with another state dir, such as a test suite's: they use other locks. `ps` puts the environment after the arguments. One
+    whose environment it doesn't show stays."""
+    ours, found = os.path.realpath(store.state_dir()), set()
+    for line in _ps("eww", "-o", "pid=,command=", "-p", ",".join(map(str, pids))) if pids else ():
+        pid, _, rest = line.strip().partition(" ")
+        if pid.isdigit() and " PATH=" in rest:
+            named = _STATE_DIR.findall(rest)
+            theirs = named[-1] if named else store.DEFAULT_STATE
+            if os.path.realpath(os.path.expanduser(theirs)) != ours:
+                found.add(int(pid))
+    return found
 
 
 def _older(tickets) -> list:
     """The `athena heavy` processes with no ticket, so an older athena's: {pid, up, command, busy}. Only `ps` knows them."""
     known = {t.get("pid") for t in tickets} | {os.getpid()}
     found, parents = [], set()
-    for line in _ps():
+    for line in _ps("-axo", "pid=,ppid=,etime=,command="):
         parts = line.split(None, 3)
         if len(parts) < 4 or not (parts[0].isdigit() and parts[1].isdigit()):
             continue
@@ -178,7 +194,8 @@ def _older(tickets) -> list:
         match = _OLDER.search(parts[3])
         if match and int(parts[0]) not in known:
             found.append({"pid": int(parts[0]), "up": parts[2], "command": match.group(1).split("-- ", 1)[-1][:300]})
-    return [{**o, "busy": o["pid"] in parents} for o in found]
+    others = _elsewhere([o["pid"] for o in found])
+    return [{**o, "busy": o["pid"] in parents} for o in found if o["pid"] not in others]
 
 
 class _Turn:
