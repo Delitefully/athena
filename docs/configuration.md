@@ -19,25 +19,29 @@ runs it in the repo's main checkout, one at a time per repo, after its own fetch
 <worktree_command> <branch> <path> [--start <ref>]
 ```
 
-- `<path>` is absolute and doesn't exist yet. `--start` comes with a branch that doesn't exist yet: `origin/<branch>` when origin has
-  it, else the default branch, origin's or a local one that is ahead of it.
+- `<path>` is absolute and doesn't exist yet. `<branch>` may exist already.
+- `--start` comes only when the start has to be exact: `athena spawn --start <ref>` was given, or the branch exists on origin and not
+  here (`origin/<branch>`). Without it the command may start a new branch a little behind origin's default branch, say at the
+  commit it has a copy ready for. athena doesn't check where the branch starts.
 - **Exit 0:** the worktree is there and needs no setup. athena skips the repo's setup script (`repos/<repo>.setup`).
 - **Exit 3:** the worktree is there, and the setup script runs as always.
 - **Anything else,** or no answer in 120 s (the command and all it started are then ended): athena makes the worktree itself, then
   runs the setup script.
 
 After exit 0 or 3 athena looks for itself: the worktree is registered with git, on that branch, with an empty `git status
---porcelain`. If not, that is a failure too. After a failure athena clears what the command left at `<path>`: a worktree is
-removed, any other folder goes to athena's trash. A branch that was there before is never deleted. A new one is made again, but if the
-command left commits on it that its start doesn't have, the launch stops and names it.
+--porcelain`. If not, that is a failure too. After a failure athena ends what the command still has running and clears what it
+left at `<path>`: the folder goes to athena's trash and git's record of it goes. A link left there is only a link: what it points to
+is not touched. A branch that was there before is never deleted. A new one is made again, but if the command left commits on it
+that its start doesn't have, the launch stops and names it.
 
-What the command prints is for people; the last line shows up when it failed. Spawn says which way was used and how long it took
-(`its worktree: made by worktree_command in 0.9 s`), and keeps it in the ledger as `worktree_made`.
+The last line of the command's stdout is for people: say there how far behind the branch starts. Spawn prints it with the way that was
+used and how long it took (`its worktree: made by worktree_command in 0.9 s: 3 commits behind origin/main`), the ledger keeps
+that as `worktree_made`, and the worker's brief gets the line too, as WORKTREE. After a failure spawn shows the last line of stderr.
 
 ## `rex.repos.<repo>.worktree_pre_remove`
 
 A command `athena retire` runs before it removes a worktree, with the worktree's path as its argument and the repo as its folder.
-By then the worker is stopped, and what the command changes in the worktree is still checked for unsaved work. A failure, or no
-answer in 120 s, is reported, and the retire goes on. `--keep-worktree` doesn't run it.
+By then the worker is stopped. A failure, or no answer in 120 s, is reported, and the retire goes on. What the command writes in the
+worktree is checked for unsaved work as anything else there, so a file it leaves can still make the retire refuse. `--keep-worktree` doesn't run it.
 
 `athena doctor` says when either command is missing or not executable.

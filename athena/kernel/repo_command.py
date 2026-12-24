@@ -6,8 +6,10 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections import namedtuple
 
 GRACE = 2.0
+Ran = namedtuple("Ran", "code line why")  # code None: it didn't start or took too long; line: the last on its stdout; why: its failure
 
 
 def argv(command) -> list:
@@ -32,50 +34,64 @@ def problem(command) -> str:
     return "" if shutil.which(program) else f"{program} is missing or not executable"
 
 
+def _signal(group, sig) -> bool:
+    try:
+        os.killpg(group, sig)
+        return True
+    except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group with only a zombie left
+        return False
+
+
 def _end(proc):
     """Its whole process group, which it leads: what it started goes too. It is reaped last, so the group's id stays its own."""
     if proc.pid <= 1:
         return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group with only a zombie left
-            pass
-        if sig == signal.SIGTERM:
+    try:
+        if _signal(proc.pid, signal.SIGTERM):
             time.sleep(GRACE)
+    finally:  # a second Ctrl-C cuts the wait short, not this
+        _signal(proc.pid, signal.SIGKILL)
     try:
         proc.wait(GRACE)
     except subprocess.TimeoutExpired:
         pass
 
 
-def run(command, args, cwd, timeout) -> tuple:
-    """(its exit code, the last line it said); (None, why) when it didn't start or took too long. Its output goes to a file, as a
-    pipe would stay open as long as anything it left running."""
+def _end_what_it_left(group):
+    """What a command that failed still has running would write on where git works next. The id is the group's while one is in it."""
+    if group > 1 and _signal(group, 0):
+        _signal(group, signal.SIGKILL)
+
+
+def _last_line(out) -> str:
+    out.seek(0)
+    said = out.read().decode("utf-8", "replace").strip().splitlines()
+    return "".join(c for c in said[-1].strip() if c.isprintable())[:300] if said else ""
+
+
+def run(command, args, cwd, timeout, fine=(0,)) -> Ran:
+    """`fine` are the exit codes that are no failure. Its output goes to files, as a pipe would stay open as long as anything it left
+    running."""
     try:
         words = argv(command)
     except ValueError as exc:
-        return None, f"can't be read: {exc}"
-    with tempfile.TemporaryFile() as out:
+        return Ran(None, "", f"can't be read: {exc}")
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
-            proc = subprocess.Popen([*words, *args], cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    start_new_session=True)
+            proc = subprocess.Popen([*words, *args], cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         except OSError as exc:
-            return None, f"did not start: {exc}"
+            return Ran(None, "", f"did not start: {exc}")
         try:
             code = proc.wait(timeout)
         except subprocess.TimeoutExpired:
             _end(proc)
-            return None, f"gave no answer in {timeout} s"
+            return Ran(None, "", f"gave no answer in {timeout} s")
         except BaseException:  # Ctrl-C doesn't reach a session of its own
             _end(proc)
             raise
-        out.seek(0)
-        said = out.read().decode("utf-8", "replace").strip().splitlines()
-        return code, said[-1].strip()[:300] if said else ""
-
-
-def failure(code, said) -> str:
-    if code is None:
-        return said
-    return f"exited {code}" + (f": {said}" if said else "")
+        line = _last_line(out)
+        if code in fine:
+            return Ran(code, line, "")
+        _end_what_it_left(proc.pid)
+        why = _last_line(err) or line
+        return Ran(code, line, f"exited {code}" + (f": {why}" if why else ""))

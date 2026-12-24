@@ -10,11 +10,12 @@ from unittest import mock
 from harness import Case, git
 
 from athena.caps import doctor, retire, spawn
+from athena.cli import UserError
 from athena.kernel import caps, gitops, ledger, repo_command, store
 
 STANDIN = r"""#!/bin/sh
 printf '%s\n' "$PWD" "$@" > "$SAID"
-branch=$1 path=$2 start=origin/HEAD
+branch=$1 path=$2 start=origin/main
 [ "$3" = --start ] && start=$4
 make() {
 	if git show-ref --verify --quiet "refs/heads/$1"; then git worktree add -q "$path" "$1"
@@ -32,6 +33,12 @@ nothing) exit 0 ;;
 wrong) make other; exit 0 ;;
 dirty) make "$branch"; echo stray > "$path/stray"; exit 0 ;;
 hang) make "$branch"; (trap '' TERM; while [ -e "$SAID" ]; do echo >> "$SAID.child"; sleep 0.1; done) & trap '' TERM; while [ -e "$SAID" ]; do sleep 0.1; done ;;
+behind) make "$branch"; echo "git noise" >&2; echo "3 commits behind origin/main, as prebuilt"; exit 0 ;;
+link) git worktree add -q -b pooled "$path.pool"; echo precious > "$path.pool/precious"; ln -s "$path.pool" "$path"; exit 1 ;;
+linkok) git worktree add -q -b "$branch" "$path.pool"; ln -s "$path.pool" "$path"; exit 0 ;;
+locked) make "$branch"; git worktree lock "$path"; exit 1 ;;
+nogit) make "$branch"; rm "$path/.git"; exit 1 ;;
+straggler) (sleep 1; mkdir -p "$path"; echo late > "$path/late") & exit 1 ;;
 daemon) make "$branch"; sleep 5 & exit 0 ;;
 esac
 """
@@ -76,7 +83,50 @@ class Add(WithCommand):
         self.assertMade()
         self.assertEqual((made["by"], made["setup"], made["why"]), ("command", False, ""))
         self.assertGreater(made["seconds"], 0)
-        self.assertEqual(self.said(), [str(self.project), "t/x", str(self.path), "--start", "origin/main"])
+        self.assertEqual(self.said(), [str(self.project), "t/x", str(self.path)])
+
+    def test_a_start_is_passed_only_when_asked_for_and_git_uses_it_too(self):
+        first = git(self.project, "rev-parse", "HEAD")
+        git(self.project, "commit", "-q", "--allow-empty", "-m", "two")
+        for does, by in (("ok", "command"), ("fail", "git")):
+            with self.subTest(does=does):
+                os.environ["STANDIN"] = does
+                self.path = self.tmp / "wt" / "main" / does
+                made = gitops.add_worktree(self.project, f"t/{does}", self.path, start=first)
+                self.assertEqual(made["by"], by)
+                self.assertEqual(self.said()[3:], ["--start", first])
+                self.assertEqual(git(self.path, "rev-parse", "HEAD"), first)
+
+    def test_a_branch_only_origin_has_starts_there(self):
+        git(self.project, "push", "-q", "origin", "main:refs/heads/t/x")
+        git(self.project, "fetch", "-q")
+        self.add("ok")
+        self.assertEqual(self.said()[3:], ["--start", "origin/t/x"])
+
+    def test_its_line_is_kept_without_what_git_said(self):
+        self.assertEqual(self.add("behind")["said"], "3 commits behind origin/main, as prebuilt")
+
+    def test_a_link_it_left_costs_nothing_but_the_link(self):
+        made = self.add("link")
+        self.assertEqual((made["by"], self.path.is_symlink()), ("git", False))
+        pool = Path(f"{self.path}.pool")
+        self.assertEqual((pool / "precious").read_text(), "precious\n")
+        self.assertEqual(git(pool, "branch", "--show-current"), "pooled")
+
+    def test_a_link_to_a_good_worktree_is_not_one(self):
+        with self.assertRaises(gitops.GitError):  # the branch is checked out there, so git can't make it here either
+            self.add("linkok")
+        self.assertTrue(Path(f"{self.path}.pool").is_dir())
+
+    def test_what_it_started_does_not_write_into_gits_worktree(self):
+        self.assertEqual(self.add("straggler")["by"], "git")
+        time.sleep(1.5)
+        self.assertMade()
+
+    def test_a_folder_with_an_accent_either_way_it_is_written(self):
+        self.path = self.tmp / "wt" / "cafe\u0301" / "x"
+        self.path.parent.mkdir()
+        self.assertEqual(self.add("ok")["by"], "command")
 
     def test_exit_3_is_its_worktree_and_the_setup_runs(self):
         made = self.add("plain")
@@ -84,7 +134,7 @@ class Add(WithCommand):
         self.assertEqual((made["by"], made["setup"]), ("command", True))
 
     def test_whatever_does_not_deliver_falls_back_to_git(self):
-        for does, why in (("fail", "exited 1: no base yet"), ("partial", "exited 1"), ("halfway", "exited 1"), ("vanished", "exited 1"),
+        for does, why in (("fail", "exited 1: no base yet"), ("partial", "exited 1"), ("halfway", "exited 1"), ("vanished", "exited 1"), ("locked", "exited 1"), ("nogit", "exited 1"),
                           ("nothing", "no worktree"), ("wrong", "on other"), ("dirty", "not clean")):
             with self.subTest(does=does):
                 self.path = self.tmp / "wt" / "main" / does
@@ -93,7 +143,7 @@ class Add(WithCommand):
                 self.assertEqual((made["by"], made["setup"]), ("git", True))
                 self.assertEqual(git(self.path, "branch", "--show-current"), f"t/{does}")
                 self.assertEqual(git(self.path, "status", "--porcelain"), "")
-        self.assertEqual(len(git(self.project, "worktree", "list").splitlines()), 8)
+        self.assertEqual(len(git(self.project, "worktree", "list").splitlines()), 10)
 
     def test_a_hang_is_ended_with_all_it_started_and_git_makes_it(self):
         with mock.patch.object(gitops, "COMMAND_WAIT", 2), mock.patch.object(repo_command, "GRACE", 0.3):
@@ -186,6 +236,24 @@ class InSpawnAndRetire(WithCommand):
                 git(self.project, "branch", "-D", "t/x")
         self.assertIn("exited 1: no base yet", out["worktree_made"])
 
+    def test_its_line_is_in_spawns_words_and_in_the_brief(self):
+        brief = self.tmp / "brief.md"
+        brief.write_text("GOAL: a thing\n")
+        os.environ["STANDIN"] = "behind"
+        with mock.patch.object(spawn, "_wait_started", return_value=("pending", "a prompt")):
+            out = spawn.spawn(caps.CTX, self.project, "t/x", "x", brief_path=brief, fetch=False, brief_check=False)
+        self.assertTrue(out["worktree_made"].endswith(" s: 3 commits behind origin/main, as prebuilt"), out["worktree_made"])
+        text = store.path("briefs", "x.md").read_text()
+        self.assertTrue(text.startswith("GOAL: a thing\n"))
+        self.assertIn("\nWORKTREE: made by this repo's worktree_command, which said: 3 commits behind origin/main, as prebuilt\n", text)
+
+    def test_a_start_no_commit_has_or_an_existing_branch_refuses_before_anything(self):
+        git(self.project, "branch", "t/old")
+        for branch, start in (("t/x", "no-such"), ("t/old", "main")):
+            with self.subTest(start=start), self.assertRaisesRegex(UserError, "--start"):
+                spawn.spawn(caps.CTX, self.project, branch, "x", prompt="hi", fetch=False, start=start)
+        self.assertEqual(ledger.workers(), {})
+
     def test_no_setting_says_nothing_new(self):
         self.configure()
         self.assertNotIn("worktree_made", self.spawn("ok"))
@@ -225,6 +293,15 @@ class InSpawnAndRetire(WithCommand):
         self.assertTrue(out["removed"])
         self.assertEqual(out["pre_remove"], "gave no answer in 1 s")
         self.assertFalse(self.path.exists())
+
+    def test_a_refusal_after_pre_remove_names_it(self):
+        with self.assertRaisesRegex(retire.RetireError, "1 uncommitted.*worktree_pre_remove.*exited 4"):
+            self.retire_with('echo x > "$1/new"; exit 4')
+        self.assertTrue((self.path / "new").exists())
+
+    def test_a_pre_remove_that_removes_the_worktree_itself(self):
+        self.assertTrue(self.retire_with('git worktree remove "$1"')["removed"])
+        self.assertEqual(len(git(self.project, "worktree", "list").splitlines()), 1)
 
     def test_node_modules_is_no_unsaved_work(self):
         (self.project / ".gitignore").write_text("node_modules\n")

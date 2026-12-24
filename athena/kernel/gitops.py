@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 from athena.kernel import config, repo_command, store
@@ -119,57 +120,67 @@ def new_branch_base(repo) -> str:
     return f"origin/{wanted}"
 
 
-def add_worktree(repo, branch, path):
-    """One at a time per repo: two `git worktree add` at once race on .git/config.
+def add_worktree(repo, branch, path, start=None):
+    """One at a time per repo: two `git worktree add` at once race on .git/config. `start` is what a new branch starts from, instead of
+    new_branch_base's or origin's branch of that name.
 
     With a `worktree_command` for this repo, that makes it, and git does whenever it doesn't deliver. Then this returns {by, setup,
-    seconds, why}: `setup` False when the repo's setup step isn't needed, `why` the command's failure. None without one."""
+    seconds, said, why}: `setup` False when the repo's setup step isn't needed, `said` the command's own line, `why` its failure.
+    None without one."""
     common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     command = config.repo_profile(repo).get("worktree_command")
     with open(os.path.join(common, "athena-worktree.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        begun, why = time.monotonic(), ""
-        base = None
+        begun, why, base = time.monotonic(), "", None
         if not _has_branch(repo, branch):
-            remote = ok(repo, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}")
-            base = f"origin/{branch}" if remote else new_branch_base(repo)
+            if not start and ok(repo, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"):
+                start = f"origin/{branch}"  # work that is there already, which the command can't know of
+            base = start or new_branch_base(repo)
         if command:
             if os.path.lexists(path) or _registered(repo, path):
                 why = f"was not run: {path} was already there"  # so nothing cleared after it can be another's
             else:
-                code, why = _made_by(command, repo, branch, path, base)
+                ran = _made_by(command, repo, branch, path, base, start if base else None)
+                why = ran.why
                 if not why:
-                    return {"by": "command", "setup": code == 3, "seconds": time.monotonic() - begun, "why": ""}
+                    return {"by": "command", "setup": ran.code == 3, "seconds": time.monotonic() - begun, "said": ran.line, "why": ""}
         git(repo, "worktree", "add", *(["-b", branch, str(path), base] if base else [str(path), branch]), fetches=True)
-        return {"by": "git", "setup": True, "seconds": time.monotonic() - begun, "why": why} if command else None
+        return {"by": "git", "setup": True, "seconds": time.monotonic() - begun, "said": "", "why": why} if command else None
 
 
 def _has_branch(repo, branch) -> bool:
     return ok(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
 
 
+def _place(path) -> str:
+    """Where `path` itself is, as git names it: a link at its end is not followed, and an accent is one character."""
+    return unicodedata.normalize("NFC", os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)))
+
+
 def _registered(repo, path) -> bool:
-    wanted = os.path.realpath(path)
-    return any(os.path.realpath(line[len("worktree "):]) == wanted
+    return any(_place(line[len("worktree "):]) == _place(str(path))
                for line in git(repo, "worktree", "list", "--porcelain").splitlines() if line.startswith("worktree "))
 
 
-def _made_by(command, repo, branch, path, base) -> tuple:
-    """(its exit code, why its worktree is not to be used). What it left is cleared then: `path` wasn't there before it ran."""
+def _made_by(command, repo, branch, path, base, start) -> repo_command.Ran:
+    """`why` says why its worktree is not to be used, and what it left is cleared then: `path` wasn't there before it ran."""
+    args = [branch, str(path), *(["--start", start] if start else [])]
     try:
-        code, said = repo_command.run(command, [branch, str(path), *(["--start", base] if base else [])], main_checkout(repo), COMMAND_WAIT)
-        why = _not_as_asked(repo, branch, path) if code in (0, 3) else repo_command.failure(code, said)
+        ran = repo_command.run(command, args, main_checkout(repo), COMMAND_WAIT, fine=(0, 3))
+        if not ran.why:
+            ran = ran._replace(why=_not_as_asked(repo, branch, path))
     except BaseException:
         _clear(repo, branch, path, base)
         raise
-    if why:
+    if ran.why:
         _clear(repo, branch, path, base)
-    return code, why
+    return ran
 
 
 def _not_as_asked(repo, branch, path) -> str:
+    """Not a word on where the branch starts: a command may start it a little behind origin's, and says so in its line."""
     try:
-        if not _registered(repo, path) or not os.path.isdir(path):
+        if os.path.islink(path) or not os.path.isdir(path) or not _registered(repo, path):
             return "said it was done, and left no worktree there"
         on = git(path, "branch", "--show-current") or "no branch"
         if on != branch:
@@ -180,12 +191,13 @@ def _not_as_asked(repo, branch, path) -> str:
 
 
 def _clear(repo, branch, path, base):
-    """What a failed command left of its worktree. A new branch (`base` is what it starts from) goes too, for git to make it again,
-    unless it has commits nothing else has."""
-    if _registered(repo, path):
-        remove_worktree(repo, path, force=True)
+    """What a failed command left of its worktree. The folder goes first, to the trash, where a link is only a link and a read-only or
+    half-made folder is no obstacle; then git's record of it, locked or not. A new branch (`base` is what git would start it from) goes
+    too, for git to make it again, unless it has commits nothing else has."""
     if os.path.lexists(path):
-        store.to_trash(path)  # a move works where a delete stops at a read-only folder
+        store.to_trash(path)
+    if _registered(repo, path):
+        git(repo, "worktree", "remove", "--force", "--force", str(path))
     if base and _has_branch(repo, branch):
         if not ok(repo, "merge-base", "--is-ancestor", f"refs/heads/{branch}", base):
             raise GitError(f"the repo's worktree_command failed and left commits on the new branch {branch}: look at them, then delete it")

@@ -185,7 +185,8 @@ def listed(key, repo) -> bool:
 
 def repo_profile(repo) -> dict:
     """rex.repos.<repo's folder name>: {"identity": {"name", "email"}, "outside": true}. Work that isn't athena's says so here."""
-    found = (rex("repos") or {}).get(Path(str(repo)).name)
+    repos = rex("repos")
+    found = repos.get(Path(str(repo)).name) if isinstance(repos, dict) else None
     return found if isinstance(found, dict) else {}
 
 
