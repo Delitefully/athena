@@ -1,4 +1,5 @@
 """Runs a command the human configured for one repo (`rex.repos.<repo>`), with no shell, and ends all of it when it takes too long."""
+import fcntl
 import os
 import shlex
 import shutil
@@ -9,6 +10,8 @@ import time
 from collections import namedtuple
 
 GRACE = 2.0
+OUTPUT_CAP, TAIL = 1 << 20, 1 << 13  # bytes: what an output file may hold while the command runs, and how much of its end is read
+LOOK = 0.2
 Ran = namedtuple("Ran", "code line why")  # code None: it didn't start or took too long; line: the last on its stdout; why: its failure
 
 
@@ -66,37 +69,62 @@ def _end_what_it_left(group):
         time.sleep(min(GRACE, 0.3) if sig == signal.SIGTERM else 0)
 
 
-def _last_line(out) -> str:
-    out.seek(0)
-    said = out.read().decode("utf-8", "replace").strip().splitlines()
+def _tail(out) -> bytes:
+    out.seek(max(0, out.seek(0, os.SEEK_END) - TAIL))
+    return out.read()
+
+
+def _last_line(out, before=b"") -> str:
+    """Of its end alone, however much there is; `before` is the end of what was cut."""
+    said = (before + _tail(out)).decode("utf-8", "replace").strip().splitlines()
     return "".join(c for c in said[-1].strip() if c.isprintable())[:300] if said else ""
 
 
+def _wait(proc, timeout, files) -> dict:
+    """{file: the end of what was cut from it}, once it ended; subprocess.TimeoutExpired past `timeout`. A file over OUTPUT_CAP is cut
+    to nothing, and as it is only ever appended to, the command writes on from its start."""
+    end, cut = time.monotonic() + timeout, {}
+    while True:
+        left = end - time.monotonic()
+        try:
+            proc.wait(max(0, min(LOOK, left)))
+            return cut
+        except subprocess.TimeoutExpired:
+            if left <= LOOK:
+                raise
+        for file in files:
+            if os.fstat(file.fileno()).st_size > OUTPUT_CAP:
+                cut[file] = _tail(file)
+                os.ftruncate(file.fileno(), 0)
+
+
 def run(command, args, cwd, timeout, fine=(0,), check=None) -> Ran:
-    """`fine` are the exit codes that are no failure, unless `check()` then says why it is one all the same. Its output goes to files, as a pipe would stay open as long as anything it left
-    running."""
+    """`fine` are the exit codes that are no failure, unless `check()` then says why it is one all the same. Its output
+    goes to files, as a pipe would stay open as long as anything it left running."""
     try:
         words = argv(command)
     except ValueError as exc:
         return Ran(None, "", f"can't be read: {exc}")
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        for file in (out, err):
+            fcntl.fcntl(file, fcntl.F_SETFL, fcntl.fcntl(file, fcntl.F_GETFL) | os.O_APPEND)
         try:
             proc = subprocess.Popen([*words, *args], cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         except OSError as exc:
             return Ran(None, "", f"did not start: {exc}")
         try:
-            code = proc.wait(timeout)
+            cut = _wait(proc, timeout, (out, err))
         except subprocess.TimeoutExpired:
             _end(proc)
             return Ran(None, "", f"gave no answer in {timeout} s")
         except BaseException:  # Ctrl-C doesn't reach a session of its own
             _end(proc)
             raise
-        line = _last_line(out)
+        code, line = proc.returncode, _last_line(out, cut.get(out, b""))
         if code in fine:
             why = check() if check else ""
         else:
-            said = _last_line(err) or line
+            said = _last_line(err, cut.get(err, b"")) or line
             why = f"exited {code}" + (f": {said}" if said else "")
         if why:
             _end_what_it_left(proc.pid)

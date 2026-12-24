@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from unittest import mock
@@ -40,6 +41,8 @@ locked) make "$branch"; git worktree lock "$path"; exit 1 ;;
 nogit) make "$branch"; mv "$path/.git" "$path.git"; exit 1 ;;
 straggler) (sleep 1; mkdir -p "$path"; echo late > "$path/late") & exit 1 ;;
 lyingstraggler) (sleep 1; mkdir -p "$path"; echo late > "$path/late") & exit 0 ;;
+deaf) start=origin/main; make "$branch"; exit 0 ;;
+fetches) git fetch -q; make "$branch"; exit 0 ;;
 ahead) git worktree add -q -b "$branch" "$path" origin/main; exit 1 ;;
 daemon) make "$branch"; sleep 5 & exit 0 ;;
 esac
@@ -104,6 +107,25 @@ class Add(WithCommand):
         git(self.project, "fetch", "-q")
         self.add("ok")
         self.assertEqual(self.said()[3:], ["--start", "origin/t/x"])
+
+    def test_a_command_that_ignores_the_start_is_not_used(self):
+        """The branch's own work on origin would be missing from it."""
+        theirs = git(self.project, "commit-tree", "-p", "main", "-m", "theirs", "main^{tree}")
+        git(self.project, "push", "-q", "origin", f"{theirs}:refs/heads/t/x")
+        git(self.project, "fetch", "-q")
+        made = self.add("deaf")
+        self.assertEqual(made["by"], "git")
+        self.assertIn("not at origin/t/x", made["why"])
+        self.assertEqual(git(self.path, "rev-parse", "HEAD"), theirs)
+
+    def test_a_start_that_moved_while_the_command_ran_is_still_the_start(self):
+        git(self.project, "push", "-q", "origin", "main:refs/heads/t/x")
+        git(self.project, "fetch", "-q")
+        newer = git(self.project, "commit-tree", "-p", "main", "-m", "newer", "main^{tree}")
+        origin = git(self.project, "remote", "get-url", "origin")
+        git(origin, "fetch", "-q", str(self.project), f"{newer}:refs/heads/t/x")
+        self.assertEqual(self.add("fetches")["by"], "command")
+        self.assertEqual(git(self.path, "rev-parse", "HEAD"), newer)
 
     def test_its_line_is_kept_without_what_git_said(self):
         self.assertEqual(self.add("behind")["said"], "3 commits behind origin/main, as prebuilt")
@@ -222,6 +244,39 @@ class Add(WithCommand):
         self.assertIsNone(self.add("ok"))
         self.assertMade()
         self.assertFalse(Path(os.environ["SAID"]).exists())
+
+
+class Output(Case):
+    def test_only_the_end_is_read(self):
+        class Counted(io.BytesIO):
+            asked = 0
+
+            def read(self, *args):
+                got = super().read(*args)
+                self.asked += len(got)
+                return got
+        out = Counted(b"x" * 99 + b"\n" + b"noise\n" * 500000 + b"the last\n")
+        self.assertEqual(repo_command._last_line(out), "the last")
+        self.assertLess(out.asked, 100000)
+
+    def test_a_loud_command_fills_no_disk_and_its_last_line_is_kept(self):
+        script = self.tmp / "loud"
+        real, kept = tempfile.TemporaryFile, []
+
+        def spy(*args, **kwargs):
+            out = real(*args, **kwargs)
+            kept.append(os.dup(out.fileno()))
+            self.addCleanup(os.close, kept[-1])
+            return out
+        for then in ("echo the last", "sleep 1"):  # the second says nothing more after its files were cut
+            with self.subTest(then=then):
+                script.write_text(f"#!/bin/sh\ni=0; while [ $i -lt 40 ]; do head -c 100000 /dev/zero | tr '\\0' x; echo; echo the last; i=$((i+1)); sleep 0.03; done\n{then}\n")
+                script.chmod(0o755)
+                kept.clear()
+                with mock.patch.object(repo_command, "OUTPUT_CAP", 500000), mock.patch.object(tempfile, "TemporaryFile", spy):
+                    ran = repo_command.run(str(script), [], self.tmp, 30)
+                self.assertEqual((ran.code, ran.line), (0, "the last"))
+                self.assertLess(max(os.fstat(fd).st_size for fd in kept), 4000000)
 
 
 class InSpawnAndRetire(WithCommand):

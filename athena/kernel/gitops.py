@@ -165,8 +165,10 @@ def _registered(repo, path) -> bool:
 def _made_by(command, repo, branch, path, base, start) -> repo_command.Ran:
     """`why` says why its worktree is not to be used, and what it left is cleared then: `path` wasn't there before it ran."""
     args = [branch, str(path), *(["--start", start] if start else [])]
+    before = _commit(repo, start)
     try:
-        ran = repo_command.run(command, args, main_checkout(repo), COMMAND_WAIT, fine=(0, 3), check=lambda: _not_as_asked(repo, branch, path))
+        ran = repo_command.run(command, args, main_checkout(repo), COMMAND_WAIT, fine=(0, 3),
+                               check=lambda: _not_as_asked(repo, branch, path, start, before))
     except BaseException:
         _clear(repo, branch, path, base)
         raise
@@ -175,14 +177,22 @@ def _made_by(command, repo, branch, path, base, start) -> repo_command.Ran:
     return ran
 
 
-def _not_as_asked(repo, branch, path) -> str:
-    """Not a word on where the branch starts: a command may start it a little behind origin's, and says so in its line."""
+def _commit(repo, ref) -> str:
+    return git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False) if ref else ""
+
+
+def _not_as_asked(repo, branch, path, start, before) -> str:
+    """Where the branch starts counts only when it was given a `start`, which was at `before` until the command ran: it may have
+    fetched. Without one a command may start it a little behind origin's, and says so in its line."""
     try:
         if os.path.islink(path) or not os.path.isdir(path) or not _registered(repo, path):
             return "said it was done, and left no worktree there"
         on = git(path, "branch", "--show-current") or "no branch"
         if on != branch:
             return f"left the worktree on {on}"
+        head = git(path, "rev-parse", "HEAD")
+        if start and head not in (before, _commit(repo, start)):
+            return f"started the branch at {head[:12]}, not at {start}"
         return "left a worktree that is not clean" if git(path, "status", "--porcelain") else ""
     except GitError as exc:
         return f"left a worktree git can't read: {exc}"

@@ -22,14 +22,14 @@ runs it in the repo's main checkout, one at a time per repo, after its own fetch
 - `<path>` is absolute and doesn't exist yet. `<branch>` may exist already.
 - `--start` comes only when the start has to be exact: `athena spawn --start <ref>` was given, or the branch exists on origin and not
   here (`origin/<branch>`). Without it the command may start a new branch a little behind origin's default branch, say at the
-  commit it has a copy ready for. athena doesn't check where the branch starts.
+  commit it has a copy ready for. athena checks where a branch starts only when it passed `--start`.
 - **Exit 0:** the worktree is there and needs no setup. athena skips the repo's setup script (`repos/<repo>.setup`).
 - **Exit 3:** the worktree is there, and the setup script runs as always.
 - **Anything else,** or no answer in 120 s (the command and all it started are then ended): athena makes the worktree itself, then
   runs the setup script.
 
-After exit 0 or 3 athena looks for itself: the worktree is registered with git, on that branch, with an empty `git status
---porcelain`. If not, that is a failure too. After a failure athena ends what the command still has running and clears what it
+After exit 0 or 3 athena looks for itself: the worktree is registered with git, on that branch, at the commit `--start` names when
+it was passed, with an empty `git status --porcelain`. If not, that is a failure too. After a failure athena ends what the command still has running and clears what it
 left at `<path>`: the folder goes to athena's trash and git's record of it goes. A link left there is only a link: what it points to
 is not touched. A branch that was there before is never deleted. A new one is made again, but if the command left commits on it
 that nothing else has, the launch stops and names it.
