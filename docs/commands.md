@@ -40,6 +40,12 @@ athena spawn --agent pi --repo <path> --branch <branch> --name <name> --brief <f
   its extension said hello. `athena progress` skips it, as there is no band without Claude's task tools. Flame has none
   of its time or tokens, as it reads Claude's transcripts. The usage-limit reader never reads its screen.
 
+## `athena spawn --start <ref>`
+
+A new branch starts from origin's default branch, or from the local one when that is ahead of it. `--start` names an exact commit,
+tag or branch to start from instead. It is refused for a branch that exists already, here or on origin, and for a ref that names
+no commit. A repo's own `worktree_command` gets it too ([configuration](configuration.md)).
+
 ## `athena spawn --no-pr`, `athena amend <worker> --no-pr`
 
 For work that ends without a PR: an investigation, a plan, a local mockup, a branch that lands some other way.

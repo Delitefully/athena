@@ -286,8 +286,8 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         raise SpawnError(f"preflight failed for {repo}: {exc}")
     if pre:
         raise SpawnError(f"preflight failed for {repo}: " + "; ".join(pre))
-    if start and gitops.ok(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"):
-        raise SpawnError(f"--start is for a new branch, and {branch} is there already")
+    if start and any(gitops.ok(repo, "show-ref", "--verify", "--quiet", ref) for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")):
+        raise SpawnError(f"--start is for a new branch, and {branch} is there already, here or on origin")
     if start and not gitops.ok(repo, "rev-parse", "--verify", "--quiet", f"{start}^{{commit}}"):
         raise SpawnError(f"--start {start}: no such commit in {repo}")
     path = config.path("worktree_root") / repo.name / gitops.slug(branch)

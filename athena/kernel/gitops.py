@@ -166,9 +166,7 @@ def _made_by(command, repo, branch, path, base, start) -> repo_command.Ran:
     """`why` says why its worktree is not to be used, and what it left is cleared then: `path` wasn't there before it ran."""
     args = [branch, str(path), *(["--start", start] if start else [])]
     try:
-        ran = repo_command.run(command, args, main_checkout(repo), COMMAND_WAIT, fine=(0, 3))
-        if not ran.why:
-            ran = ran._replace(why=_not_as_asked(repo, branch, path))
+        ran = repo_command.run(command, args, main_checkout(repo), COMMAND_WAIT, fine=(0, 3), check=lambda: _not_as_asked(repo, branch, path))
     except BaseException:
         _clear(repo, branch, path, base)
         raise
@@ -199,7 +197,7 @@ def _clear(repo, branch, path, base):
     if _registered(repo, path):
         git(repo, "worktree", "remove", "--force", "--force", str(path))
     if base and _has_branch(repo, branch):
-        if not ok(repo, "merge-base", "--is-ancestor", f"refs/heads/{branch}", base):
+        if int(git(repo, "rev-list", "--count", f"refs/heads/{branch}", "--not", base, f"--exclude=refs/heads/{branch}", "--all") or 0):
             raise GitError(f"the repo's worktree_command failed and left commits on the new branch {branch}: look at them, then delete it")
         git(repo, "branch", "-D", branch)
 

@@ -27,7 +27,7 @@ plain) make "$branch"; exit 3 ;;
 fail) echo "first line"; echo "no base yet" >&2; exit 1 ;;
 partial) mkdir -p "$path/deep"; echo half > "$path/deep/file"; chmod 500 "$path/deep"; exit 1 ;;
 halfway) make "$branch"; exit 1 ;;
-vanished) make "$branch"; rm -rf "$path"; exit 1 ;;
+vanished) make "$branch"; mv "$path" "$path.moved"; exit 1 ;;
 commits) make "$branch"; git -C "$path" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "only here"; exit 1 ;;
 nothing) exit 0 ;;
 wrong) make other; exit 0 ;;
@@ -37,8 +37,10 @@ behind) make "$branch"; echo "git noise" >&2; echo "3 commits behind origin/main
 link) git worktree add -q -b pooled "$path.pool"; echo precious > "$path.pool/precious"; ln -s "$path.pool" "$path"; exit 1 ;;
 linkok) git worktree add -q -b "$branch" "$path.pool"; ln -s "$path.pool" "$path"; exit 0 ;;
 locked) make "$branch"; git worktree lock "$path"; exit 1 ;;
-nogit) make "$branch"; rm "$path/.git"; exit 1 ;;
+nogit) make "$branch"; mv "$path/.git" "$path.git"; exit 1 ;;
 straggler) (sleep 1; mkdir -p "$path"; echo late > "$path/late") & exit 1 ;;
+lyingstraggler) (sleep 1; mkdir -p "$path"; echo late > "$path/late") & exit 0 ;;
+ahead) git worktree add -q -b "$branch" "$path" origin/main; exit 1 ;;
 daemon) make "$branch"; sleep 5 & exit 0 ;;
 esac
 """
@@ -119,9 +121,20 @@ class Add(WithCommand):
         self.assertTrue(Path(f"{self.path}.pool").is_dir())
 
     def test_what_it_started_does_not_write_into_gits_worktree(self):
-        self.assertEqual(self.add("straggler")["by"], "git")
-        time.sleep(1.5)
-        self.assertMade()
+        for does in ("straggler", "lyingstraggler"):
+            with self.subTest(does=does):
+                self.path = self.path.with_name(does)
+                self.assertEqual(self.add(does, f"t/{does}")["by"], "git")
+                time.sleep(1.5)
+                self.assertEqual(git(self.path, "status", "--porcelain"), "")
+
+    def test_commits_origin_has_too_are_not_the_commands_own(self):
+        first = git(self.project, "rev-parse", "HEAD")
+        git(self.project, "commit", "-q", "--allow-empty", "-m", "two")
+        git(self.project, "push", "-q")
+        os.environ["STANDIN"] = "ahead"
+        self.assertEqual(gitops.add_worktree(self.project, "t/x", self.path, start=first)["by"], "git")
+        self.assertEqual(git(self.path, "rev-parse", "HEAD"), first)
 
     def test_a_folder_with_an_accent_either_way_it_is_written(self):
         self.path = self.tmp / "wt" / "cafe\u0301" / "x"
@@ -249,7 +262,9 @@ class InSpawnAndRetire(WithCommand):
 
     def test_a_start_no_commit_has_or_an_existing_branch_refuses_before_anything(self):
         git(self.project, "branch", "t/old")
-        for branch, start in (("t/x", "no-such"), ("t/old", "main")):
+        git(self.project, "push", "-q", "origin", "main:refs/heads/t/theirs")
+        git(self.project, "fetch", "-q")
+        for branch, start in (("t/x", "no-such"), ("t/old", "main"), ("t/theirs", "main")):
             with self.subTest(start=start), self.assertRaisesRegex(UserError, "--start"):
                 spawn.spawn(caps.CTX, self.project, branch, "x", prompt="hi", fetch=False, start=start)
         self.assertEqual(ledger.workers(), {})
@@ -268,13 +283,14 @@ class InSpawnAndRetire(WithCommand):
             spawn._run(args)
         self.assertIn("its worktree: made by git in 1.2 s, as worktree_command exited 1", said.getvalue())
 
-    def retire_with(self, body):
+    def retire_with(self, body, before=lambda: None, force=False):
         script = self.tmp / "before"
         script.write_text(f'#!/bin/sh\n{body}\n')
         script.chmod(0o755)
         self.spawn("ok")
         self.configure(worktree_pre_remove=str(script))
-        return retire.retire(caps.CTX, "x")
+        before()
+        return retire.retire(caps.CTX, "x", force=force)
 
     def test_pre_remove_gets_the_path_while_the_worktree_is_there(self):
         out = self.retire_with(f'[ -e "$1/.git" ] && echo "$1" > "{self.tmp}/got"')
@@ -302,6 +318,16 @@ class InSpawnAndRetire(WithCommand):
     def test_a_pre_remove_that_removes_the_worktree_itself(self):
         self.assertTrue(self.retire_with('git worktree remove "$1"')["removed"])
         self.assertEqual(len(git(self.project, "worktree", "list").splitlines()), 1)
+
+    def test_work_is_saved_before_a_pre_remove_that_deletes_it(self):
+        def work():
+            (self.project / ".git" / "info" / "exclude").write_text("*.ign\n")
+            (self.path / "notes.ign").write_text("ignored work")
+            (self.path / "new").write_text("untracked work")
+        out = self.retire_with('mv "$1" "$1.moved"', work, force=True)
+        self.assertTrue(out["removed"])
+        self.assertEqual((Path(out["ignored_kept"]) / "notes.ign").read_text(), "ignored work")
+        self.assertEqual(git(self.project, "show", f"{out['wip_backup']}:new"), "untracked work")
 
     def test_node_modules_is_no_unsaved_work(self):
         (self.project / ".gitignore").write_text("node_modules\n")

@@ -5,7 +5,7 @@ import re
 from athena.kernel import caps
 
 SUMMARY = "check a brief and goal for wording that can never be met"
-FIELDS = ("GOAL", "SCOPE", "CONTEXT", "ACCEPTANCE", "VERIFY", "HUMAN-CHECKS", "TIMEBOX", "FORBIDDEN", "NOTES", "PREFERENCES")
+FIELDS = ("GOAL", "SCOPE", "CONTEXT", "ACCEPTANCE", "VERIFY", "HUMAN-CHECKS", "TIMEBOX", "FORBIDDEN", "NOTES", "PREFERENCES", "WORKTREE")
 REQUIRED = ("GOAL", "SCOPE", "ACCEPTANCE", "VERIFY", "FORBIDDEN")
 _FIELD = re.compile(r"^\s*(?:\*\*)?(" + "|".join(map(re.escape, FIELDS)) + r")(?: \([^)\n]*\))?:(?:\*\*)?[ \t]*(.*)$")
 _OUTCOME = re.compile(r"^\W*ship\b|\b(?:is|are|be|been|gets?) shipped\b|\b(?:the|its|this|each|every|a) PRs? "

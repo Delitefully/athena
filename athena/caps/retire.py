@@ -176,16 +176,16 @@ def _stop(ctx, name, worker, record, force, grace, result):
         result["leftovers"] = agents.stop_leftovers(kin, listed_at=listed)
 
 
-def _before_removal(repo, path, result):
-    """The repo's own worktree_pre_remove, which may stop what runs from the worktree. Its failure never stops the retire. Returns how
-    a refusal after it names it."""
-    command = config.repo_profile(repo).get("worktree_pre_remove") if repo else None
-    if not command:
-        return ""
-    ran = repo_command.run(command, [str(path)], repo, gitops.COMMAND_WAIT)
-    if ran.why:
-        result["pre_remove"] = ran.why
-    return f" (its repo's worktree_pre_remove ran just before this, and {ran.why or 'exited 0'})"
+def _save_again(name, path, repo, force, result, copied=()) -> dict:
+    """Now that nothing is writing: a Claude mid-turn wrote until the moment it stopped. `copied` is ignored work that is safe already."""
+    late = _save_work(name, path, repo, force)
+    _note(result, backup=late["backup"], wip_backup=late["wip_backup"])
+    ignored = [entry for entry in late["ignored"] if entry not in copied]
+    if ignored:
+        target = store.trash_place(f"{name}-ignored")
+        _note(result, ignored_kept=str(target))
+        gitops.keep_ignored(path, ignored, target)
+    return late
 
 
 def _remove(name, worker, path, repo, force, keep_worktree, result):
@@ -205,18 +205,18 @@ def _remove(name, worker, path, repo, force, keep_worktree, result):
         except gitops.GitError as exc:
             raise gitops.GitError(f"its folder is at {target}: {exc}")
     else:
-        after = _before_removal(repo, path, result)  # before the save, which then covers what it changed
-        # Saved again now that nothing is writing: a Claude mid-turn wrote until the moment it stopped.
-        try:
-            late = _save_work(name, path, repo, force)
-        except (RetireError, gitops.GitError) as exc:
-            raise type(exc)(f"{exc}{after}")
-        _note(result, backup=late["backup"], wip_backup=late["wip_backup"])
-        if late["ignored"]:
-            target = store.trash_place(f"{name}-ignored")
-            _note(result, ignored_kept=str(target))
-            gitops.keep_ignored(path, late["ignored"], target)
-        if after and not os.path.isdir(path):  # the command removed it
+        command = config.repo_profile(repo).get("worktree_pre_remove") if repo else None
+        late = _save_again(name, path, repo, force, result)
+        if command:  # the repo's own: it may stop what runs from the worktree, or remove it. Its failure stops nothing
+            ran = repo_command.run(command, [str(path)], repo, gitops.COMMAND_WAIT)
+            if ran.why:
+                result["pre_remove"] = ran.why
+            if os.path.isdir(path):
+                try:
+                    late = _save_again(name, path, repo, force, result, late["ignored"])  # what it wrote there
+                except (RetireError, gitops.GitError) as exc:
+                    raise type(exc)(f"{exc} (its repo's worktree_pre_remove ran just before this, and {ran.why or 'exited 0'})")
+        if command and not os.path.isdir(path):
             gitops.prune(repo)
         else:
             gitops.remove_worktree(repo, path, force=bool(late["wip_backup"]) or (force and gitops.needs_force(path)))

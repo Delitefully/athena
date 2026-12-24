@@ -59,8 +59,11 @@ def _end(proc):
 
 def _end_what_it_left(group):
     """What a command that failed still has running would write on where git works next. The id is the group's while one is in it."""
-    if group > 1 and _signal(group, 0):
-        _signal(group, signal.SIGKILL)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if group <= 1 or not _signal(group, 0):
+            return
+        _signal(group, sig)
+        time.sleep(min(GRACE, 0.3) if sig == signal.SIGTERM else 0)
 
 
 def _last_line(out) -> str:
@@ -69,8 +72,8 @@ def _last_line(out) -> str:
     return "".join(c for c in said[-1].strip() if c.isprintable())[:300] if said else ""
 
 
-def run(command, args, cwd, timeout, fine=(0,)) -> Ran:
-    """`fine` are the exit codes that are no failure. Its output goes to files, as a pipe would stay open as long as anything it left
+def run(command, args, cwd, timeout, fine=(0,), check=None) -> Ran:
+    """`fine` are the exit codes that are no failure, unless `check()` then says why it is one all the same. Its output goes to files, as a pipe would stay open as long as anything it left
     running."""
     try:
         words = argv(command)
@@ -91,7 +94,10 @@ def run(command, args, cwd, timeout, fine=(0,)) -> Ran:
             raise
         line = _last_line(out)
         if code in fine:
-            return Ran(code, line, "")
-        _end_what_it_left(proc.pid)
-        why = _last_line(err) or line
-        return Ran(code, line, f"exited {code}" + (f": {why}" if why else ""))
+            why = check() if check else ""
+        else:
+            said = _last_line(err) or line
+            why = f"exited {code}" + (f": {said}" if said else "")
+        if why:
+            _end_what_it_left(proc.pid)
+        return Ran(code, line, why)

@@ -32,7 +32,7 @@ After exit 0 or 3 athena looks for itself: the worktree is registered with git, 
 --porcelain`. If not, that is a failure too. After a failure athena ends what the command still has running and clears what it
 left at `<path>`: the folder goes to athena's trash and git's record of it goes. A link left there is only a link: what it points to
 is not touched. A branch that was there before is never deleted. A new one is made again, but if the command left commits on it
-that its start doesn't have, the launch stops and names it.
+that nothing else has, the launch stops and names it.
 
 The last line of the command's stdout is for people: say there how far behind the branch starts. Spawn prints it with the way that was
 used and how long it took (`its worktree: made by worktree_command in 0.9 s: 3 commits behind origin/main`), the ledger keeps
@@ -41,7 +41,8 @@ that as `worktree_made`, and the worker's brief gets the line too, as WORKTREE. 
 ## `rex.repos.<repo>.worktree_pre_remove`
 
 A command `athena retire` runs before it removes a worktree, with the worktree's path as its argument and the repo as its folder.
-By then the worker is stopped. A failure, or no answer in 120 s, is reported, and the retire goes on. What the command writes in the
-worktree is checked for unsaved work as anything else there, so a file it leaves can still make the retire refuse. `--keep-worktree` doesn't run it.
+By then the worker is stopped and its unsaved work is saved, so the command may remove the worktree itself. A failure, or no answer in 120 s, is reported, and the retire goes on. What the command writes in
+the worktree is checked for unsaved work as anything else there, so a file it leaves can still make the retire refuse.
+`--keep-worktree` doesn't run it.
 
 `athena doctor` says when either command is missing or not executable.

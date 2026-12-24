@@ -123,7 +123,7 @@ def _check_signal(pid, sig, group=False):
         try:
             os.kill(pid, 0)
         except OSError as exc:
-            if group:
+            if group and isinstance(exc, ProcessLookupError):  # its leader is gone, not someone else's
                 try:
                     return os.killpg(pid, 0)
                 except OSError:
