@@ -42,6 +42,7 @@ REX_DEFAULTS = {
     "dash_port": 2843,
     "max_workers": 16,
     "hard_cap": 16,
+    "heavy_slots": 1,  # how many `athena heavy` commands run at once, room allowing
     "claude": "claude",
     "pi": "pi",  # the Pi command, for workers spawned with --agent pi
     "scratch_ttl_days": 14,

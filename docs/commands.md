@@ -72,6 +72,37 @@ athena report --status DONE|DONE_WITH_CONCERNS|IN_PROGRESS|BLOCKED|NEEDS_CONTEXT
 
 **Typed lines still work.** A worker started before this command can still end its message with `ATHENA-REPORT {...}`. When nothing was filed this turn, the gate parses that line as it always has and writes it to the same `report` field. When both are there, the filed report wins. A worker whose settings, written at its spawn, have no permission rule for `athena report` would stop at a prompt running it, so when the gate sends its turn back it also shows that worker the typed line.
 
+## `athena heavy`
+
+Runs a heavy command (a build, a test run) in one of a few slots shared by every session, when the Mac has room:
+
+```
+athena heavy [--wait <seconds>] -- <command>
+athena heavy --status
+```
+
+- **How many at once:** `heavy_slots` under `rex` in `config.json`. The default is 1. A command that is already waiting sees a
+  change; one that is running is never stopped by it.
+
+  ```json
+  {"rex": {"heavy_slots": 3}}
+  ```
+- **Order:** first come, first served. Whoever is first in line waits for a slot and for room, and nobody behind it goes ahead.
+  A waiter that died leaves the line at once. One that is suspended is passed over after 30 s and keeps its place.
+- **Room:** each start checks free memory (25%), free disk (10 GB) and load (3 per core), one start at a time. A command that
+  started in the last 30 s may not show in those readings yet, so each one raises what the next start needs by 10 points of memory,
+  2 GB of disk and half a core's load per core.
+- **Go:** with more than one slot, the command's `GOMAXPROCS` is at most the Mac's cores divided by the slots (5 on 15 cores with 3
+  slots), as Go runs that many compilers and test binaries at once. A smaller value already set stays, `GOFLAGS` is left alone, and
+  a command that sets its own keeps it. With one slot nothing is changed.
+- **`--wait`:** 1800 s by default. Past it the command is not run: exit 75, and why on stderr. Otherwise the exit code is the
+  command's own, or 127 when it did not start.
+- **`--status`:** one line for each command that holds a slot or waits, in order: the worker (or the folder, outside a worker), its
+  pid, since when, and the command.
+- **An older athena beside it:** 1.0.3 and older know one lock, `locks/heavy.lock`, and the last free slot always needs that lock. So
+  an older `athena heavy` that still runs or waits after an install takes one of the slots, never one more. `--status` shows it as
+  `an older athena`, and one that waits is given the slot before newer commands.
+
 ## `athena brief check <brief> [--goal "<condition>"] [--no-pr]`
 
 Flags wording a goal evaluator could never call met. `--goal` also flags a goal that needs a SendMessage to succeed, and one that asks for a typed `ATHENA-REPORT` line, since a worker files its report with `athena report`. A brief whose GOAL, SCOPE (its `Out:` side too), FORBIDDEN or NOTES forbids pushing or opening a PR is flagged unless `--no-pr` is given, since that worker's DONE would be refused; with `--no-pr`, a goal that asks for a PR is flagged instead. It reads words, so a brief that only mentions work with no PR can be flagged too. Exit 1 on any problem. `athena spawn` runs it, and `--skip-brief-check` overrides it.
