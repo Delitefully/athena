@@ -24,6 +24,7 @@ POLL = 1.0
 GATE, FIRST = "locks/heavy-queue.lock", "locks/heavy.lock"
 STALE = 30.0  # a waiter that has not looked for this long is suspended: it keeps its place, and holds up nobody
 SETTLE = 30.0  # until then a started command may not show in the readings, so it counts on top of them
+GATE_WAIT = 5.0  # GATE is held for milliseconds; held longer, by one suspended just then, a try ends and says so
 OLD_POLL = 3.0  # an older athena looks every 2 s: a free FIRST is left to one that waits for this long
 _OLDER = re.compile(r"sys\.exit\(main\(\)\) \S+ heavy (?!--status|-h)(.*)$")
 
@@ -31,6 +32,31 @@ _OLDER = re.compile(r"sys\.exit\(main\(\)\) \S+ heavy (?!--status|-h)(.*)$")
 def uptime() -> float:
     """One clock for every process, which stands still while the Mac sleeps. time.monotonic() isn't: Python 3.9 starts it with each process."""
     return time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+class QueueHeld(Exception):
+    """Nobody can look at the queue now, so nothing may start on a guess."""
+
+
+@contextlib.contextmanager
+def _gate():
+    """Tries again and again rather than waiting in flock: macOS hands a lock to a suspended waiter, and everyone behind it hangs."""
+    end = time.monotonic() + GATE_WAIT
+    while True:
+        with store.locked(GATE, blocking=False) as mine:
+            if mine:
+                yield
+                return
+        if time.monotonic() >= end:
+            raise QueueHeld("another athena heavy holds the queue and is not letting go: it may be suspended")
+        time.sleep(0.02)
+
+
+def _folder() -> str:
+    try:
+        return os.getcwd()
+    except OSError:
+        return "a deleted folder"
 
 
 def slots() -> int:
@@ -53,8 +79,10 @@ def command_env(count, env=None) -> dict:
 def _alive(path) -> bool:
     try:
         fd = os.open(path, os.O_RDONLY)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return False
@@ -77,15 +105,15 @@ def _tickets() -> list:
 
 
 def queue() -> list:
-    with store.locked(GATE):
+    with _gate():
         return _tickets()
 
 
 class _Ticket:
     def __init__(self, command):
-        self.record = {"who": os.environ.get("ATHENA_WORKER") or os.getcwd(), "pid": os.getpid(), "since": time.time(), "beat": uptime(),
+        self.record = {"who": os.environ.get("ATHENA_WORKER") or _folder(), "pid": os.getpid(), "since": time.time(), "beat": uptime(),
                        "command": " ".join(shlex.join(command).split())[:300]}
-        with store.locked(GATE):
+        with _gate():
             folder = store.ensure("run", "heavy")
             self.seq = max((int(p.stem) for p in folder.glob("*.json")), default=0) + 1
             self.path = folder / f"{self.seq:08d}.json"
@@ -128,11 +156,20 @@ def _first_free() -> bool:
         return bool(free)
 
 
+def _ps() -> list:
+    """Any process's arguments can hold bytes that are no text, and none of them may stop a start."""
+    try:
+        return subprocess.run([agents._ps_program(), "-axo", "pid=,ppid=,etime=,command="], capture_output=True, text=True,
+                              errors="replace", timeout=10).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
 def _older(tickets) -> list:
     """The `athena heavy` processes with no ticket, so an older athena's: {pid, up, command, busy}. Only `ps` knows them."""
     known = {t.get("pid") for t in tickets} | {os.getpid()}
     found, parents = [], set()
-    for line in agents._ps_lines("-axo", "pid=,ppid=,etime=,command="):
+    for line in _ps():
         parts = line.split(None, 3)
         if len(parts) < 4 or not (parts[0].isdigit() and parts[1].isdigit()):
             continue
@@ -152,7 +189,7 @@ class _Turn:
 
     def take(self, count) -> str:
         """Why it can't start yet, or "" once it has its slot."""
-        with store.locked(GATE):
+        with _gate():
             now = uptime()
             self.ticket.put(beat=now)
             tickets = _tickets()
@@ -167,13 +204,14 @@ class _Turn:
             if len(running) + older_runs >= count or (needs_first and not free):
                 self.free_since = None
                 return busy
+            short = budget.over(starting=just_started(running, now) + older_runs)
+            if short:
+                self.free_since = None
+                return "; ".join(short)
             if needs_first:
                 self.free_since = self.free_since or now
                 if now - self.free_since < OLD_POLL and any(not o["busy"] for o in _older(tickets)):
                     return "the free heavy slot is left to an older athena's command, which came first"
-            short = budget.over(starting=just_started(running, now) + older_runs)
-            if short:
-                return "; ".join(short)
             if needs_first:
                 with contextlib.ExitStack() as taken:
                     if not taken.enter_context(store.locked(FIRST, blocking=False)):
@@ -189,7 +227,7 @@ def _ago(then) -> str:
 
 
 def _status() -> int:
-    with store.locked(GATE):
+    with _gate():
         tickets, free = _tickets(), _first_free()
     older = _older(tickets)
     running = [t for t in tickets if t.get("started")]
@@ -230,19 +268,28 @@ def _configure(p):
 
 def _run(args):
     if args.status:
-        return _status()
+        try:
+            return _status()
+        except QueueHeld as exc:
+            print(f"athena: {exc}", file=sys.stderr)
+            return 1
     if not args.command:
         print("athena: no command: athena heavy [--wait <seconds>] -- <command>, or athena heavy --status", file=sys.stderr)
         return 2
     deadline = time.monotonic() + args.wait
     with contextlib.ExitStack() as held:
-        ticket = _Ticket(args.command)
-        held.callback(ticket.close)
-        turn = _Turn(ticket, held)
+        turn = None
         while True:
             config.refresh()
             count = slots()
-            why = turn.take(count)
+            try:
+                if turn is None:
+                    ticket = _Ticket(args.command)
+                    held.callback(ticket.close)
+                    turn = _Turn(ticket, held)
+                why = turn.take(count)
+            except QueueHeld as exc:
+                why = str(exc)
             if not why:
                 break
             left = deadline - time.monotonic()

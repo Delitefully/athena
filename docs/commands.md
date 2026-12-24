@@ -89,6 +89,8 @@ athena heavy --status
   ```
 - **Order:** first come, first served. Whoever is first in line waits for a slot and for room, and nobody behind it goes ahead.
   A waiter that died leaves the line at once. One that is suspended is passed over after 30 s and keeps its place.
+  One suspended in the very moment it holds the line stops new starts until it goes on or ends; the others still give up at their
+  `--wait`, and say so.
 - **Room:** each start checks free memory (25%), free disk (10 GB) and load (3 per core), one start at a time. A command that
   started in the last 30 s may not show in those readings yet, so each one raises what the next start needs by 10 points of memory,
   2 GB of disk and half a core's load per core.

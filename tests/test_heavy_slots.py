@@ -12,7 +12,6 @@ from harness import BIN, ROOT, Case
 from athena.caps import heavy
 from athena.kernel import budget, config, store
 
-ROOMY = "80,500,1.0"
 OLD = ROOT / "tests" / "fixtures" / "heavy_1_0_3.py"
 
 
@@ -132,6 +131,11 @@ class Slots(Heavy):
         self.assertEqual(out.returncode, 127)
         self.assertEqual(heavy.queue(), [])
 
+    def test_a_folder_that_was_deleted_stops_nothing(self):
+        with mock.patch.dict(os.environ), mock.patch("os.getcwd", side_effect=FileNotFoundError):
+            del os.environ["ATHENA_WORKER"]
+            heavy._Ticket(["true"]).close()
+
     def test_no_command_is_a_usage_error(self):
         out = self.cli("heavy", "--wait", "0")
         self.assertEqual(out.returncode, 2, out.stderr)
@@ -200,6 +204,25 @@ class Order(Heavy):
             time.sleep(3.5)
             self.assertEqual(heavy.ahead(10 ** 9), [])
             self.assertEqual(len(heavy.queue()), 2)
+
+    def test_one_suspended_while_it_holds_the_queue_does_not_hang_the_rest(self):
+        with store.locked(heavy.GATE):
+            begun = time.monotonic()
+            out = self.cli("heavy", "--wait", "1", "--", self.job("a"))
+            self.assertEqual(out.returncode, heavy.GAVE_UP)
+            self.assertIn("queue", out.stderr)
+            status = self.cli("heavy", "--status")
+            self.assertEqual(status.returncode, 1)
+            self.assertIn("queue", status.stderr)
+            self.assertLess(time.monotonic() - begun, 25)
+        self.assertEqual(self.began(), [])
+
+    def test_a_waiter_goes_on_once_the_queue_is_free_again(self):
+        self.let("a")
+        with store.locked(heavy.GATE):
+            waiter = self.heavy("a")
+            time.sleep(1)
+        self.assertEqual(waiter.wait(20), 0)
 
 
 class Room(Heavy):
@@ -273,6 +296,29 @@ class AnOlderAthena(Heavy):
         self.ps("  4242     1    04:55 /x/Python -c import sys; ...\\012sys.exit(main()) /y/current heavy -- go test ./...")
         self.let("a")
         self.assertEqual(self.heavy("a", wait=20).wait(20), 0)
+
+
+    def test_a_process_whose_arguments_are_no_text_stops_nothing(self):
+        script = self.tmp / "ps-bytes"
+        script.write_text("#!/bin/sh\nprintf '  4242     1    04:55 python caf\\351\\n'\n")
+        script.chmod(0o755)
+        self.let("a")
+        env = {"ATHENA_PS": str(script), "LC_ALL": "en_US.UTF-8"}
+        out = self.heavy("a", env=env)
+        self.assertEqual(out.wait(20), 0, out.stderr.read())
+        self.assertEqual(self.cli("heavy", "--status", env=env).returncode, 0)
+
+    def test_the_slot_is_left_to_it_from_when_there_is_room_again(self):
+        self.ps("  4242     1    04:55 /x/Python -c import sys; ...\\012sys.exit(main()) /y/current heavy -- go test ./...")
+        ticket = heavy._Ticket(["true"])
+        self.addCleanup(ticket.close)
+        turn = heavy._Turn(ticket, None)
+        os.environ["ATHENA_BUDGET_FAKE"] = "5,500,1.0"
+        with mock.patch.object(heavy, "OLD_POLL", 0.2):
+            self.assertIn("memory", turn.take(1))
+            time.sleep(0.3)
+            os.environ["ATHENA_BUDGET_FAKE"] = "80,500,1.0"
+            self.assertIn("older athena", turn.take(1))
 
 
 class Status(Heavy):
