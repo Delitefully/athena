@@ -204,12 +204,66 @@ class Order(Heavy):
                 self.until(lambda: after in self.began(), "the next once the command ended")
                 self.until(lambda: heavy.queue() == [], "all done")
 
+    def daemon(self, then):
+        """A body that leaves something running, with every file descriptor it was given, and goes on with `then`."""
+        return f'(while [ -e "{self.log}" ]; do sleep 0.1; done) &\n{then}'
+
     def test_what_a_command_leaves_running_does_not_keep_its_slot(self):
-        left = f'(while [ -e "{self.log}" ]; do sleep 0.1; done) >/dev/null 2>&1 &\nexit 0'
-        self.assertEqual(self.heavy("a", body=left).wait(20), 0)
+        self.assertEqual(self.heavy("a", body=self.daemon("exit 0")).wait(20), 0)
         self.let("b")
         self.assertEqual(self.heavy("b", wait=5).wait(20), 0)
         self.assertEqual(heavy.queue(), [])
+
+    def test_nor_does_it_once_athena_heavy_was_killed_and_the_command_ended(self):
+        wait = f'while [ -e "{self.log}" ] && [ ! -e "{self.tmp}/go-a" ]; do sleep 0.05; done'
+        proc = self.heavy("a", body=self.daemon(wait))
+        self.until(lambda: self.began() == ["a"], "a runs")
+        self.heavy("b")
+        self.queued(1)
+        proc.kill()
+        proc.wait(10)
+        time.sleep(2 * heavy.POLL)
+        self.assertEqual(self.began(), ["a"])
+        self.let("a", "b")
+        self.until(lambda: self.began() == ["a", "b"], "b once a's command ended", 5)
+
+    def orphan(self, **fields):
+        """The ticket of a killed `athena heavy`, whose command is a process of this test's."""
+        command = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(command.wait)
+        self.addCleanup(command.kill)
+        folder = store.ensure("run", "heavy")
+        (folder / "00000001.json").write_text(json.dumps({"who": "gone", "pid": 1, "since": 1.0, "started": 1.0, "command": "build",
+                                                          "child": command.pid, **fields}))
+        return command
+
+    def started_ps(self, says):
+        script = self.tmp / "ps-started"
+        script.write_text(f"#!/bin/sh\n{says}\n")
+        script.chmod(0o755)
+        os.environ["ATHENA_PS"] = str(script)
+
+    def test_a_pid_that_is_another_process_by_now_holds_nothing(self):
+        self.orphan(child_started="Mon Dec 21 10:00:00 2026")
+        self.started_ps("echo 'Mon Dec 21 10:00:00 2026   '")
+        self.assertEqual(len(heavy.queue()), 1)
+        self.started_ps("echo 'Tue Dec 22 11:00:00 2026   '")
+        self.assertEqual(heavy.queue(), [])
+
+    def test_a_ps_that_fails_is_no_proof_the_command_ended(self):
+        command = self.orphan(child_started="Mon Dec 21 10:00:00 2026")
+        self.started_ps("exit 1")
+        self.assertEqual(len(heavy.queue()), 1)
+        command.kill()
+        command.wait()
+        self.assertEqual(heavy.queue(), [])
+
+    def test_an_older_one_beside_a_command_without_its_athena_heavy_counts_as_well(self):
+        self.slots(2)
+        self.orphan(child_started="", first=True)
+        with store.locked("locks/heavy.lock"):
+            self.assertEqual(self.heavy("a", wait=0).wait(20), heavy.GAVE_UP)
+            self.assertIn("2 of 2 slots in use", self.cli("heavy", "--status").stdout)
 
     def test_a_suspended_waiter_is_passed_over_and_keeps_its_place(self):
         with mock.patch.object(heavy, "STALE", 3.0):
@@ -331,10 +385,10 @@ class AnOlderAthena(Heavy):
         turn = heavy._Turn(ticket, None)
         os.environ["ATHENA_BUDGET_FAKE"] = "5,500,1.0"
         with mock.patch.object(heavy, "OLD_POLL", 0.2):
-            self.assertIn("memory", turn.take(1))
+            self.assertIn("memory", turn.take(1, None))
             time.sleep(0.3)
             os.environ["ATHENA_BUDGET_FAKE"] = "80,500,1.0"
-            self.assertIn("older athena", turn.take(1))
+            self.assertIn("older athena", turn.take(1, None))
 
 
 class Status(Heavy):

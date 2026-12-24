@@ -1,8 +1,8 @@
 """A few slots for heavy work across every session (`rex.heavy_slots`, one unless config says more), first come, first served, and
 none while the Mac is short of room: builds and test runs took it down.
 
-Each `athena heavy` holds a flock on its own ticket in run/heavy/ from the moment it waits until its command ends, and so does the
-command, so the kernel says who is alive and a dead one's ticket counts for nothing. Tickets are read and changed only under GATE, so a start sees every
+Each `athena heavy` holds a flock on its own ticket in run/heavy/ from the moment it waits until its command ends, so the kernel
+says who is alive. A dead one's ticket counts for nothing, unless the command it started, by its pid and start time, runs on. Tickets are read and changed only under GATE, so a start sees every
 start before it. FIRST is the one lock 1.0.3 and older take: the last free slot always needs it, so an older `athena heavy`, still
 running or waiting after an install, takes one of the slots and never one more.
 """
@@ -34,6 +34,10 @@ _STATE_DIR = re.compile(r" ATHENA_STATE_DIR=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|$)"
 def uptime() -> float:
     """One clock for every process, which stands still while the Mac sleeps. time.monotonic() isn't: Python 3.9 starts it with each process."""
     return time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+class NotStarted(Exception):
+    """The command itself can't run."""
 
 
 class QueueHeld(Exception):
@@ -94,12 +98,36 @@ def _alive(path) -> bool:
         os.close(fd)
 
 
+def _started_at(pid) -> str:
+    """When this process started, in one fixed form for every caller; "" when `ps` can't say."""
+    lines = _ps("-o", "lstart=", "-p", str(pid), env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+    return " ".join(lines[0].split()) if lines else ""
+
+
+def _runs_on(ticket) -> bool:
+    """Whether the command of a killed `athena heavy` still runs. Only a pid that is gone, or is another process by now, says no."""
+    pid = ticket.get("child")
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    now = _started_at(pid)
+    return not now or not ticket.get("child_started") or now == ticket["child_started"]
+
+
 def _tickets() -> list:
     """The living, in the order they came; a dead one's ticket goes. Under GATE."""
     out = []
     for path in sorted(store.path("run", "heavy").glob("*.json")):
+        ticket = {**store.read_dict(path), "seq": int(path.stem)}
         if _alive(path):
-            out.append({**store.read_dict(path), "seq": int(path.stem)})
+            out.append(ticket)
+        elif _runs_on(ticket):
+            out.append({**ticket, "alone": True, "first": False})  # FIRST went with its `athena heavy`
         else:
             with contextlib.suppress(OSError):
                 path.unlink()
@@ -158,11 +186,11 @@ def _first_free() -> bool:
         return bool(free)
 
 
-def _ps(*args) -> list:
+def _ps(*args, env=None) -> list:
     """Any process's arguments can hold bytes that are no text, and none of them may stop a start."""
     try:
         return subprocess.run([agents._ps_program(), *args], capture_output=True, text=True,
-                              errors="replace", timeout=10).stdout.splitlines()
+                              errors="replace", timeout=10, env=env).stdout.splitlines()
     except (OSError, subprocess.SubprocessError):
         return []
 
@@ -202,10 +230,10 @@ class _Turn:
     """One `athena heavy` waiting for its slot. `held` keeps FIRST, if its slot is that one, until its command ends."""
 
     def __init__(self, ticket, held):
-        self.ticket, self.held, self.free_since = ticket, held, None
+        self.ticket, self.held, self.free_since, self.command = ticket, held, None, None
 
-    def take(self, count) -> str:
-        """Why it can't start yet, or "" once it has its slot."""
+    def take(self, count, start) -> str:
+        """Why it can't start yet, or "" once it has its slot and `start()` has made its command."""
         with _gate():
             now = uptime()
             self.ticket.put(beat=now)
@@ -235,6 +263,12 @@ class _Turn:
                         return busy
                     self.held.push(taken.pop_all())
             self.ticket.put(started=time.time(), settling=uptime(), first=needs_first)
+            try:
+                self.command = start()
+            except OSError as exc:
+                raise NotStarted(str(exc))
+            self.ticket.put(child=self.command.pid)
+            self.ticket.put(child_started=_started_at(self.command.pid))
             return ""
 
 
@@ -258,7 +292,8 @@ def _status() -> int:
     def line(word, t):
         since = float(t.get("started") or t.get("since") or 0)
         idle = "  (suspended)" if word == "waits" and uptime() - float(t.get("beat") or 0) > STALE else ""
-        print(f"{word}  {t.get('who', '?'):<16}  pid {t.get('pid')}  since {time.strftime('%H:%M:%S', time.localtime(since))} ({_ago(since)})"
+        idle = "  (its athena heavy was killed)" if t.get("alone") else idle
+        print(f"{word}  {t.get('who', '?'):<16}  pid {t.get('child') if t.get('alone') else t.get('pid')}  since {time.strftime('%H:%M:%S', time.localtime(since))} ({_ago(since)})"
               f"{idle}  {t.get('command', '')}")
 
     def older_line(word, o):
@@ -304,9 +339,12 @@ def _run(args):
                     ticket = _Ticket(args.command)
                     held.callback(ticket.close)
                     turn = _Turn(ticket, held)
-                why = turn.take(count)
+                why = turn.take(count, lambda: subprocess.Popen(args.command, env=command_env(count)))
             except QueueHeld as exc:
                 why = str(exc)
+            except NotStarted as exc:
+                print(f"athena: {args.command[0]} did not start: {exc}", file=sys.stderr)
+                return 127
             if not why:
                 break
             left = deadline - time.monotonic()
@@ -314,12 +352,12 @@ def _run(args):
                 print(f"athena: gave up after {args.wait:.0f}s: {why}", file=sys.stderr)
                 return GAVE_UP
             time.sleep(min(POLL, left))
-        try:
-            # The command holds the ticket's lock too: killed alone, this leaves the slot taken until the command ends.
-            return subprocess.call(args.command, env=command_env(count), pass_fds=(ticket.fd,))
-        except OSError as exc:
-            print(f"athena: {args.command[0]} did not start: {exc}", file=sys.stderr)
-            return 127
+        with turn.command as command:
+            try:
+                return command.wait()
+            except BaseException:  # Ctrl-C: as subprocess.call does
+                command.kill()
+                raise
 
 
 def commands():
