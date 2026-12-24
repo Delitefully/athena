@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`athena heavy` can run several commands at once.** `rex.heavy_slots` in `config.json` says how many; the default is still 1.
+  Commands run in the order they came, a waiter that died holds up nobody, and commands that start together can't all take the
+  same free memory. With more than one slot, each command's `GOMAXPROCS` is capped at its share of the cores. `athena heavy
+  --status` shows who holds a slot and who waits. An `athena heavy` of an older version that is still running or waiting takes
+  one of the slots. See `docs/commands.md`.
 - **Work that needs no PR can finish as DONE.** `athena spawn --no-pr` records it in the ledger, and `athena amend <w> --no-pr`
   sets it on a live worker. Such a worker's DONE needs no PR (VERIFY must still pass at its HEAD), and its row shows as
   `finished, not retired yet` under Done. The gate no longer looks for "no PR" in the brief, so a worker already running on such

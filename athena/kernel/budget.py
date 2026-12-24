@@ -8,6 +8,10 @@ import subprocess
 MEMORY_FLOOR = 25
 DISK_FLOOR_GB = 10
 LOAD_PER_CPU = 3.0
+# What a command that has only just started will take, until the readings show it.
+STARTING_MEMORY = 10
+STARTING_DISK_GB = 2
+STARTING_LOAD_PER_CPU = 0.5
 
 
 def memory_free():
@@ -43,15 +47,18 @@ def strained(now=None) -> str:
     return f"load {r['load']:.0f} on {r['cpus']} cores" if r["load"] > LOAD_PER_CPU * r["cpus"] else ""
 
 
-def over(cost: int = 1, now=None) -> list:
-    """Why a launch of this cost should wait; an empty list means go. An ultracode worker costs more than one."""
+def over(cost: int = 1, now=None, starting: int = 0) -> list:
+    """Why a launch of this cost should wait; an empty list means go. An ultracode worker costs more than one. `starting` is how
+    many others started too recently for the readings to show them."""
     r = now or readings()
     reasons = []
-    floor = MEMORY_FLOOR + 10 * (max(cost, 1) - 1)
+    beside = f" with {starting} just started" if starting else ""
+    floor = MEMORY_FLOOR + 10 * (max(cost, 1) - 1) + STARTING_MEMORY * starting
     if r["memory"] is not None and r["memory"] < floor:
-        reasons.append(f"{r['memory']}% memory free, under {floor}%")
-    if r["disk_gb"] < DISK_FLOOR_GB:
-        reasons.append(f"{r['disk_gb']} GB disk free, under {DISK_FLOOR_GB} GB")
-    if r["load"] > LOAD_PER_CPU * r["cpus"]:
-        reasons.append(f"load {r['load']:.0f} on {r['cpus']} cores")
+        reasons.append(f"{r['memory']}% memory free, under {floor}%{beside}")
+    disk = DISK_FLOOR_GB + STARTING_DISK_GB * starting
+    if r["disk_gb"] < disk:
+        reasons.append(f"{r['disk_gb']} GB disk free, under {disk} GB{beside}")
+    if r["load"] + STARTING_LOAD_PER_CPU * r["cpus"] * starting > LOAD_PER_CPU * r["cpus"]:
+        reasons.append(f"load {r['load']:.0f} on {r['cpus']} cores{beside}")
     return reasons
