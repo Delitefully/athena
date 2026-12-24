@@ -187,13 +187,29 @@ class Order(Heavy):
         self.assertIn("slot", out.stderr.read())
         self.assertEqual([t["who"] for t in heavy.queue()], ["rex-first"])
 
-    def test_a_holder_that_was_killed_frees_its_slot(self):
-        holder = self.heavy("first")
-        self.until(lambda: self.began() == ["first"], "the holder runs")
-        self.heavy("w1")
-        self.queued(1)
-        holder.kill()
-        self.until(lambda: self.began() == ["first", "w1"], "w1 in its slot")
+    def test_a_command_whose_athena_heavy_was_killed_keeps_its_slot_until_it_ends(self):
+        for sig in (signal.SIGKILL, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                holder, after = f"h{int(sig)}", f"w{int(sig)}"
+                proc = self.heavy(holder)
+                self.until(lambda: holder in self.began(), "the holder runs")
+                self.heavy(after)
+                self.queued(1)
+                proc.send_signal(sig)
+                proc.wait(10)
+                time.sleep(3 * heavy.POLL)
+                self.assertNotIn(after, self.began())
+                self.assertEqual([t["who"] for t in heavy.queue()], [f"rex-{holder}", f"rex-{after}"])
+                self.let(holder, after)
+                self.until(lambda: after in self.began(), "the next once the command ended")
+                self.until(lambda: heavy.queue() == [], "all done")
+
+    def test_what_a_command_leaves_running_does_not_keep_its_slot(self):
+        left = f'(while [ -e "{self.log}" ]; do sleep 0.1; done) >/dev/null 2>&1 &\nexit 0'
+        self.assertEqual(self.heavy("a", body=left).wait(20), 0)
+        self.let("b")
+        self.assertEqual(self.heavy("b", wait=5).wait(20), 0)
+        self.assertEqual(heavy.queue(), [])
 
     def test_a_suspended_waiter_is_passed_over_and_keeps_its_place(self):
         with mock.patch.object(heavy, "STALE", 3.0):

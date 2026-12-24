@@ -1,8 +1,8 @@
 """A few slots for heavy work across every session (`rex.heavy_slots`, one unless config says more), first come, first served, and
 none while the Mac is short of room: builds and test runs took it down.
 
-Each `athena heavy` holds a flock on its own ticket in run/heavy/ from the moment it waits until its command ends, so the kernel
-says who is alive and a dead one's ticket counts for nothing. Tickets are read and changed only under GATE, so a start sees every
+Each `athena heavy` holds a flock on its own ticket in run/heavy/ from the moment it waits until its command ends, and so does the
+command, so the kernel says who is alive and a dead one's ticket counts for nothing. Tickets are read and changed only under GATE, so a start sees every
 start before it. FIRST is the one lock 1.0.3 and older take: the last free slot always needs it, so an older `athena heavy`, still
 running or waiting after an install, takes one of the slots and never one more.
 """
@@ -298,7 +298,8 @@ def _run(args):
                 return GAVE_UP
             time.sleep(min(POLL, left))
         try:
-            return subprocess.call(args.command, env=command_env(count))
+            # The command holds the ticket's lock too: killed alone, this leaves the slot taken until the command ends.
+            return subprocess.call(args.command, env=command_env(count), pass_fds=(ticket.fd,))
         except OSError as exc:
             print(f"athena: {args.command[0]} did not start: {exc}", file=sys.stderr)
             return 127

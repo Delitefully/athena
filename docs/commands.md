@@ -101,6 +101,8 @@ athena heavy --status
   command's own, or 127 when it did not start.
 - **`--status`:** one line for each command that holds a slot or waits, in order: the worker (or the folder, outside a worker), its
   pid, since when, and the command.
+- **A killed `athena heavy`:** its command runs on, and keeps the slot until it ends. What a command leaves running after it ends does
+  not.
 - **An older athena beside it:** 1.0.3 and older know one lock, `locks/heavy.lock`, and the last free slot always needs that lock. So
   an older `athena heavy` that still runs or waits after an install takes one of the slots, never one more. `--status` shows it as
   `an older athena`, and one that waits is given the slot before newer commands.
