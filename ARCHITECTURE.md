@@ -82,6 +82,7 @@ The kernel (`athena/kernel/`):
 | `inbox.py` | What athena says to HQ: a message to HQ's cross-session inbox socket, only while it is the running HQ's own; typed through `agents.py` only when that can't be reached. |
 | `gitops.py` | Git for what guards a launch and a removal: preflight, worktrees, unsaved work, backup refs under `refs/athena-backup/`, git-ignored work. Reads take no optional locks. |
 | `budget.py` | The machine budget checked before a launch: free memory, free disk, load. |
+| `repo_command.py` | Runs a command the human configured for one repo (`worktree_command`, `worktree_pre_remove`): no shell, a time limit, its whole process group ended past it. |
 | `caps.py` | The capability contract, discovery and loading. |
 | `modules.py` | Optional modules: which are listed, where they live, which are switched off. |
 | `world.py` | The one door to real side effects, shut unless the state dir's own config opens it. |
@@ -184,7 +185,8 @@ it changes anything, and then builds the worker in order:
 2. **Capacity.** Under `locks/spawn.lock`: at most `rex.max_workers` live workers (16; `--force` goes past it) and never
    more than `rex.hard_cap` (16). Then the `spawn` line goes into the ledger.
 3. **Worktree.** `git worktree add` under `worktree_root/<repo>/<branch slug>`, then the repo's setup script if
-   `repos/<repo>.setup` exists beside the config.
+   `repos/<repo>.setup` exists beside the config. A repo's own `worktree_command` goes first when config has one
+   ([docs/configuration.md](docs/configuration.md)).
 4. **Brief.** Copied to `briefs/<name>.md`, with the state dir's `preferences.md` added as PREFERENCES.
 5. **Settings.** `settings/<name>.json`: the worker's environment (`ATHENA_WORKER`, `ATHENA_HQ`, `ATHENA_STATE_DIR`,
    `ATHENA_BRIEF`, and `ATHENA_REAPPROVAL` for repos in `reapproval_repos`), its hooks, its permission profile

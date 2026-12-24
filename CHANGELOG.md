@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A repo can make its worktrees with a command of its own.** `rex.repos.<repo>.worktree_command` runs in place of athena's `git
+  worktree add`, for one that is faster. athena checks what it made, and makes the worktree itself, as before, whenever the command
+  fails, takes over 120 s or leaves something else. `worktree_pre_remove` runs before a retire removes the worktree. Doctor says when
+  one is missing or not executable. Nothing changes without them. See `docs/configuration.md`.
 - **Work that needs no PR can finish as DONE.** `athena spawn --no-pr` records it in the ledger, and `athena amend <w> --no-pr`
   sets it on a live worker. Such a worker's DONE needs no PR (VERIFY must still pass at its HEAD), and its row shows as
   `finished, not retired yet` under Done. The gate no longer looks for "no PR" in the brief, so a worker already running on such

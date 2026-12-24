@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from athena.cli import UserError
-from athena.kernel import agents, bus, caps, config, gitops, ledger, store
+from athena.kernel import agents, bus, caps, config, gitops, ledger, repo_command, store
 from athena.kernel.backend import BackendError
 
 SUMMARY = "save a worker's work, stop it, remove its worktree and session"
@@ -176,6 +176,15 @@ def _stop(ctx, name, worker, record, force, grace, result):
         result["leftovers"] = agents.stop_leftovers(kin, listed_at=listed)
 
 
+def _before_removal(repo, path, result):
+    """The repo's own worktree_pre_remove, which may stop what runs from the worktree. It never stops the retire."""
+    command = config.repo_profile(repo).get("worktree_pre_remove") if repo else None
+    if command:
+        code, said = repo_command.run(command, [str(path)], repo, gitops.COMMAND_WAIT)
+        if code != 0:
+            result["pre_remove"] = repo_command.failure(code, said)
+
+
 def _remove(name, worker, path, repo, force, keep_worktree, result):
     if keep_worktree:
         return
@@ -193,6 +202,7 @@ def _remove(name, worker, path, repo, force, keep_worktree, result):
         except gitops.GitError as exc:
             raise gitops.GitError(f"its folder is at {target}: {exc}")
     else:
+        _before_removal(repo, path, result)  # before the save, which then covers what it changed
         # Saved again now that nothing is writing: a Claude mid-turn wrote until the moment it stopped.
         late = _save_work(name, path, repo, force)
         _note(result, backup=late["backup"], wip_backup=late["wip_backup"])
@@ -289,6 +299,8 @@ def _run(args):
             print(f"also kept: {', '.join(earlier)}")
         if out.get("leftovers"):
             print(f"stopped what it left running: {', '.join(out['leftovers'])}")
+        if out.get("pre_remove"):
+            print(f"its repo's worktree_pre_remove {out['pre_remove']}; the retire went on without it")
         if out.get("space_left_open"):
             print(f"its session {out['space_left_open']} did not close ({out['backend_error']}): close it by hand")
     return 0

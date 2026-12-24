@@ -180,6 +180,11 @@ def with_preferences(text: str) -> str:
     return f"{text.rstrip()}\n{heading}\n{body}\n" if body else text
 
 
+def _made_words(made) -> str:
+    way = "worktree_command" if made["by"] == "command" else "git"
+    return f"made by {way} in {made['seconds']:.1f} s" + (f", as worktree_command {made['why']}" if made["why"] else "")
+
+
 def _run_setup(repo, path, name):
     """The human's own per-repo script beside config.json, in the new worktree. None means this repo has none."""
     script = config.config_file().parent / "repos" / f"{Path(repo).name}.setup"
@@ -301,10 +306,10 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         ledger.append("spawn", name, **record)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        gitops.add_worktree(repo, branch, path)
-        record.update(path=os.path.realpath(path), made_worktree=True)
-        ledger.append("update", name, path=record["path"])
-        if setup:
+        made = gitops.add_worktree(repo, branch, path)
+        record.update(path=os.path.realpath(path), made_worktree=True, **({"worktree_made": _made_words(made)} if made else {}))
+        ledger.append("update", name, path=record["path"], **({"worktree_made": record["worktree_made"]} if made else {}))
+        if setup and (not made or made["setup"]):
             record["setup_log"] = _run_setup(repo, path, name)
         brief = store.ensure("briefs") / f"{name}.md"
         if brief_path:
@@ -550,6 +555,8 @@ def _run(args):
         print(f"{args.name} is running in session \"{out['label']}\" ({out['path']})")
         if str(out.get("prompt", "")).startswith(("waiting", "unconfirmed")):
             print(f"its goal: {out['prompt']}; see athena status {args.name}")
+    if out.get("worktree_made") and not args.json:
+        print(f"its worktree: {out['worktree_made']}")
     return 3 if out.get("pending") else 0
 
 
