@@ -109,7 +109,7 @@ def _in_memory():
                     return found if isinstance(found, dict) else None
                 time.sleep(0.005)
         return None
-    except (OSError, ValueError):
+    except ValueError:  # an OSError goes on: it is there and can't be read
         return None
     finally:
         os.close(fd)
@@ -169,6 +169,7 @@ class Guard:
         self.unsure = set()  # unique of those that carry a worker's name in their environment, and nothing proves it
         self.roots = {}    # unique -> Root: every Claude proven to be a worker's own, for as long as that very process runs
         self.unread = {}   # unique -> the worker it would be, did macOS say what coalition it or that worker's Claude is in
+        self.before = {}   # `unread` as the look before had it: whoever tied a process to the worker may be gone by the next
         self.known = {}    # the record as last read
         self.levels = collections.deque()  # (when, percent free, {worker: bytes}) over FALLING
         self.alive = []
@@ -221,7 +222,8 @@ class Guard:
         if proc.name in SERVERS:
             return None
         parent = self.owner.get(proc.parent_unique)
-        name = parent or self._by_environment(proc) or self.unread.get(proc.parent_unique)
+        name = (parent or self._by_environment(proc) or self.unread.get(proc.parent_unique)
+                or self.before.get(proc.unique) or self.before.get(proc.parent_unique))
         if not name:
             return None
         if parent and (proc.zombie or not procs.same(proc)):
@@ -253,7 +255,7 @@ class Guard:
             self.owner[unique] = root.name
         for unique in self.unread:  # asked again at each look: it may have been a moment's
             self.owner.pop(unique, None)
-        self.unread = {}
+        self.before, self.unread = self.unread, {}
         for proc in self.alive:
             if proc.unique not in self.owner:
                 self.owner[proc.unique] = self._owner_of(proc)
@@ -388,15 +390,27 @@ class Guard:
             except OSError as exc:
                 _say(f"what was frozen is not on record yet: {exc}")
 
+    def close(self):
+        """The guard ends. What it froze and still could not put on record is let go on: nobody would ever know to."""
+        self.write()
+        for row in self.unwritten.values():
+            for pid, unique in row["pids"]:
+                now = procs.look(pid)
+                if now and now.unique == unique:
+                    _signal(pid, signal.SIGCONT)
+        self.unwritten = {}
+
     def unproven(self, now):
         """A runaway nothing ties to a worker: never signalled, said to HQ once an hour."""
         limit, floor = procs.margin("runaway_processes"), memory_floor()
         level, total = procs.memory()
         counts = collections.Counter(p.name for p in self.orphans())
         name, count = counts.most_common(1)[0] if counts else ("", 0)
-        unprotected = max(self.unprotected().values(), key=len, default=[])
-        if len(unprotected) > count:  # one worker's, whatever the programs: as it is counted when it can be frozen
+        worker, unprotected = max(self.unprotected().items(), key=lambda item: len(item[1]), default=("", []))
+        if limit and len(unprotected) > limit:  # one worker's, whatever the programs: as it is counted when it can be frozen
             name, count = collections.Counter(p.name for p in unprotected).most_common(1)[0][0], len(unprotected)
+        else:
+            worker = ""
         why = WHY_COUNT if limit and count > limit else ""
         if not why and floor and level is not None and level <= floor and not self.frozen_lately(now):
             sizes, numbers = collections.Counter(), collections.Counter()
@@ -407,12 +421,13 @@ class Guard:
             count, why = numbers[name], WHY_LOW
         if not why:
             return
-        size = sum(procs.footprint(p.pid) for p in self.alive if p.name == name)
+        size = sum(procs.footprint(p.pid) for p in (unprotected if worker else self.alive) if worker or p.name == name)
         with _locked():
             record = load()
             said = [n for n in record.get("unproven") or [] if now - n["at"] < TELL_AGAIN]
-            if not any(n["why"] == why and (why == WHY_LOW or n["program"] == program(name)) for n in said):
-                said.append({"at": now, "program": program(name), "count": count, "bytes": size, "memory": level, "why": why, "told": False})
+            same = "worker" if worker else "program"  # one worker's most common program changes from look to look
+            if not any(n["why"] == why and (why == WHY_LOW or n.get(same) == (worker or program(name))) for n in said):
+                said.append({"worker": worker, "at": now, "program": program(name), "count": count, "bytes": size, "memory": level, "why": why, "told": False})
                 save({**record, "unproven": said})
 
     def frozen_lately(self, now) -> bool:
@@ -477,9 +492,9 @@ def _decide(name, sig) -> tuple:
     with _locked():
         record = load()
         row = _frozen_row(record, name)
-        frozen = {n: r for n, r in record["frozen"].items() if n != name}
-        released = {**(record.get("released") or {}), name: {"at": time.time(), "count": row["count"]}} if sig == signal.SIGCONT else record.get("released") or {}
-        save({**record, "frozen": frozen, "released": released})  # first: the guard may look between two signals
+        if sig == signal.SIGCONT:  # first: the guard may look between two signals, and must not freeze them again
+            record = {**record, "released": {**(record.get("released") or {}), name: {"at": time.time(), "count": row["count"]}}}
+            save(record)
         done, refused = 0, []
         for pid, unique in row["pids"] if row.get("boot") == procs.boot() else ():
             now = procs.look(pid) if pid > 1 else None
@@ -489,8 +504,8 @@ def _decide(name, sig) -> tuple:
                     done += 1
                 elif procs.same(now):
                     refused.append([pid, unique])
-        if refused:
-            save({**record, "frozen": {**frozen, name: {**row, "count": len(refused), "pids": refused}}, "released": released})
+        frozen = {n: r for n, r in record["frozen"].items() if n != name}  # last: one cut short is still there to be run again
+        save({**record, "frozen": {**frozen, name: {**row, "count": len(refused), "pids": refused}} if refused else frozen})
     return done, len(row["pids"]) - done - len(refused), len(refused)
 
 
@@ -532,6 +547,9 @@ def line_of(name, row) -> str:
 
 
 def unproven_line(row) -> str:
+    if row.get("worker"):
+        return (f"{row['worker']} runaway not frozen: {row['count']} processes mostly {row['program']} {_gb(row['bytes'])} GB - {row['why']} - "
+                "their group is unread")
     return f"runaway not frozen: {row['count']} {row['program']} {_gb(row['bytes'])} GB - {row['why']} - no worker proven"
 
 
@@ -618,33 +636,36 @@ def _loop(every, crash):
     guard, since, beat, seen, judged, told = Guard(), time.monotonic(), None, {}, crash is None, 0
     usage = resource.getrusage(resource.RUSAGE_SELF)
     at_start = usage.ru_utime + usage.ru_stime
-    while not _stopped():
-        began = time.monotonic()
-        config.refresh()
-        try:
-            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})  # told to end between a freeze and its record, it would leave them lost
+    try:
+        while not _stopped():
+            began = time.monotonic()
+            config.refresh()
             try:
-                found = guard.step()
-            finally:
-                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-            for name, row in found:
-                _say(line_of(name, row))
-            if not judged:  # after the look, which must not wait for it; and before anything of this start goes over what the last one left
-                crash.began(caps.CTX, time.time())
-                judged = True
-            if crash:
-                crash.remember(_running(guard, seen))
-        except Exception as exc:  # the next look may read better; one that keeps failing leaves no beat, and doctor says so
-            _say(f"a look failed: {type(exc).__name__}: {exc}")
-        else:
-            unprotected = sum(map(len, guard.unprotected().values()))
-            if beat is None or began - beat >= BEAT_EVERY or bool(unprotected) != bool(told):
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})  # told to end between a freeze and its record, it would leave them lost
                 try:
-                    _beat(since, at_start, unprotected)
-                    beat, told = began, unprotected
-                except OSError:
-                    pass  # a full disk costs the beat, never the guard
-        time.sleep(max(0.2, every - (time.monotonic() - began)))
+                    found = guard.step()
+                finally:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                for name, row in found:
+                    _say(line_of(name, row))
+                if not judged:  # after the look, which must not wait for it; and before anything of this start goes over what the last one left
+                    crash.began(caps.CTX, time.time())
+                    judged = True
+                if crash:
+                    crash.remember(_running(guard, seen))
+            except Exception as exc:  # the next look may read better; one that keeps failing leaves no beat, and doctor says so
+                _say(f"a look failed: {type(exc).__name__}: {exc}")
+            else:
+                unprotected = sum(map(len, guard.unprotected().values()))
+                if beat is None or began - beat >= BEAT_EVERY or bool(unprotected) != bool(told):
+                    try:
+                        _beat(since, at_start, unprotected)
+                        beat, told = began, unprotected
+                    except OSError:
+                        pass  # a full disk costs the beat, never the guard
+            time.sleep(max(0.2, every - (time.monotonic() - began)))
+    finally:
+        guard.close()
 
 
 def _start_detached():

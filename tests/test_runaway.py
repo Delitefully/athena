@@ -776,7 +776,7 @@ class Table(Case):
                 self.assertEqual(self.sent, [])
                 lines = runaway.tick(caps.CTX, time.time())
                 self.assertEqual([watch.allow_line(watch.safe(line.text)) for line in lines],
-                                 ["runaway not frozen: 5 copy 0.0 GB - too many processes - no worker proven"])
+                                 ["w1 runaway not frozen: 5 processes mostly copy 0.0 GB - too many processes - their group is unread"])
                 runaway._beat(0, 0, sum(map(len, guard.unprotected().values())))
                 check = runaway.checks(caps.CTX)[0]
                 self.assertFalse(check.ok)
@@ -787,6 +787,78 @@ class Table(Case):
             self.assertEqual(len(guard.of("w1")), 5)
         runaway._beat(0, 0, 0)
         self.assertTrue(runaway.checks(caps.CTX)[0].ok)
+
+    def test_a_mixed_set_that_cannot_be_frozen_is_said_once_whatever_leads_it(self):
+        self.patch(procs, "coalition", lambda pid: 0)
+        guard = runaway.Guard()
+        for others in ((101,), (101, 102, 103)):
+            for pid in others:
+                self.table[pid] = self.table[pid]._replace(name="other")
+            guard.step()
+        self.assertEqual(len(runaway.tick(caps.CTX, time.time())), 1)
+
+    def test_what_was_unread_is_the_workers_once_read_though_its_parent_is_gone(self):
+        """101 starts 110, which starts 111 only after 101 is gone. None shows an environment."""
+        self.add(110, 101)
+        dark = [True]
+        self.patch(procs, "coalition", lambda pid: 0 if dark else 7)
+        guard = runaway.Guard()
+        guard.scan(time.time())
+        self.assertEqual(len(guard.unprotected()["w1"]), 6)
+        del self.table[101]
+        self.table[110] = self.table[110]._replace(ppid=1)
+        for _ in range(2):
+            guard.scan(time.time())
+            self.assertIn(110, [p.pid for p in guard.unprotected()["w1"]])
+        self.add(111, 110)
+        dark.clear()
+        guard.scan(time.time())
+        self.assertLessEqual({110, 111}, {p.pid for p in guard.of("w1")})
+
+    def test_a_record_in_memory_that_cannot_be_read_is_not_taken_for_none(self):
+        """With two handles left it opens, and mapping it needs a third."""
+        with mock.patch.object(store, "write_json", side_effect=OSError(28, "No space left on device")):
+            runaway.save({"frozen": {"w9": {"boot": "x", "pids": [], "count": 1, "bytes": 0}}})
+        guard = runaway.Guard()
+        with mock.patch.object(runaway.mmap, "mmap", side_effect=OSError(24, "Too many open files")):
+            guard.step()
+        self.assertEqual(set(runaway.load()["frozen"]), {"w9"})
+        guard.write()
+        self.assertEqual(set(runaway.load()["frozen"]), {"w1", "w9"})
+
+    def test_a_guard_that_ends_with_a_freeze_off_the_record_lets_it_go_on(self):
+        """Told to end, or stopped by Quit athena, while the lock can't be opened. With room again by then, it is kept instead."""
+        for stuck in (True, False):
+            with self.subTest(stuck=stuck):
+                real, looks = runaway._locked, []
+
+                def locked():
+                    if stuck or len(looks) < 2:
+                        raise OSError(23, "Too many open files in system")
+                    return real()
+
+                def stopped():
+                    looks.append(1)
+                    return len(looks) == 2
+                with mock.patch.object(runaway, "_locked", locked), mock.patch.object(runaway, "_stopped", stopped), mock.patch.object(runaway, "_beat"):
+                    runaway._loop(0.01, None)
+                self.assertEqual(self.stopped(), set() if stuck else {101, 102, 103, 104, 105})
+                self.assertEqual(set(runaway.load().get("frozen") or {}), set() if stuck else {"w1"})
+
+    def test_a_release_cut_short_can_be_run_again(self):
+        runaway.Guard().step()
+        real, sent = self.kill, []
+
+        def kill(pid, sig):
+            sent.append(pid)
+            if len(sent) == 3:
+                raise KeyboardInterrupt
+            return real(pid, sig)
+        with mock.patch.object(runaway.sandbox, "kill", kill), self.assertRaises(KeyboardInterrupt):
+            runaway.decide("w1", signal.SIGCONT)
+        self.assertEqual(len(self.stopped()), 3)
+        self.assertEqual(runaway.decide("w1", signal.SIGCONT), (5, 0, 0))
+        self.assertEqual(self.stopped(), set())
 
     def test_the_guard_tells_doctor_at_once_when_it_stops_protecting(self):
         """Not at the next beat, half a minute on."""
