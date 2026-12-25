@@ -367,6 +367,21 @@ class Reports(Case):
         self.assertIn("BLOCKED", out.stdout)
         self.assertEqual(self.stop()["state"], "blocked")
 
+    def test_unchanged_never_stands_in_for_a_newer_report_that_was_lost(self):
+        """A prompt before its Stop drops a filed report, and a Stop can send one back: filing the one before it would hide the news."""
+        self._filed_and_stopped(*self.DONE)
+        self.prompt()
+        self.report("--status", "DONE", "--verify", "scripts/test.sh -> pass", "--concern", "news")
+        self.prompt()  # interrupted before its Stop
+        self.assertEqual(self.stop("Noted.")["gate"]["decision"], "block")
+        self._refused("newest report was dropped")
+        self._filed_and_stopped("--status", "DONE", "--verify", "scripts/test.sh -> pass", "--concern", "news")
+        self.prompt()
+        self.assertEqual(self.report("--unchanged").returncode, 0, "filed again in full, it can be repeated")
+        self.prompt()  # a repeat that was interrupted lost nothing
+        self.assertEqual(self.report("--unchanged").returncode, 0)
+        self.assertEqual(self.stop()["report"]["concerns"], ["news"])
+
     def test_unchanged_goes_with_no_other_flag_and_a_report_without_it_needs_status_and_verify(self):
         self._filed_and_stopped(*self.DONE)
         self.prompt()
@@ -382,7 +397,7 @@ class Reports(Case):
                 self.assertIn(f"required: {missing}", out.stderr)
         self.assertNotIn("filed", self.status_file())
 
-    def test_a_done_with_new_concerns_or_decisions_at_the_same_head_still_wakes_hq(self):
+    def test_a_done_with_new_concerns_at_the_same_head_still_wakes_hq(self):
         """Work that needs no PR can live outside the repo, so its head never moves: status and head alone can't say it is no news."""
         woken = self._finished_then_woken()
         self._filed_and_stopped("--status", "DONE_WITH_CONCERNS", "--verify", "scripts/test.sh -> pass", "--decision", "a new call",

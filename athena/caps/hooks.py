@@ -217,13 +217,20 @@ def filed_of(record):
     return filed if isinstance(filed, dict) and isinstance(filed.get("report"), dict) else None
 
 
+def _lost(prev, filed) -> bool:
+    """Whether this event drops a filed report that no Stop took in, and that says something the last one didn't."""
+    was = filed_of(prev)
+    return bool(was) and not filed and was["report"] != prev.get("last_report")
+
+
 def last_filed(name) -> tuple:
-    """(the worker's newest report or None, its summary): one filed this turn, else the last one a Stop took in."""
+    """(the worker's newest report or None, its summary, whether it was lost): one filed this turn, else the last one a Stop took
+    in, unless a newer one was filed and dropped since: then the last one taken in is old news."""
     record = store.read_dict(store.path("workers", f"{name}.json"))
     filed = filed_of(record)
     if filed:
-        return filed["report"], filed.get("summary") or ""
-    return record.get("last_report"), _last_summary(record)
+        return filed["report"], filed.get("summary") or "", False
+    return record.get("last_report"), _last_summary(record), bool(record.get("report_lost"))
 
 
 def _last_summary(record) -> str:
@@ -319,6 +326,8 @@ def _apply(event, name, gated) -> dict:
             "stop_blocks": blocks, "stop_block_ts": block_ts, "background": _background(kind, event, prev, state)}
     if filed:
         data["filed"] = filed
+    if not (kind == "Stop" and report) and (prev.get("report_lost") or _lost(prev, filed)):
+        data["report_lost"] = True
     if kind == "SessionStart":
         data["source"] = event.get("source")
         if event.get("source") == "resume":

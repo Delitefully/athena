@@ -268,6 +268,7 @@ A turn that ends while its subagents or background shells still run shows as `wo
 ```
 athena report --status DONE|DONE_WITH_CONCERNS|IN_PROGRESS|BLOCKED|NEEDS_CONTEXT --verify "<command> -> pass|fail" \
   [--decision "..."]... [--concern "..."]... [--summary "..."]
+athena report --unchanged   (a finished worker, woken with nothing to do: its last DONE again, whole)
 ```
 
 `report.py` fills in `head` from the worktree and `pr` from the branch's open PR, runs the gate's checks at once (a

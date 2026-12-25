@@ -57,8 +57,10 @@ def build(status, verify, decisions=(), concerns=(), path=None) -> tuple:
 
 def _again(hooks, name, path) -> tuple:
     """(the last report as it was, its summary, why it can't be filed again or None)."""
-    report, summary = hooks.last_filed(name)
+    report, summary, lost = hooks.last_filed(name)
     run = 'run `athena report --status <status> --verify "<command> -> pass|fail"` instead'
+    if lost:
+        return None, "", f"your newest report was dropped before its turn ended, so {run}"
     if not report:
         return None, "", f"there is no earlier report to file again, so {run}"
     status = str(report.get("status") or "").upper()
