@@ -308,6 +308,50 @@ class Reports(Case):
             "decisions": ["kept it small"], "concerns": ["follow-up: one", "follow-up: two"]})
         self.assertEqual(self._round(woken)[1], [(f"{NAME} report DONE_WITH_CONCERNS", "quiet")])
 
+    def _repeated(self, before):
+        """The watch rounds of a worker a message woke, that files its last report again: one mid-turn, one after."""
+        self.prompt()
+        before = self._round(before)[0]
+        self.assertEqual(self.report("--unchanged").returncode, 0)
+        self.assertIsNone(self.stop("Nothing changed.")["gate"])
+        return self._round(before)
+
+    def test_a_done_the_watch_never_saw_wakes_hq_when_it_is_filed_again(self):
+        """A message waiting in the queue starts the next turn before the watch looks: it never told that DONE, so the repeat is news."""
+        before = watch.snapshot(caps.CTX, {}, time.time(), fetch=False)
+        self._filed_and_stopped(*self.DONE)
+        before, lines = self._repeated(before)
+        self.assertEqual(lines, [(f"{NAME} report DONE_WITH_CONCERNS", "wake")])
+        self.assertEqual(self._repeated(before)[1], [(f"{NAME} report DONE_WITH_CONCERNS", "quiet")], "told now, so the next is quiet")
+
+    def test_a_done_another_stop_hook_carried_on_from_wakes_hq_when_it_is_filed_again(self):
+        before = watch.snapshot(caps.CTX, {}, time.time(), fetch=False)
+        self._filed_and_stopped(*self.DONE)
+        self.assertEqual(self.stop("Carrying on.")["gate"]["decision"], "block")
+        before, lines = self._round(before)
+        self.assertEqual(lines, [])
+        self.report("--unchanged")
+        self.stop("Nothing changed.")
+        self.assertEqual(self._round(before)[1], [(f"{NAME} report DONE_WITH_CONCERNS", "wake")])
+
+    def test_a_snapshot_from_before_the_watch_kept_what_it_told_wakes_hq_once(self):
+        before = watch.snapshot(caps.CTX, {}, time.time(), fetch=False)
+        self._filed_and_stopped(*self.DONE)
+        before = self._round(before)[0]
+        old = {NAME: {k: v for k, v in before[NAME].items() if k != "told"}}
+        old = json.loads(json.dumps(old))  # as a restarted watch reads it
+        before, lines = self._repeated(old)
+        self.assertEqual(lines, [(f"{NAME} report DONE_WITH_CONCERNS", "wake")])
+        before = json.loads(json.dumps(before))
+        self.assertEqual(self._repeated(before)[1], [(f"{NAME} report DONE_WITH_CONCERNS", "quiet")])
+
+    def test_a_done_first_seen_with_its_worker_was_not_told(self):
+        """A watch that starts with no snapshot tells a `new worker` line, not its report."""
+        self._filed_and_stopped(*self.DONE)
+        before = watch.snapshot(caps.CTX, {}, time.time(), fetch=False)
+        before = self._round(before)[0]
+        self.assertEqual(self._repeated(before)[1], [(f"{NAME} report DONE_WITH_CONCERNS", "wake")])
+
     def test_unchanged_keeps_the_summary_over_any_number_of_wakes(self):
         self._filed_and_stopped(*self.DONE)
         for _ in range(2):
