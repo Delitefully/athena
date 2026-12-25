@@ -54,7 +54,9 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   `claude --cloud` there and removes that worktree, and the local branch it made for it, as soon as the command returns.
   `claude --cloud` refuses to start a session without an interactive terminal, so spawn runs it on a pseudo-terminal of its
   own. The folder is marked trusted first, as a local worker's is; if Claude's trust prompt comes anyway, the launch fails
-  at once and says so. Nothing stays on this Mac: no worktree, no branch, no window, no settings file.
+  at once and says so. One that keeps running after letting go of its terminal is killed 10 s later, with anything it
+  started; the launch stands if it had printed its session link. Nothing stays on this Mac: no worktree, no branch, no
+  window, no settings file.
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
   in words, and how to work from there: commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.

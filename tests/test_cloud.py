@@ -40,7 +40,11 @@ class Cloud(Case):
                         '[ -t 0 ] && [ -t 1 ] || { echo "Error: --cloud requires an interactive terminal." >&2; exit 1; }\n'
                         '[ -n "$CLOUD_TRUST" ] && { echo "Is this a project you created or one you trust?"; sleep 30; }\n'
                         'printf "\\033[?25l\\033[1mCreated cloud session:\\033[22m %s\\r\\n" "${CLOUD_TITLE:-Fix the thing}"\n'
-                        f'printf "View: \\033[4m{URL}?from=cli&m=0\\033[24m\\r\\n"\n')
+                        f'printf "View: \\033[4m{URL}?from=cli&m=0\\033[24m\\r\\n"\n'
+                        # a helper left behind, or the whole of it still running with its terminal let go
+                        '[ -n "$CLOUD_LEFT" ] && { sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$CLOUD_LEFT"; }\n'
+                        '[ -n "$CLOUD_LINGER" ] && { echo $$ > "$CLOUD_LINGER"; exec sleep 30 </dev/null >/dev/null 2>&1; }\n'
+                        'exit 0\n')
         fake.chmod(0o755)
         os.environ.update(ATHENA_CLAUDE=str(fake), CLOUD_LOG=str(self.log))
         config.reset()
@@ -146,6 +150,37 @@ class Launch(Cloud):
     def test_a_session_whose_title_speaks_of_trust_is_launched(self):
         os.environ["CLOUD_TITLE"] = "Check a folder is one you trust"
         self.assertEqual(self.launch()["session_url"], URL)
+
+    def gone(self, pidfile) -> bool:
+        pid = int(pidfile.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def test_one_that_lets_go_of_its_terminal_but_keeps_running_is_killed(self):
+        os.environ["CLOUD_LINGER"] = str(self.tmp / "linger.pid")
+        begun = time.monotonic()
+        with mock.patch.object(cloud, "EXIT_WAIT", 1):
+            out = self.launch()
+        self.assertLess(time.monotonic() - begun, 20)
+        self.assertEqual(out["session_url"], URL, "it made its session before it hung, so the launch stands")
+        self.assertTrue(self.gone(self.tmp / "linger.pid"))
+
+    def test_one_that_hangs_before_its_session_fails_the_launch(self):
+        os.environ["CLOUD_LINGER"] = str(self.tmp / "linger.pid")
+        with mock.patch.object(cloud, "EXIT_WAIT", 1), mock.patch.object(cloud, "session_of", return_value=(None, None)):
+            with self.assertRaisesRegex(UserError, "kept running"):
+                self.launch()
+        self.assertTrue(self.gone(self.tmp / "linger.pid"))
+
+    def test_what_it_leaves_running_after_it_exits_is_killed(self):
+        os.environ["CLOUD_LEFT"] = str(self.tmp / "left.pid")
+        self.assertEqual(self.launch()["session_url"], URL)
+        self.assertTrue(self.gone(self.tmp / "left.pid"))
 
     def test_the_cli_warns_about_local_only_resources(self):
         args = mock.Mock(json=False)

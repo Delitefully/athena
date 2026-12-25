@@ -32,6 +32,7 @@ from athena.kernel import bus, caps, config, gitops, ledger, store
 
 SUMMARY = "cloud workers (spawn --cloud): their reports from their branch, messages to their session"
 LAUNCH_TIMEOUT = 180
+EXIT_WAIT = 10  # how long `claude --cloud` may run on once it has let go of its terminal
 SEND_TIMEOUT = 60
 LOOK_EVERY = 60  # how often a cloud worker's branch is fetched for a new report
 LOG_DEPTH = 50  # how far back a branch is read for its newest report
@@ -112,6 +113,14 @@ def _plain(raw: bytes) -> str:
     return _ESCAPES.sub("", raw.decode(errors="replace")).replace("\r", "")
 
 
+def _kill_group(pid):
+    try:
+        os.killpg(pid, 0)  # anything left in it?
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:  # nothing
+        pass
+
+
 def _on_terminal(argv, cwd, timeout):
     """(exit code or None, what it printed, why it was cut short or None) of `argv` on a pseudo-terminal of its own: `claude
     --cloud` refuses to make a session without one. Wide, so its link is never wrapped. A trust prompt ends it at once: only the
@@ -150,13 +159,16 @@ def _on_terminal(argv, cwd, timeout):
                 break
         finished = True
     finally:
-        if why or not finished:  # cut short, or interrupted: in a session of its own, it never got the Ctrl-C
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
         try:
-            proc.wait()
+            if why or not finished:  # cut short, or interrupted: in a session of its own, it never got the Ctrl-C
+                _kill_group(proc.pid)
+            try:
+                proc.wait(timeout=EXIT_WAIT)
+            except subprocess.TimeoutExpired:  # its terminal let go, and still running: a launch never hangs on it
+                why = why or "lingered"
+                _kill_group(proc.pid)
+                proc.wait()
+            _kill_group(proc.pid)  # and nothing it started stays behind
         finally:
             os.close(master)
     return proc.returncode, _plain(raw).strip(), why
@@ -208,7 +220,11 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT) -> dict:
                 gitops.git(repo, "branch", "--quiet", "-D", branch)
             except gitops.GitError:
                 pass
-    if code:
+    lingered = why == "lingered"
+    if lingered and not session_of(said)[0]:
+        raise CloudError(f"`claude --cloud` let go of its terminal and kept running, so it was killed after {EXIT_WAIT}s; it "
+                         f"printed no session: {said[-300:] or 'no output'}")
+    if code and not lingered:  # killed once it had made its session, which stands
         raise CloudError(f"`claude --cloud` exited {code}: {said[-400:] or 'no output'}")
     if re.search(r"Branch \S+ is not on GitHub", said):
         raise CloudError(f"`claude --cloud` said {branch} is not on GitHub, so its session started from the default branch "
