@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A finished worker woken by a message no longer wakes HQ again.** `athena report --unchanged` files its last DONE again as it
+  was, so the turn can end, the full report stays, and the watch's line for it is quiet. It is refused when there is no earlier
+  DONE or the worktree's HEAD has moved. A DONE with new concerns still wakes HQ. See `docs/commands.md`.
 - **A repo can make its worktrees with a command of its own.** `rex.repos.<repo>.worktree_command` runs in place of athena's `git
   worktree add`, for one that is faster. athena checks what it made, and makes the worktree itself, as before, whenever the command
   fails, takes over 120 s or leaves something else. `athena spawn --start <ref>` starts a new branch at an exact commit. `worktree_pre_remove` runs before a retire removes the worktree. Doctor says when

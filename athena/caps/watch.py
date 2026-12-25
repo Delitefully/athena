@@ -55,6 +55,18 @@ def _told_as(report):
     return (str(report.get("status") or "").upper(), _short(report.get("head")), str(report.get("concerns") or ""))
 
 
+def _is_news(report, was) -> bool:
+    return bool(report.get("status")) and _told_as(report) != _told_as(was)
+
+
+def _told(report, before):
+    """What a worker's snapshot row keeps of the last report `diff` made a line of, or None. A worker first seen, or a row from before
+    this was kept, has none: a report no line was ever made of may be news to HQ, however often it is filed."""
+    if before and _is_news(report or {}, before.get("report") or {}):
+        return "|".join(_told_as(report))
+    return (before or {}).get("told")
+
+
 def diff(prev: dict, cur: dict, retiring=frozenset()) -> list:
     lines = []
     for name, now in cur.items():
@@ -67,12 +79,13 @@ def diff(prev: dict, cur: dict, retiring=frozenset()) -> list:
             kind = "quiet" if quiet else ("wake" if now.get("state") in _WORKER_STATES else "routine")
             lines.append(Line(f"{name} state {before.get('state')}->{now.get('state')}", kind, name))
         report, was = now.get("report") or {}, before.get("report") or {}
-        if report.get("status") and _told_as(report) != _told_as(was):
-            status = str(report["status"]).upper()
+        if _is_news(report, was):
+            status, key = str(report["status"]).upper(), "|".join(_told_as(report))
             kind = "routine" if status == "IN_PROGRESS" else "wake"
-            if status.startswith("DONE") and _told_as(report) == _told_as(before.get("last_report") or {}):
+            repeated = _told_as(report) == _told_as(before.get("last_report") or {})
+            if status.startswith("DONE") and repeated and key == before.get("told"):
                 kind = "quiet"
-            lines.append(Line(f"{name} report {status}", kind, name, "|".join(_told_as(report))))
+            lines.append(Line(f"{name} report {status}", kind, name, key))
         lines.extend(_pr_lines(name, before.get("pr") or {}, now.get("pr") or {}))
         lines.extend(_conflict_lines(name, before, now))
     for name, before in prev.items():
@@ -194,7 +207,7 @@ def snapshot(ctx, prev: dict, now: float, fetch=None) -> dict:
             _remember(store.path("run", "prs-tick.json"), {"ts": now})
         pr_of = prs.snapshot_workers(rows, due, prev)
     return {r["name"]: {"state": r["state"], "detail": r.get("detail"), "report": r.get("report"),
-                        "last_report": r.get("last_report"), "pr": pr_of.get(r["name"]),
+                        "last_report": r.get("last_report"), "told": _told(r.get("report"), prev.get(r["name"])), "pr": pr_of.get(r["name"]),
                         "mergeable": (pr_of.get(r["name"]) or {}).get("mergeable"),
                         "answered": _answered(pr_of.get(r["name"]), prev.get(r["name"]) or {}),
                         "quiet_s": quiet_seconds(r, now)} for r in rows}
