@@ -51,7 +51,7 @@ You cannot message the chief of staff directly: your report is how it hears from
 
 ## Report
 
-You file your report with a command, never by typing it into the chat. athena holds every turn to it: a turn that ends without a report filed during it is sent back to you, and so is a DONE or DONE_WITH_CONCERNS whose `--verify` is not `-> pass`, or that was filed before your last commit. So file a report in **every** turn: mid-task, report what blocks you, or keep working until there is something to report.
+You file your report with a command, never by typing it into the chat. athena holds every turn to it: a turn that ends without a report filed during it is sent back to you, and so is a DONE or DONE_WITH_CONCERNS whose `--verify` is not `-> pass`, or that was filed before your last commit. So file a report in **every** turn: mid-task, report what blocks you, or keep working until there is something to report. If you had already filed DONE and a message woke you with nothing to do, run `athena report --unchanged` instead: it files your last report again as it was, and the chief of staff is not woken for it.
 
 When the goal is met, or you are blocked, run this with the bash tool, as the last thing you run:
 

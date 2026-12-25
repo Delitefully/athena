@@ -157,7 +157,8 @@ def _refusal(message, report, cwd, name=None):
                     "summary: " + REPORT_FORMAT + ".")
         return ("No report was filed this turn. File one with IN_PROGRESS if background work is still running, BLOCKED with "
                 "your question as a --concern if you are stuck, or carry on and file it when done. Run: " + REPORT_FORMAT
-                + ", then end your turn with a short plain summary.")
+                + ", then end your turn with a short plain summary. If you had already filed DONE and a message woke you with "
+                "nothing to do, run `athena report --unchanged` instead.")
     status = str(report.get("status") or "").upper()
     if status not in DONE:
         return None
@@ -214,6 +215,20 @@ def filed_of(record):
     """The report filed and not yet taken in by a Stop, or None."""
     filed = record.get("filed")
     return filed if isinstance(filed, dict) and isinstance(filed.get("report"), dict) else None
+
+
+def last_filed(name) -> tuple:
+    """(the worker's newest report or None, its summary): one filed this turn, else the last one a Stop took in."""
+    record = store.read_dict(store.path("workers", f"{name}.json"))
+    filed = filed_of(record)
+    if filed:
+        return filed["report"], filed.get("summary") or ""
+    return record.get("last_report"), _last_summary(record)
+
+
+def _last_summary(record) -> str:
+    """The last report's summary. `summary` itself is the newest words, a refused turn's included; an older record has only that."""
+    return record.get("last_summary", record.get("summary", ""))
 
 
 def next_state(state, event, filed=None) -> tuple:
@@ -296,8 +311,9 @@ def _apply(event, name, gated) -> dict:
             bus.emit("worker.gate", name=name, blocks=blocks, gave_way=True)
         elif report is not None:
             blocks = 0
-    data = {"name": name, "state": state, "event": kind, "ts": time.time(),
-            "summary": changes.get("summary", prev.get("summary", "")), "report": report,
+    summary = changes.get("summary", prev.get("summary", ""))
+    data = {"name": name, "state": state, "event": kind, "ts": time.time(), "summary": summary, "report": report,
+            "last_summary": summary if kind == "Stop" and report else _last_summary(prev),
             "last_report": report or prev.get("last_report") or (last_report_in(transcript) if not prev and transcript else None),
             "session_id": event.get("session_id") or prev.get("session_id"),
             "stop_blocks": blocks, "stop_block_ts": block_ts, "background": _background(kind, event, prev, state)}

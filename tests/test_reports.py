@@ -275,6 +275,127 @@ class Reports(Case):
         lines = [line.text for line in watch.diff(before, now)]
         self.assertIn(f"{NAME} report BLOCKED", lines)
 
+    # -- `--unchanged`: a finished worker a message woke, with nothing new to say
+
+    DONE = ("--status", "DONE_WITH_CONCERNS", "--verify", "scripts/test.sh -> pass", "--decision", "kept it small",
+            "--concern", "follow-up: one", "--concern", "follow-up: two", "--summary", "Built the thing.")
+
+    def _round(self, before):
+        """One watch round: its snapshot, and the report lines it tells."""
+        now = watch.snapshot(caps.CTX, before, time.time(), fetch=False)
+        return now, [(line.text, line.kind) for line in watch.diff(before, now) if " report " in line.text]
+
+    def _finished_then_woken(self):
+        """A DONE the watch told, then a message that starts a new turn, seen by the watch while it runs."""
+        before = watch.snapshot(caps.CTX, {}, time.time(), fetch=False)
+        self._filed_and_stopped(*self.DONE)
+        told, lines = self._round(before)
+        self.assertEqual(lines, [(f"{NAME} report DONE_WITH_CONCERNS", "wake")])
+        self.prompt()
+        return self._round(told)[0]
+
+    def test_unchanged_ends_the_turn_with_the_last_report_whole_and_a_quiet_line(self):
+        woken = self._finished_then_woken()
+        self.assertEqual(self.stop("Noted, nothing to do.")["gate"]["decision"], "block")  # its words are not the report's summary
+        out = self.report("--unchanged")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"report filed: DONE_WITH_CONCERNS @ {self.head()[:12]}", out.stdout)
+        ended = self.stop("Nothing changed.")
+        self.assertIsNone(ended["gate"])
+        self.assertEqual((ended["state"], ended["summary"]), ("done", "Built the thing."))
+        self.assertEqual(self.status_file()["report"], {
+            "status": "DONE_WITH_CONCERNS", "pr": "", "head": self.head(), "verify": "scripts/test.sh -> pass",
+            "decisions": ["kept it small"], "concerns": ["follow-up: one", "follow-up: two"]})
+        self.assertEqual(self._round(woken)[1], [(f"{NAME} report DONE_WITH_CONCERNS", "quiet")])
+
+    def test_unchanged_keeps_the_summary_over_any_number_of_wakes(self):
+        self._filed_and_stopped(*self.DONE)
+        for _ in range(2):
+            self.prompt()
+            hooks.apply({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "May I?"}, NAME)
+            self.assertEqual(self.report("--unchanged").returncode, 0)
+            self.assertEqual(self.stop("Nothing changed.")["summary"], "Built the thing.")
+
+    def test_unchanged_keeps_the_summary_of_a_report_from_before_athena_kept_it_apart(self):
+        self._filed_and_stopped(*self.DONE)
+        target = store.path("workers", f"{NAME}.json")
+        store.write_json(target, {k: v for k, v in store.read_dict(target).items() if k != "last_summary"})
+        self.prompt()
+        self.stop("Noted.")
+        self.report("--unchanged")
+        self.assertEqual(self.stop("Nothing changed.")["summary"], "Built the thing.")
+
+    def test_unchanged_keeps_the_pr_and_asks_no_one(self):
+        self.on_github()
+        self.stub("gh", json.dumps({"url": PR_URL, "state": "OPEN"}))
+        self._filed_and_stopped(*self.DONE)
+        asked = self.world_calls()
+        self.prompt()
+        self.assertEqual(self.report("--unchanged").returncode, 0)
+        self.assertEqual(self.stop()["report"]["pr"], PR_URL)
+        self.assertEqual(self.world_calls(), asked)
+
+    def _refused(self, why):
+        out = self.report("--unchanged")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertRegex(out.stdout, f"^not filed: .*{why}.*athena report --status")
+        self.assertEqual(len(out.stdout.splitlines()), 1)
+        self.assertNotIn("filed", self.status_file())
+
+    def test_unchanged_is_refused_with_no_earlier_report(self):
+        self.prompt()
+        self._refused("no earlier report")
+
+    def test_unchanged_is_refused_when_the_last_report_was_not_a_done(self):
+        self._filed_and_stopped(*self.DONE)
+        self._filed_and_stopped("--status", "BLOCKED", "--verify", "none", "--concern", "which ceiling?")
+        self.prompt()
+        self._refused("BLOCKED")
+
+    def test_unchanged_is_refused_when_the_head_moved(self):
+        self._filed_and_stopped(*self.DONE)
+        self.prompt()
+        git(self.path, "commit", "-q", "--allow-empty", "-m", "after the report")
+        self._refused(self.head()[:12])
+
+    def test_unchanged_never_replaces_a_report_filed_this_turn(self):
+        self._filed_and_stopped(*self.DONE)
+        self.prompt()
+        self.report("--status", "BLOCKED", "--verify", "none", "--concern", "which ceiling?")
+        out = self.report("--unchanged")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("BLOCKED", out.stdout)
+        self.assertEqual(self.stop()["state"], "blocked")
+
+    def test_unchanged_goes_with_no_other_flag_and_a_report_without_it_needs_status_and_verify(self):
+        self._filed_and_stopped(*self.DONE)
+        self.prompt()
+        for flag, value in (("--status", "DONE"), ("--verify", "x -> pass"), ("--decision", "d"), ("--concern", "c"), ("--summary", "s")):
+            with self.subTest(flag):
+                out = self.report("--unchanged", flag, value)
+                self.assertEqual(out.returncode, 2)
+                self.assertIn(flag, out.stderr.splitlines()[-1])
+        for args, missing in ((("--verify", "x -> pass"), "--status"), (("--status", "DONE"), "--verify"), ((), "--status, --verify")):
+            with self.subTest(missing):
+                out = self.report(*args)
+                self.assertEqual(out.returncode, 2)
+                self.assertIn(f"required: {missing}", out.stderr)
+        self.assertNotIn("filed", self.status_file())
+
+    def test_a_done_with_new_concerns_or_decisions_at_the_same_head_still_wakes_hq(self):
+        """Work that needs no PR can live outside the repo, so its head never moves: status and head alone can't say it is no news."""
+        woken = self._finished_then_woken()
+        self._filed_and_stopped("--status", "DONE_WITH_CONCERNS", "--verify", "scripts/test.sh -> pass", "--decision", "a new call",
+                                "--concern", "a new concern")
+        self.assertEqual(self._round(woken)[1], [(f"{NAME} report DONE_WITH_CONCERNS", "wake")])
+
+    def test_a_blocked_with_a_new_question_at_the_same_head_still_wakes_hq(self):
+        before = watch.snapshot(caps.CTX, {}, time.time(), fetch=False)
+        for question in ("which ceiling?", "which floor?"):
+            self._filed_and_stopped("--status", "BLOCKED", "--verify", "none", "--concern", question)
+            before, lines = self._round(before)
+            self.assertEqual(lines, [(f"{NAME} report BLOCKED", "wake")], question)
+
     def test_review_reads_a_done_filed_with_the_command(self):
         self._filed_and_stopped("--status", "DONE", "--verify", "scripts/test.sh -> pass")
         rows = status.collect()
@@ -314,6 +435,13 @@ class ShippedText(Case):
         self.assertIn("athena report --status", (root / "prompts/worker.md").read_text())
         self.assertIn("athena report", (root / "plugin/skills/athena/SKILL.md").read_text())
         self.assertIn("## `athena report`", (root / "docs/commands.md").read_text())
+
+    def test_a_worker_woken_with_nothing_to_do_is_told_of_unchanged(self):
+        root = BIN.parent.parent
+        self.assertIn("`athena report --unchanged`", hooks.refusal("Noted.", None, None))
+        for rel in ("prompts/worker.md", "prompts/worker-pi.md", "docs/commands.md"):
+            with self.subTest(rel):
+                self.assertIn("`athena report --unchanged`", (root / rel).read_text())
 
     def test_workers_may_run_the_command_without_asking(self):
         from athena.caps import profiles
