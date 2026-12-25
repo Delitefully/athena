@@ -18,7 +18,7 @@ from athena.cli import UserError
 from athena.kernel import caps, store
 
 UID = os.getuid()
-CORE = ("dash", "doctor", "watch")
+CORE = ("dash", "doctor", "runaway", "watch")
 
 # A launchd that remembers: bootstrap loads, bootout unloads, disable is kept, and a disabled job won't load, as launchd's own.
 FAKE_LAUNCHCTL = r"""#!/bin/sh
@@ -149,7 +149,7 @@ class QuitAndStart(FakeLaunchd):
         actions = services.stop(caps.CTX)
         calls = self.launchctl_calls()
         self.assertEqual(calls[:2], [f"disable gui/{UID}/local.athena.doctor", f"bootout gui/{UID}/local.athena.doctor"])
-        self.assertEqual(calls[2:], [f"{verb} gui/{UID}/local.athena.{name}" for name in ("dash", "watch") for verb in ("disable", "bootout")])
+        self.assertEqual(calls[2:], [f"{verb} gui/{UID}/local.athena.{name}" for name in ("dash", "runaway", "watch") for verb in ("disable", "bootout")])
         self.assertTrue(caps.CTX.backend.up(), "Rex runs the sessions, HQ's and the workers': Quit never stops it")
         self.assertEqual(self.loaded(), {"local.athena.beacon", "local.athena.menubar"}, "modules and the app itself are left")
         self.assertEqual(self.disabled(), {f"local.athena.{n}" for n in CORE}, "launchd won't load them at login either")
@@ -197,7 +197,7 @@ class QuitAndStart(FakeLaunchd):
         services.start(caps.CTX)
         calls = self.launchctl_calls()
         bootstraps = [c.split()[-1] for c in calls if c.startswith("bootstrap")]
-        self.assertEqual([Path(p).stem for p in bootstraps], ["local.athena.dash", "local.athena.watch", "local.athena.doctor"])
+        self.assertEqual([Path(p).stem for p in bootstraps], ["local.athena.dash", "local.athena.runaway", "local.athena.watch", "local.athena.doctor"])
         for name in CORE:
             self.assertLess(calls.index(f"enable gui/{UID}/local.athena.{name}"),
                             calls.index(f"bootstrap gui/{UID} {services.agents_dir() / f'local.athena.{name}.plist'}"))

@@ -532,6 +532,8 @@ _STATE = r"(?:working|idle-unreported|idle|done|blocked|exited|starting|unknown|
 _REPORT = r"(?:DONE|DONE_WITH_CONCERNS|BLOCKED|NEEDS_CONTEXT|IN_PROGRESS)"
 _CHECK = r"(?:none|pending|success|failure)"
 _SLACK = r"slack-new ([A-Z][A-Z0-9]{5,20}) (\d{1,6})( dm)?( thread \d{1,12}(?:\.\d{1,6})?)?"
+_PROGRAM = r"[A-Za-z0-9._+-]{1,16}"  # a process's name: one word, no longer than the kernel keeps
+_RUNAWAY = r"(?:too many processes|memory low|memory falling fast)"
 _EXACT = [re.compile(f"^{r}$") for r in (
     f"{_NAME} report {_REPORT}", rf"{_NAME} state {_STATE}->{_STATE}(?: \(startup prompt\))?", f"{_NAME} pr (?:merged|closed|open)",
     rf"{_NAME} pr conflicts #\d{{1,7}}", f"{_NAME} checks {_CHECK}->{_CHECK}", f"{_NAME} review (?:CHANGES_REQUESTED|APPROVED|REVIEW_REQUIRED)",
@@ -539,6 +541,8 @@ _EXACT = [re.compile(f"^{r}$") for r in (
 rf"{_NAME} new worker \({_STATE}(?:, startup prompt)?\)", f"{_NAME} goal sent",
     rf"{_NAME} post for review (?:#\d{{1,7}}|failed)", r"[A-Za-z0-9._-]{1,64} main ci recovered [A-Za-z0-9._-]{1,32}", r"dash-queue \d{1,9}", _SLACK,
     rf"{_NAME} bot threads \+\d{{1,4}} #\d{{1,7}}", r"[\w.-]{1,100}/[\w.-]{1,100}#\d{1,7} bot threads \+\d{1,4}",
+    rf"{_NAME} runaway frozen: \d{{1,5}} processes mostly {_PROGRAM} \d{{1,4}}\.\d GB - {_RUNAWAY}",
+    rf"runaway not frozen: \d{{1,5}} {_PROGRAM} \d{{1,4}}\.\d GB - {_RUNAWAY} - no worker proven",
     f"{_NAME} goal unconfirmed", rf"{_NAME} closed in Rex · (?:retired|unsaved work kept|retire failed)")]  # athena's lines only: the new ones (stuck, timebox, limits, defaults armed) are gone
 _REDUCED = [
     (re.compile(rf"^({_NAME}) pr opened https://github\.com/[\w.-]+/[\w.-]+/pull/(\d{{1,7}})$"), lambda m: f"{m[1]} pr opened #{m[2]}"),

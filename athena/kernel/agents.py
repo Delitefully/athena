@@ -12,7 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from athena.kernel import config, procs, store, sandbox
+from athena.kernel import config, store, sandbox
 from athena.kernel.backend import BackendError, Place
 
 READY = {"idle", "done"}
@@ -81,6 +81,7 @@ def launcher(name, cwd, argv, env=None, agent="claude", processes=0) -> Path:
 def start(backend, name, label, cwd, argv, env=None, repo=None, agent="claude") -> Place:
     """A worker's session, under its process limit. Given `repo`, in a window named for it in the repo's session, made with its first
     worker: Rex's sidebar groups workers by repo. Without, in a session of its own."""
+    from athena.kernel import procs  # here: every command loads this module, and few launch anything
     pid_file(name).unlink(missing_ok=True)
     forget_pi(name)  # a new worker of an old name never reads the old one's mark or messages, a quit retire left unread above all
     run = ["/bin/sh", str(launcher(name, cwd, argv, env, agent, procs.margin("worker_processes")))]

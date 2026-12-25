@@ -4,7 +4,7 @@ limits the process that calls it.
 
 A process is a pid and its `unique`: a number the kernel gives each process once and never again until the Mac restarts. `parent_unique`
 is that of whoever started it, and stays when that one is gone and the process now belongs to pid 1: a detached copy still names who
-started it.
+started it, until it runs another program itself (exec), which from then on names pid 1.
 """
 import ctypes
 import os
@@ -86,6 +86,13 @@ def sysctl(name):
     _, libc = _kernel()
     value, size = ctypes.c_uint64(0), ctypes.c_size_t(8)
     return None if libc.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)) else value.value
+
+
+def boot() -> str:
+    """This run of the Mac, from one start to the next: a pid or a `unique` on record means nothing in another. "" when unread."""
+    _, libc = _kernel()
+    value, size = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
+    return "" if libc.sysctlbyname(b"kern.bootsessionuuid", value, ctypes.byref(size), None, ctypes.c_size_t(0)) else value.value.decode(errors="replace")
 
 
 def memory() -> tuple:
