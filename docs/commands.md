@@ -150,6 +150,8 @@ athena heavy --status
 - **Go:** with more than one slot, the command's `GOMAXPROCS` is at most the Mac's cores divided by the slots (5 on 15 cores with 3
   slots), as Go runs that many compilers and test binaries at once. A smaller value already set stays, `GOFLAGS` is left alone, and
   a command that sets its own keeps it. With one slot nothing is changed.
+- **How many processes:** the command and all it starts, detached copies included, can bring the Mac to 300 processes more than ran at its
+  start (`heavy_processes`, [configuration](configuration.md#limits-on-what-a-workers-commands-may-start)). macOS refuses the next one.
 - **`--wait`:** 1800 s by default. Past it the command is not run: exit 75, and why on stderr. Otherwise the exit code is the
   command's own, or 127 when it did not start.
 - **`--status`:** one line for each command that holds a slot or waits, in order: the worker (or the folder, outside a worker), its
@@ -159,6 +161,80 @@ athena heavy --status
 - **An older athena beside it:** 1.0.3 and older know one lock, `locks/heavy.lock`, and the last free slot always needs that lock. So
   an older `athena heavy` that still runs or waits after an install takes one of the slots, never one more. `--status` shows it as
   `an older athena`, and one that waits is given the slot before newer commands.
+
+## `athena runaway`
+
+A small job of its own looks at every local worker's processes each 2 seconds, whether or not HQ runs. When what one worker started
+multiplies past `runaway_processes`, or takes the memory the Mac is running out of (`runaway_memory`), it freezes those processes and the
+watch tells HQ once: which worker, how many processes, which program, how much memory.
+
+```
+athena runaway                    what each worker runs now, what is frozen, and what the check itself costs
+athena runaway release <worker>   lets the frozen processes go on
+athena runaway kill <worker>      ends them
+```
+
+- **Frozen, not killed.** They stop where they are and keep their memory until someone decides. That is HQ's to say: a worker can't
+  release or kill its own.
+- **What is frozen:** everything the worker's Claude started, detached copies and its MCP servers included. Never the Claude itself, HQ,
+  another worker, or athena's own commands.
+- **Only what is proven to be a worker's.** Either its parents lead back to that worker's Claude, or it still carries that worker's name
+  and pane in its environment, and macOS counts it to the same group as that Claude. An app a worker opened (`open -a ...`) has a group of
+  its own, so your browser is never frozen, whoever opened it. Anything else is left alone, and HQ is told that something multiplies that no worker could be tied to.
+- **When it can't protect you** it says so: if macOS doesn't tell which group a worker's processes run in, none of them is signalled, HQ
+  is told once they pass the limit, and doctor's `runaway` line fails with `not protecting <n> processes`.
+- **On a full disk** all of this still works: what is frozen is then kept in memory until there is room, or the Mac restarts.
+- **After a release** the worker may run twice as many processes as it had, and for 10 minutes isn't frozen for low memory unless less
+  than half of `runaway_memory` is left.
+- **It runs as a launchd job,** `runaway`, which `athena services install` adds. After an update that brings it, doctor starts one in the
+  meantime. Quit athena stops it. `athena doctor` has a `runaway` line: whether it looks, what it costs (0.9% of one core and 28 MB with 22 workers and 900 processes), and what is frozen.
+
+## `athena crash`
+
+Why the Mac last went down, and what athena's workers were running at that moment. After a crash the watch sends HQ one line: when, the
+reason from macOS's newest panic report, the memory helper's last look, and which workers ran what. `athena crash` prints all of it, with
+the whole commands. `--json` for data.
+
+- **What counts as a crash:** a panic report written since the Mac came up, or a restart that never told athena's runaway job to end, as a
+  power cut or a forced restart doesn't. An ordinary restart or shutdown says nothing.
+- **Workers held after a crash.** A worker that had a heavy slot, or a command running for more than a moment, does not come back by
+  itself: going on could take the Mac down again. Its worktree and conversation stay, and HQ is told what it ran. Every other worker comes
+  back as always.
+
+  ```
+  athena revive --release <worker>   brings it back; it is told what happened, and to check with HQ before that command again
+  athena retire <worker>             ends it
+  ```
+
+  It stays held, over more restarts too, until one of the two. A Rex restart without a crash holds nobody.
+
+## `athena memory`
+
+What takes the Mac's memory, from a small helper that runs as root. It is optional and everything else works without it. It is there
+because only root may read how much memory a system extension uses, such as an endpoint security agent, and because its file is still there after a crash.
+
+```
+athena memory [<count>]   its last lines (12, a minute), and the commands below with their full path
+```
+
+Install it, or update it, yourself. athena never runs it as root or installs it:
+
+```
+sudo <athena>/scripts/memory-helper/install.sh
+sudo <athena>/scripts/memory-helper/uninstall.sh
+```
+
+- **What it adds:** the program `/usr/local/libexec/athena-memory` and the job `/Library/LaunchDaemons/athena-memory.plist`, both root's.
+  It is built from the one C file beside the script, by your account and not by root. It needs Xcode's command line tools. macOS may say
+  that a background item was added: leave it allowed.
+- **What it writes:** one line every 5 seconds to `/var/log/athena-memory.log`, which anyone can read: the memory and CPU of the system extension that holds the most;
+  swap, compressed and free memory; how many processes run and how many start each second; and the six programs that hold the most, with
+  how many of each. Names only, never what a program was started with. Each line is on the disk before the next look. At 5 MB the file is
+  moved to `athena-memory.log.1`, over the one before.
+- **What it can't do:** it takes no input, starts no program, and changes nothing else.
+- **What uninstall takes out:** the program, the job and both files.
+- **`athena doctor`** has a `memory-helper` line: that extension's memory now, or that the helper is not installed (which is no failure), or
+  that it has stopped writing.
 
 ## `athena brief check <brief> [--goal "<condition>"] [--no-pr]`
 

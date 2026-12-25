@@ -49,11 +49,13 @@ pane comes back as a plain shell: the Claude athena ran there is gone. Revive br
 on its own conversation, with the flags athena launched it with. Panes come back one at a time, HQ first; HQ is then sent its
 session start, and a worker that was mid-turn is told to carry on. A retired, retiring, failed or closed-by-human worker, a pane
 running anything but a shell, or one with no conversation on record is left alone, with its reason. The Rex server running
-when revive is first seen is adopted, not acted on: only a restart after that is revived.
+when revive is first seen is adopted, not acted on: only a restart after that is revived. After the Mac crashed, a worker that had a
+command running is held until HQ says ([`athena crash`](commands.md#athena-crash)).
 
 ```
 athena revive                      the dry run: what a restart now would bring back, what it would skip and why
 athena revive --json
+athena revive --release <worker>   bring back one held after a crash
 athena doctor                      its line: the last restart handled, and any pane that didn't come back
 ```
 

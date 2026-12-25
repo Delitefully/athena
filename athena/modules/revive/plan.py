@@ -36,6 +36,7 @@ class Reason(enum.Enum):
     NO_SCRIPT = "no-script"
     NOT_ITS_SCRIPT = "not-its-script"
     STARTING = "starting"
+    HELD = "held"
     BUSY = "busy"
     UNKNOWN = "unknown"
 
@@ -45,8 +46,8 @@ class Reason(enum.Enum):
 
 
 DOUBT = frozenset({Reason.STARTING, Reason.UNKNOWN})  # may pass in a moment: waited for while Rex is new, then said as trouble
-SAID = DOUBT | {Reason.RETIRE_UNFINISHED}  # skips a person should hear of: a pane that may have been one to bring back, or a retire
-# the restart cut short
+SAID = DOUBT | {Reason.RETIRE_UNFINISHED, Reason.HELD}  # skips a person should hear of: a pane that may have been one to bring back, a
+# retire the restart cut short, or a worker that waits for HQ's word
 UNREADABLE = (BackendError, ValueError, AttributeError)  # what asking Rex raises: its own errors, or an answer that doesn't parse
 
 WORDS = {
@@ -63,6 +64,7 @@ WORDS = {
     Reason.NO_SCRIPT: "its launch script can't be read",
     Reason.NOT_ITS_SCRIPT: "its launch script isn't its Claude's launch",
     Reason.STARTING: "its pane shows login: the shell hasn't started, or something runs under it",
+    Reason.HELD: "held since the Mac crashed under a command of its own: athena revive --release",
     Reason.BUSY: "its pane runs something else",
     Reason.UNKNOWN: "Rex or ps couldn't say",
 }
@@ -91,6 +93,8 @@ class Look:
         self._spaces = None
         self._blocks = {}
         self._running = None
+        crash = ctx.cap("crash")
+        self.held = {name: crash.what(row) for name, row in crash.held().items()} if crash else {}
 
     def pane(self, place):
         """(present, label) of a block. BackendError when Rex can't say."""
@@ -177,6 +181,8 @@ def decide(pane, look, among) -> Decision:
             return _skip(pane, Reason.CLAUDE_RUNNING)
     except UNREADABLE as exc:  # agents.Unknown too
         return _skip(pane, Reason.UNKNOWN, exc)
+    if pane.kind is Kind.WORKER and pane.name in look.held:
+        return _skip(pane, Reason.HELD, look.held[pane.name])
     if not pane.session:
         return _skip(pane, Reason.NO_CONVERSATION)
     try:

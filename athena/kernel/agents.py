@@ -54,13 +54,23 @@ def agent_of(record) -> str:
     return (record or {}).get("agent") or "claude"
 
 
-def launcher(name, cwd, argv, env=None, agent="claude") -> Path:
-    """The whole command in a file: nothing is typed, and no argument length limit applies."""
+def _limit_line(more) -> str:
+    """Counted as it launches, so a revive's relaunch gets a limit for the Mac as it is then. The shell's ulimit sets soft and hard: no
+    process of the session can raise it. A count that can't be read sets none. pgrep, as ps is setuid and a sandboxed shell can't run it."""
+    if not more:
+        return ""
+    return (f'running=$(/usr/bin/pgrep -a -U "$(/usr/bin/id -ru)" . | /usr/bin/wc -l); [ "$running" -gt 1 ] && '
+            f"ulimit -u $((running + {int(more)})) 2>/dev/null\n")
+
+
+def launcher(name, cwd, argv, env=None, agent="claude", processes=0) -> Path:
+    """The whole command in a file: nothing is typed, and no argument length limit applies. `processes`: how many more than run as it
+    launches the session may bring the Mac to; 0 is no limit."""
     claude = shlex.split(str(config.rex(agent)))
     words = sandbox.wrap(["env"] + [f"{k}={v}" for k, v in sorted((env or {}).items())] + claude + [str(a) for a in argv])
     path = _run_dir() / f"{name}.sh"
     text = (f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file(name)))}\ncd {shlex.quote(str(cwd))} || exit 111\n"
-            "exec " + " ".join(shlex.quote(w) for w in words) + "\n")
+            + _limit_line(processes) + "exec " + " ".join(shlex.quote(w) for w in words) + "\n")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)  # never readable by others, not even for an instant: it holds env
     with os.fdopen(fd, "w") as f:
         f.write(text)
@@ -69,11 +79,12 @@ def launcher(name, cwd, argv, env=None, agent="claude") -> Path:
 
 
 def start(backend, name, label, cwd, argv, env=None, repo=None, agent="claude") -> Place:
-    """Given `repo`, in a window named for it in the repo's session, made with its first worker: Rex's sidebar groups workers by
-    repo. Without, in a session of its own."""
+    """A worker's session, under its process limit. Given `repo`, in a window named for it in the repo's session, made with its first
+    worker: Rex's sidebar groups workers by repo. Without, in a session of its own."""
+    from athena.kernel import procs  # here: every command loads this module, and few launch anything
     pid_file(name).unlink(missing_ok=True)
     forget_pi(name)  # a new worker of an old name never reads the old one's mark or messages, a quit retire left unread above all
-    run = ["/bin/sh", str(launcher(name, cwd, argv, env, agent))]
+    run = ["/bin/sh", str(launcher(name, cwd, argv, env, agent, procs.margin("worker_processes")))]
     if not repo:
         return backend.create(label, cwd, run, block_label=name)
     with store.locked("locks/repo-sessions.lock"):

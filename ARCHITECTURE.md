@@ -83,6 +83,7 @@ The kernel (`athena/kernel/`):
 | `gitops.py` | Git for what guards a launch and a removal: preflight, worktrees, unsaved work, backup refs under `refs/athena-backup/`, git-ignored work. Reads take no optional locks. |
 | `repo_command.py` | Runs a command the human configured for one repo (`worktree_command`, `worktree_pre_remove`): no shell, a time limit, its whole process group ended past it. |
 | `budget.py` | The machine budget checked before a launch and before each `athena heavy` start: free memory, free disk, load. |
+| `procs.py` | What the kernel says of this user's processes and the Mac's memory, asked through libproc and sysctl with no `ps`: who started what, by numbers that outlive a detach. It also sets the process limits (`RLIMIT_NPROC`). |
 | `caps.py` | The capability contract, discovery and loading. |
 | `modules.py` | Optional modules: which are listed, where they live, which are switched off. |
 | `world.py` | The one door to real side effects, shut unless the state dir's own config opens it. |
@@ -112,7 +113,7 @@ The capabilities, by what they are for:
 - **Following work:** `watch`, `prs`, `follow`, `reviews`, `slack`.
 - **The human's view:** `status`, `items`, `dash/`, `board`, `flame/`, `menubar`.
 - **Keeping it running:** `doctor`, `services`, `install/`, `config`, `modules`.
-- **The Mac:** `workspaces`, `disk`, `heavy` (its line of waiting and running commands is `run/heavy/`, one locked ticket each).
+- **The Mac:** `workspaces`, `disk`, `heavy` (its line of waiting and running commands is `run/heavy/`, one locked ticket each), `runaway`, `crash`, `memory` (the three below).
 
 `athena --help` lists every verb, and [docs/commands.md](docs/commands.md) covers the ones whose behaviour is more than
 their help line.
@@ -451,6 +452,20 @@ memory under the `rex` key of `doctor.json`. `athena doctor --last --json` reads
 `--fix`, a new problem also raises one macOS notification, repeated hourly while it lasts. The watch tells HQ once when
 doctor hasn't reported for five minutes, so each of the two watches the other.
 
+**The guards on the Mac** ([docs/commands.md](docs/commands.md#athena-runaway)). A worker's program that starts copies of itself once took the
+Mac down in minutes, so there are four things between the two:
+
+- *The process limit.* `athena heavy` starts its command, and the launcher a worker's session, under an `RLIMIT_NPROC` set from the number of
+  processes running then (`procs.ceiling`, `agents._limit_line`). It is inherited by all they start and can't be raised.
+- *The runaway stop* (`athena/caps/runaway.py`), a launchd job of its own: `Guard.step` looks every 2 s, ties each process to a worker's
+  Claude or to nobody, and SIGSTOPs what a worker started once it multiplies or holds the memory that runs out. `runaway.json` (shared memory, while the disk is full) keeps what is
+  frozen, by pid, the kernel's never-reused number and the start of the Mac, so no other process is ever signalled. The tick tells HQ.
+- *After a crash* (`athena/caps/crash.py`). That job also writes what each worker has running to `run/running.json`, and marks an ordinary end
+  in `run/ended.json`. `crash.settle` judges the last end once for each start of the Mac, and holds the workers that ran something
+  (`run/held.json`), which revive leaves alone until `athena revive --release`.
+- *The memory helper* (`scripts/memory-helper/`, read by `athena/caps/memory.py`), optional, in C, the only part that runs as root: no
+  arguments, no input, one log. The human installs it.
+
 **Services** (`athena services install|uninstall|status|stop|start|restart`) turns every capability's `services(ctx)` into
 launchd agents in `~/Library/LaunchAgents`, labelled `local.athena.<name>`, logging to `logs/service-<name>.log`:
 
@@ -459,6 +474,7 @@ launchd agents in `~/Library/LaunchAgents`, labelled `local.athena.<name>`, logg
 | `doctor` | `athena doctor --fix --quiet` | every 60 seconds |
 | `watch` | `athena watch --tagged --wake` | kept alive |
 | `dash` | `athena dash run` | kept alive |
+| `runaway` | `athena runaway watch` | kept alive, interactive: launchd holds a background job back just when the Mac is short |
 | `menubar` | `athena menubar run` | kept alive, interactive |
 
 A module may add jobs of its own. A plist whose bytes haven't changed is left as it is. `services stop` is the menu bar's
@@ -621,8 +637,9 @@ The state dir is `~/Library/Application Support/athena`, or `ATHENA_STATE_DIR`. 
 | `slack-rex.json` | `slack` | each conversation's cursor |
 | `service-rex.json`, `services-stopped.json` | `services` | installed jobs, and Quit's mark |
 | `board-rex.json` | `board` | where the board's block is |
+| `runaway.json`, `crash.json` | `runaway`, `crash` | what is frozen, released or unproven; how the Mac last went down |
 | `modules.json`, `revive.json` | `modules`, revive | modules switched off; Rex instances handled |
-| `run/` | many | runtime state: launchers and pids, a Pi worker's `<name>.pi.json` and `inbox/<name>/`, `repo-sessions.json`, `sessions.json`, `ledger-live.json`, `config.good.json`, `watch-state.json`, `inbox.jsonl`, `follow.json`, `closes.json`, `limit.json`, `dash.json` |
+| `run/` | many | runtime state: launchers and pids, a Pi worker's `<name>.pi.json` and `inbox/<name>/`, `repo-sessions.json`, `sessions.json`, `ledger-live.json`, `config.good.json`, `watch-state.json`, `inbox.jsonl`, `follow.json`, `closes.json`, `limit.json`, `dash.json`, `running.json`, `held.json` |
 | `flame/index.sqlite` | `flame index` | the Flame page's index |
 | `scratch/<owner>/<name>/` | `athena scratch new` | disposable work with an owner and a ttl |
 | `locks/`, `ask.lock`, `doctor.lock` | `store.locked` | `flock` files |

@@ -46,3 +46,27 @@ the worktree is checked for unsaved work as anything else there, so a file it le
 `--keep-worktree` doesn't run it.
 
 `athena doctor` says when either command is missing or not executable.
+
+## Limits on what a worker's commands may start
+
+A program that starts copies of itself can use up the Mac's processes and memory in about a minute. Four numbers under `rex` in
+`config.json` stop it. These are the defaults, all on:
+
+```json
+{"rex": {"heavy_processes": 300, "worker_processes": 1500, "runaway_processes": 200, "runaway_memory": 10}}
+```
+
+| Key | What it does | Where it applies |
+|---|---|---|
+| `heavy_processes` | A command under `athena heavy` can bring the Mac to at most this many processes more than were running when it started. Past that, macOS refuses to start another. | Every `athena heavy` command, from its start |
+| `worker_processes` | The same for a worker's whole session. It is larger, as a session lives for days while the Mac's other processes come and go. | Each local worker launched from now on. One already running gets it when it is launched again |
+| `runaway_processes` | Once what one worker started runs more than this many processes, athena freezes them and tells HQ. | Every local worker, all the time |
+| `runaway_memory` | The percent of memory to keep free. When less is left, or will be within about 20 seconds, the worker holding the most is frozen, if it holds a fifth of the Mac's memory or more. | The same |
+
+- **`0` turns one off.** A value that is not a whole number counts as the default, so a typo never turns a limit off.
+- **The two limits macOS keeps** hold for everything the command starts, copies that detach themselves too, and none of them can raise
+  the limit. macOS counts all of your processes against it, not only the worker's, which is why it is set from the number running at the
+  start. A command that reaches it sees `Resource temporarily unavailable`; if it then fails, `athena heavy` says that this was why.
+- **Which number to raise:** a build that really needs more processes at once, `heavy_processes`. An ordinary worker runs 4 to 25
+  processes in all, so 200 is far from normal work.
+- **What freezing does,** and how to undo it: [`athena runaway`](commands.md#athena-runaway).

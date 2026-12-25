@@ -13,7 +13,7 @@
   "--append-system-prompt-file",
   "<root>/prompts/worker.md"
  ],
- "launcher": "#!/bin/sh\necho $$ > <tmp>/state/run/a.pid\ncd <tmp>/wt/main/a || exit 111\nexec env ATHENA_WORKER=a true --name a --model opus --effort high --settings <tmp>/state/settings/a.json --plugin-dir <root>/worker-plugin --append-system-prompt-file <root>/prompts/worker.md\n",
+ "launcher": "#!/bin/sh\necho $$ > <tmp>/state/run/a.pid\ncd <tmp>/wt/main/a || exit 111\nrunning=$(/usr/bin/pgrep -a -U \"$(/usr/bin/id -ru)\" . | /usr/bin/wc -l); [ \"$running\" -gt 1 ] && ulimit -u $((running + 1500)) 2>/dev/null\nexec env ATHENA_WORKER=a true --name a --model opus --effort high --settings <tmp>/state/settings/a.json --plugin-dir <root>/worker-plugin --append-system-prompt-file <root>/prompts/worker.md\n",
  "settings": {
   "crossSessionInbound": "accept",
   "enabledPlugins": {
