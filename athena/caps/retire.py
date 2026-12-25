@@ -241,6 +241,11 @@ def retire(ctx, name, force=False, keep_worktree=False, grace=8.0) -> dict:
     worker = ledger.get(name)
     if not worker or worker.get("state") not in ledger.RETIRABLE:
         raise RetireError(f"no live, failed or damaged worker named {name}")
+    if worker.get("cloud"):
+        cloud = ctx.cap("cloud")
+        if not cloud:
+            raise RetireError(f"{name} is a cloud worker and the cloud capability is off, so it can't be retired here")
+        return cloud.retire(name, {**worker, "name": name})
     path, repo = worker.get("path"), worker.get("repo")
     if any(w.get("path") == path and w["name"] != name for w in ledger.live()):
         path = None
@@ -292,6 +297,11 @@ def _configure(p):
 
 def _run(args):
     out = retire(caps.CTX, args.name, args.force, args.keep_worktree)
+    if out.get("cloud") and not args.json:
+        print(f"{args.name} retired; its branch {out['branch']} stays on origin, untouched")
+        print("Claude Code has no documented command to stop or archive a cloud session, so it is still there: archive it at "
+              f"{out.get('session_url') or 'claude.ai/code'}")
+        return 0
     if args.json:
         print(json.dumps(out, indent=1))
     else:

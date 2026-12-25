@@ -40,6 +40,47 @@ athena spawn --agent pi --repo <path> --branch <branch> --name <name> --brief <f
   its extension said hello. `athena progress` skips it, as there is no band without Claude's task tools. Flame has none
   of its time or tokens, as it reads Claude's transcripts. The usage-limit reader never reads its screen.
 
+## `athena spawn --cloud`
+
+Runs the worker as a Claude Code cloud session (Claude Code on the web) instead of a local worktree and Rex window:
+
+```
+athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr]
+```
+
+- **Launch.** The mechanism is Claude Code's own `claude --cloud "<task>"`, which, as its docs say, clones the current
+  directory's GitHub remote at the current branch. So spawn pushes the branch to origin first (as it is there, or new from
+  `--start`, else from what a local worker's branch would start from), adds a throwaway worktree on it, runs
+  `claude --cloud` there and removes that worktree as soon as the command returns. Nothing stays on this Mac: no worktree,
+  no window, no settings file.
+- **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
+  in words, and how to work from there: commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
+  GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
+- **Refusals.** An origin that isn't on GitHub. `--agent pi`, `--ultracode`, `--model` and `--effort`: `claude --cloud`
+  documents no way to pass them, so they are refused rather than dropped. A goal or prompt is required. A `claude --cloud`
+  that exits non-zero fails the launch, and a session that says the branch is not on GitHub is refused too.
+- **Ledger.** `cloud: true`, `session_url` and `cloud_session`, and `path` empty. `claude --cloud` documents no output for a
+  new session, so spawn takes the first `claude.ai/code/session_…` link it prints. When it prints none, the worker is still
+  live and spawn says so: find the session at claude.ai/code. `athena status`, the board and the dashboard mark it `[cloud]`.
+- **Warning.** The launch says on stderr that a cloud worker can't reach local-only resources: local files, VPN-only hosts,
+  local secrets, tools installed only here.
+- **Capacity.** It counts toward the worker cap (`max_workers`, `hard_cap`), and not toward this Mac's memory, disk and load
+  budget.
+- **Reports.** athena doesn't run in the cloud, so there is no Stop hook and no `athena report`. The worker files its report
+  as the last commit on its branch, an empty one: `git commit --allow-empty -m "athena report: DONE" -m 'ATHENA-REPORT
+  {"status":"DONE","verify":"make check -> pass","decisions":[],"concerns":[],"summary":"..."}'`, then pushes it. Each watch
+  loop fetches the branch, at most once a minute, and writes what it finds to `workers/<name>.json` as the gate writes a
+  local report: `head` is the report commit, and `pr` the branch's open PR. A DONE is held to the gate's rules: VERIFY
+  passing, and an open PR unless the worker was launched with `--no-pr`. One that fails them shows as `idle-unreported`, with
+  the reason as its summary. A commit after the report means the worker is working again; its report stays as its last
+  report. `athena status <w>` then shows it like a local one. The report commits are empty, so a squash merge drops them.
+- **Watch.** Its PR, checks, review threads and conflicts are followed from the branch exactly as for a local worker.
+- **Messages.** `athena send <w> "<text>"` and `athena nudge` go through Claude Code's documented follow-up, `claude -p
+  "<text>" --cloud <session>`. A slash command, `athena keys` and `athena screen` are refused: there is no terminal here.
+  HQ's SendMessage doesn't reach a cloud session. `athena amend <w> --no-pr` works; a new condition is sent with `athena send`.
+- **Retire.** Claude Code documents no command to stop or archive a cloud session. `athena retire <w>` records the worker
+  retired, never touches its branch, and prints the session's link to archive it by hand.
+
 ## `athena spawn --start <ref>`
 
 A new branch starts from origin's default branch, or from the local one when that is ahead of it. `--start` names an exact commit,

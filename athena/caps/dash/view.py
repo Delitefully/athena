@@ -209,7 +209,7 @@ def build(s: Snapshot, now: float, linear_workspace: str = "") -> View:
     for w in s.workers:
         hook = s.hooks.get(w.name) or Hook()
         it = Item(id="w-" + w.name, name=w.name, title=w.title, repo=w.repo.rstrip("/").rsplit("/", 1)[-1] if w.repo else "",
-                  agent="" if w.agent == "claude" else w.agent)
+                  agent=" · ".join(([] if w.agent == "claude" else [w.agent]) + (["cloud"] if w.cloud else [])))
         if w.linear:
             it.ticket = w.linear.upper()
             if linear_workspace:

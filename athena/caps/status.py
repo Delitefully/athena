@@ -67,6 +67,7 @@ def row(worker, hook, alive, stat=None, seen=None) -> dict:
                 f"its {'Pi' if agents.agent_of(worker) == 'pi' else 'Claude'} is stopped and not reading input" if str(stat or "").startswith("T") else (
                     "its goal may not have arrived: resume --resend" if worker.get("goal_unconfirmed") else None)),
             "athena_review": worker.get("review"), "ultracode": bool(worker.get("ultracode")), "agent": agents.agent_of(worker),
+            "cloud": bool(worker.get("cloud")), "session_url": worker.get("session_url"),
             "background": background, "urgency": URGENCY.get(state, 3)}
 
 
@@ -116,6 +117,8 @@ def live_details(ctx, rows):
 
 
 def _session_words(r) -> str:
+    if r.get("cloud"):
+        return f"cloud session {r.get('session_url') or '(no link on record)'}"
     session = r.get("session") or {}
     if not session.get("id"):
         return "no Rex session" if r.get("backend") else "on the old athena"
@@ -127,6 +130,8 @@ def _line(r) -> str:
     bits = [f"{r['name']:<16}", f"{state_words(r):<15}"]
     if r.get("agent", "claude") != "claude":
         bits.append(f"[{r['agent']}]")  # a Claude worker's line reads as it always did
+    if r.get("cloud"):
+        bits.append("[cloud]")
     if report.get("status"):
         bits.append(str(report["status"]))
     live = r.get("live") or {}
@@ -152,7 +157,9 @@ def _line(r) -> str:
 
 def _detail(r) -> list:
     report = r.get("report") or r.get("last_report") or {}
-    lines = [_line(r), f"  session {(r.get('session') or {}).get('id') or '-'}  path {r.get('path')}"]
+    where = (f"  cloud session {r.get('session_url') or '-'}" if r.get("cloud") else
+             f"  session {(r.get('session') or {}).get('id') or '-'}  path {r.get('path')}")
+    lines = [_line(r), where]
     if r.get("summary"):
         lines.append(f"  last words: {r['summary']}")
     for key in ("status", "pr", "head", "verify"):
