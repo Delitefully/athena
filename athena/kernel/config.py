@@ -43,6 +43,9 @@ REX_DEFAULTS = {
     "max_workers": 16,
     "hard_cap": 16,
     "heavy_slots": 1,  # how many `athena heavy` commands run at once, room allowing
+    # How many processes may run past those already running when it starts, before the kernel refuses more: 0 is no limit (kernel/procs.py).
+    "heavy_processes": 300,  # a command under `athena heavy`, and all it starts
+    "worker_processes": 1500,  # a worker's whole session: it lives for days, while the rest of the Mac's processes come and go
     "claude": "claude",
     "pi": "pi",  # the Pi command, for workers spawned with --agent pi
     "scratch_ttl_days": 14,

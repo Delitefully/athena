@@ -34,7 +34,7 @@ class ClaudeLaunchUnchanged(Case):
 
     def test_a_spawn_without_the_agent_flag_launches_claude_as_main_did(self):
         """tests/fixtures/claude-launch.json was written from main before Pi was added: the launcher script, the worker's
-        settings and the ledger's claude_args are what main made."""
+        settings and the ledger's claude_args are what main made. The launcher's process limit line came later (kernel/agents.py)."""
         seen = self._spawn()
         if os.environ.get("WRITE_CLAUDE_LAUNCH_FIXTURE"):
             FIXTURE.write_text(json.dumps(seen, indent=1, sort_keys=True) + "\n")

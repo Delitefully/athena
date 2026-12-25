@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from athena.kernel import agents, budget, caps, config, store
+from athena.kernel import agents, budget, caps, config, procs, store
 
 SUMMARY = "run a heavy command in one of the slots, in turn, when the Mac has room"
 GAVE_UP = 75
@@ -80,6 +80,22 @@ def command_env(count, env=None) -> dict:
         if not (had.isdigit() and 0 < int(had) <= share):
             env["GOMAXPROCS"] = str(share)
     return env
+
+
+def _start(command, count) -> tuple:
+    """The command, and the process limit it runs under (0: none), which everything it starts inherits: macOS then refuses a program
+    that multiplies, its detached copies too, long before the Mac is full of them."""
+    limit = procs.ceiling(procs.margin("heavy_processes"))
+    return subprocess.Popen(command, env=command_env(count), preexec_fn=(lambda: procs.hold(limit)) if limit else None), limit
+
+
+def _at_limit(limit) -> str:
+    """What to say of a command that failed while the Mac runs as many processes as its limit allows; "" when it isn't that."""
+    running = len(procs.pids()) if limit else 0
+    if not limit or running < limit - 10:
+        return ""
+    return (f"the command ended at its process limit: {running} of your processes run and it could start none past {limit}. Something it "
+            "started may still be running and multiplying. rex.heavy_processes in config sets how many it may add")
 
 
 def _alive(path) -> bool:
@@ -330,7 +346,13 @@ def _run(args):
         return 2
     deadline = time.monotonic() + args.wait
     with contextlib.ExitStack() as held:
-        turn = None
+        turn, limit = None, 0
+
+        def start():
+            nonlocal limit
+            command, limit = _start(args.command, count)
+            return command
+
         while True:
             config.refresh()
             count = slots()
@@ -339,7 +361,7 @@ def _run(args):
                     ticket = _Ticket(args.command)
                     held.callback(ticket.close)
                     turn = _Turn(ticket, held)
-                why = turn.take(count, lambda: subprocess.Popen(args.command, env=command_env(count)))
+                why = turn.take(count, start)
             except QueueHeld as exc:
                 why = str(exc)
             except NotStarted as exc:
@@ -354,7 +376,11 @@ def _run(args):
             time.sleep(min(POLL, left))
         with turn.command as command:
             try:
-                return command.wait()
+                code = command.wait()
+                why = _at_limit(limit) if code else ""
+                if why:
+                    print(f"athena: {why}", file=sys.stderr)
+                return code
             except BaseException:  # Ctrl-C: as subprocess.call does
                 command.kill()
                 raise
