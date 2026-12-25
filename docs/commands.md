@@ -181,11 +181,13 @@ athena runaway kill <worker>      ends them
 - **Only what is proven to be a worker's.** Either its parents lead back to that worker's Claude, or it still carries that worker's name
   and pane in its environment, and macOS counts it to the same group as that Claude. An app a worker opened (`open -a ...`) has a group of
   its own, so your browser is never frozen, whoever opened it. Anything else is left alone, and HQ is told that something multiplies that no worker could be tied to.
+- **When it can't protect you** it says so: if macOS doesn't tell which group a worker's processes run in, none of them is signalled, HQ
+  is told once they pass the limit, and doctor's `runaway` line fails with `not protecting <n> processes`.
 - **On a full disk** all of this still works: what is frozen is then kept in memory until there is room, or the Mac restarts.
 - **After a release** the worker may run twice as many processes as it had, and for 10 minutes isn't frozen for low memory unless less
   than half of `runaway_memory` is left.
 - **It runs as a launchd job,** `runaway`, which `athena services install` adds. After an update that brings it, doctor starts one in the
-  meantime. Quit athena stops it. `athena doctor` has a `runaway` line: whether it looks, what it costs (0.8% of one core and 26 MB with 22 workers and 900 processes), and what is frozen.
+  meantime. Quit athena stops it. `athena doctor` has a `runaway` line: whether it looks, what it costs (0.9% of one core and 28 MB with 22 workers and 900 processes), and what is frozen.
 
 ## `athena crash`
 
