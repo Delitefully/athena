@@ -36,8 +36,11 @@ class Cloud(Case):
                         'for a in "$@"; do printf "arg %s\\n" "$a" >> "$CLOUD_LOG"; done\n'
                         '[ -n "$CLOUD_FAIL" ] && { echo "not signed in" >&2; exit 1; }\n'
                         'if [ "$1" = "-p" ]; then echo \'{"ok":true,"session_id":"session_01AbCdEf"}\'; exit 0; fi\n'
-                        'echo "Created a cloud session"\n'
-                        f'echo "View: {URL}"\n')
+                        # as the real one: a new session needs a terminal, and it draws on it
+                        '[ -t 0 ] && [ -t 1 ] || { echo "Error: --cloud requires an interactive terminal." >&2; exit 1; }\n'
+                        '[ -n "$CLOUD_TRUST" ] && { echo "Is this a project you created or one you trust?"; sleep 30; }\n'
+                        'printf "\\033[?25l\\033[1mCreated cloud session:\\033[22m Fix the thing\\r\\n"\n'
+                        f'printf "View: \\033[4m{URL}?from=cli&m=0\\033[24m\\r\\n"\n')
         fake.chmod(0o755)
         os.environ.update(ATHENA_CLAUDE=str(fake), CLOUD_LOG=str(self.log))
         config.reset()
@@ -82,6 +85,8 @@ class Launch(Cloud):
         self.assertTrue(gitops.ok(self.origin, "show-ref", "--verify", "--quiet", f"refs/heads/{BRANCH}"))
         worktrees = gitops.git(self.repo_path, "worktree", "list", "--porcelain")
         self.assertEqual(worktrees.count("worktree "), 1, "the launch's own checkout is gone")
+        self.assertFalse(gitops.ok(self.repo_path, "show-ref", "--verify", "--quiet", f"refs/heads/{BRANCH}"),
+                         "and so is the local branch it made")
         record = ledger.get(NAME)
         self.assertEqual((record["state"], record["cloud"], record["session_url"], record["cloud_session"], record["path"]),
                          ("live", True, URL, "session_01AbCdEf", None))
@@ -129,6 +134,14 @@ class Launch(Cloud):
             self.launch()
         self.assertEqual(ledger.get(NAME)["state"], "failed")
         self.assertEqual(gitops.git(self.repo_path, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_a_trust_prompt_fails_the_launch_at_once(self):
+        os.environ["CLOUD_TRUST"] = "1"
+        begun = time.monotonic()
+        with self.assertRaisesRegex(UserError, "trust prompt"):
+            self.launch()
+        self.assertLess(time.monotonic() - begun, 20)
+        self.assertEqual(ledger.get(NAME)["state"], "failed")
 
     def test_the_cli_warns_about_local_only_resources(self):
         args = mock.Mock(json=False)

@@ -13,12 +13,18 @@ as they read any report. A commit after the report means the worker is working a
 Messages go through Claude Code's documented follow-up, `claude -p "<text>" --cloud <session>`. Claude Code documents no command to
 stop or archive a cloud session, so a retire records the worker retired and says where to archive it by hand.
 """
+import fcntl
 import json
 import os
+import pty
 import re
+import select
 import shlex
+import signal
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 
 from athena.cli import UserError
@@ -33,6 +39,8 @@ WARNING = ("a cloud worker runs on Anthropic's machines, not this Mac: it can't 
            "secrets or tools that are only installed here, and athena's report gate doesn't run there")
 _URL = re.compile(r"https://claude\.ai/code/[\w./-]*?((?:session|cse)_[A-Za-z0-9_-]+)")
 _ID = re.compile(r"\b((?:session|cse)_[A-Za-z0-9_-]{6,})\b")
+_ESCAPES = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]")
+_TRUST = re.compile(r"one you trust|trust this folder", re.I)
 _looked = {}  # a worker's name -> when its branch was last fetched
 
 
@@ -100,11 +108,59 @@ def push_branch(repo, branch, start=None) -> str:
     return sha
 
 
+def _plain(raw: bytes) -> str:
+    return _ESCAPES.sub("", raw.decode(errors="replace")).replace("\r", "")
+
+
+def _on_terminal(argv, cwd, timeout):
+    """(exit code or None, what it printed, why it was cut short or None) of `argv` on a pseudo-terminal of its own: `claude
+    --cloud` refuses to make a session without one. Wide, so its link is never wrapped. A trust prompt ends it at once: only the
+    human answers one."""
+    master, child = pty.openpty()
+    fcntl.ioctl(child, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=child, stdout=child, stderr=child, start_new_session=True)
+    finally:
+        os.close(child)
+    raw, why, deadline = b"", None, time.monotonic() + timeout
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                why = "timeout"
+                break
+            ready, _, _ = select.select([master], [], [], min(left, 0.5))
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:  # EIO: every writer closed it
+                chunk = b""
+            if not chunk:
+                break
+            raw += chunk
+            if _TRUST.search(_plain(raw)):
+                why = "trust"
+                break
+    finally:
+        if why:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        proc.wait()
+        os.close(master)
+    return proc.returncode, _plain(raw).strip(), why
+
+
 def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT) -> dict:
     """`claude --cloud "<task>"`, run in a throwaway worktree on the branch, which is removed whatever happens. A local branch of
     that name is used if there is one (it must match origin's), else one is made tracking origin's."""
     place = tempfile.mkdtemp(prefix="athena-cloud-")
     os.rmdir(place)  # git makes the folder
+    made = False
     try:
         if gitops.ok(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"):
             local, remote = gitops.git(repo, "rev-parse", f"refs/heads/{branch}"), gitops.git(repo, "rev-parse", f"refs/remotes/origin/{branch}")
@@ -114,13 +170,22 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT) -> dict:
             gitops.git(repo, "worktree", "add", "--quiet", place, branch)
         else:
             gitops.git(repo, "worktree", "add", "--quiet", "--track", "-b", branch, place, f"origin/{branch}")
+            made = True
+        trust = caps.get("trust")
+        if trust:  # keyed by the main checkout, which the throwaway one follows; if it can't be written, the prompt below says so
+            try:
+                trust.ensure(repo)
+            except trust.TrustError:
+                pass
         try:
-            proc = subprocess.run([*_claude(), "--cloud", text], cwd=place, capture_output=True, text=True, timeout=timeout,
-                                  stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            raise CloudError(f"`claude --cloud` did not return in {timeout}s; a session may have started: look at claude.ai/code")
+            code, said, why = _on_terminal([*_claude(), "--cloud", text], place, timeout)
         except OSError as exc:
             raise CloudError(f"`claude --cloud` did not run: {exc}")
+        if why == "timeout":
+            raise CloudError(f"`claude --cloud` did not return in {timeout}s; a session may have started: look at claude.ai/code")
+        if why == "trust":
+            raise CloudError(f"`claude --cloud` stopped at Claude's folder trust prompt for {repo}: start claude there once and "
+                             "accept it, then launch again")
     finally:
         if os.path.isdir(place):
             try:
@@ -129,11 +194,12 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT) -> dict:
                 pass
         try:
             gitops.prune(repo)
+            if made:  # the local branch was only the folder's; origin's is the worker's
+                gitops.git(repo, "branch", "--quiet", "-D", branch)
         except gitops.GitError:
             pass
-    said = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-    if proc.returncode:
-        raise CloudError(f"`claude --cloud` exited {proc.returncode}: {said[-400:] or 'no output'}")
+    if code:
+        raise CloudError(f"`claude --cloud` exited {code}: {said[-400:] or 'no output'}")
     if re.search(r"Branch \S+ is not on GitHub", said):
         raise CloudError(f"`claude --cloud` said {branch} is not on GitHub, so its session started from the default branch "
                          f"instead: archive it at claude.ai/code. ({said[-300:]})")
