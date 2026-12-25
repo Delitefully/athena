@@ -425,6 +425,7 @@ class Stop(Case):
             self.until(lambda: all(self.stopped(children)), "the children are stopped", 2)
             self.assertFalse(any(self.stopped(apps + unread)))
             self.assertLessEqual({p.unique for p in apps + unread}, {p.unique for p in guard.orphans()}, "they are only ever reported")
+            self.assertEqual({name: {p.unique for p in mine} for name, mine in guard.unprotected().items()}, {"w1": {p.unique for p in unread}})
             self.assertEqual(runaway.decide("w1", signal.SIGKILL), (3, 0, 0))
         self.assertTrue(all(map(procs.same, apps + unread)))
 
@@ -615,6 +616,194 @@ class Stop(Case):
         guard.terminate()
         guard.communicate()
         self.assertEqual(store.read_dict(store.path("run", "ended.json"))["boot"], procs.boot())
+
+
+class Table(Case):
+    """Guard 2 on a made-up process table: nothing here is started or signalled. w1's Claude is pid 100, and five of its own run."""
+    CLAUDE = 100
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(rex={"runaway_processes": 3, "runaway_memory": 0})
+        self.table, self.words, self.group, self.sent = {}, {}, {}, []
+        self.add(self.CLAUDE, 1, ["claude", "--name", "w1"], {"ATHENA_WORKER": "w1", "REX_BLOCK": "b1"}, "claude")
+        for pid in range(101, 106):
+            self.add(pid, self.CLAUDE)
+        store.ensure("run")
+        agents.pid_file("w1").write_text(str(self.CLAUDE))
+        for name, fake in (("pids", lambda: list(self.table)), ("look", self.table.get), ("arguments", lambda pid: self.words.get(pid, ([], {}))),
+                           ("coalition", lambda pid: self.group.get(pid, 0)), ("footprint", lambda pid: 1 << 20), ("memory", lambda: (80, 48 << 30)),
+                           ("same", lambda p: self.table.get(p.pid) if self.table.get(p.pid) and self.table[p.pid].unique == p.unique else None)):
+            self.patch(procs, name, fake)
+        self.patch(runaway.sandbox, "kill", self.kill)
+        self.patch(runaway, "_say", lambda text: None)
+
+    def patch(self, *args):
+        patched = mock.patch.object(*args)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def add(self, pid, parent, words=(), env=None, name="copy"):
+        self.table[pid] = procs.Proc(pid, parent, pid * 10, parent * 10, False, False, name)
+        self.words[pid], self.group[pid] = (list(words), env or {}), 7
+
+    def kill(self, pid, sig):
+        self.sent.append((pid, sig))
+        if sig == signal.SIGKILL:
+            del self.table[pid]
+        else:
+            self.table[pid] = self.table[pid]._replace(stopped=sig == signal.SIGSTOP)
+        return True
+
+    def stopped(self) -> set:
+        return {pid for pid, proc in self.table.items() if proc.stopped}
+
+    def second_scan(self, guard, do):
+        """`do` as the freeze looks for what was started meanwhile."""
+        real, scans = guard.scan, []
+
+        def scan(now):
+            scans.append(now)
+            if len(scans) == 2:
+                do()
+            real(now)
+        return mock.patch.object(guard, "scan", scan)
+
+    def whole(self, guard):
+        """All five are on record, HQ is told, doctor sees it, and a release lets every one go on."""
+        self.assertEqual(self.stopped(), {101, 102, 103, 104, 105})
+        guard.step()
+        self.assertEqual({pid for pid, _ in runaway.load()["frozen"]["w1"]["pids"]}, self.stopped())
+        self.assertEqual([line.worker for line in runaway.tick(caps.CTX, time.time())], ["w1"])
+        self.assertFalse(runaway.checks(caps.CTX)[0].ok)
+        self.assertEqual(runaway.decide("w1", signal.SIGCONT), (5, 0, 0))
+        self.assertEqual(self.stopped(), set())
+
+    def test_any_failure_in_the_middle_of_a_freeze_leaves_all_it_stopped_on_record(self):
+        for wrong in (OSError(23, "Too many open files in system"), RuntimeError("anything"), KeyError("x")):
+            with self.subTest(wrong=wrong):
+                def fail():
+                    raise wrong
+                guard = runaway.Guard()
+                with self.second_scan(guard, fail):
+                    self.assertEqual([(name, row["count"]) for name, row in guard.step()], [("w1", 5)])
+                self.whole(guard)
+                store.path("runaway.json").unlink()
+
+    def test_one_that_ends_the_guard_in_the_middle_of_a_freeze_leaves_it_on_record_too(self):
+        def end():
+            raise SystemExit(0)
+        guard = runaway.Guard()
+        with self.second_scan(guard, end), self.assertRaises(SystemExit):
+            guard.step()
+        self.assertEqual(runaway.load()["frozen"]["w1"]["count"], 5)
+
+    def test_with_no_file_handle_left_it_still_freezes_and_records_once_it_can(self):
+        """From the middle of the freeze on nothing can be opened or listed: not the run folder, a pid file, the lock or the record."""
+        none = OSError(23, "Too many open files in system")
+        real_open, real_glob, full = open, Path.glob, []
+
+        def no_open(*args, **kwargs):
+            if full:
+                raise none
+            return real_open(*args, **kwargs)
+
+        def no_glob(path, pattern):
+            if full:
+                raise none
+            return real_glob(path, pattern)
+        guard = runaway.Guard()
+        with mock.patch("builtins.open", no_open), mock.patch.object(Path, "glob", no_glob), mock.patch.object(Path, "read_text", side_effect=none), \
+                mock.patch.object(store.os, "open", side_effect=none), mock.patch.object(runaway._posixshmem, "shm_open", side_effect=none):
+            with mock.patch.object(agents, "read_pid", lambda name: None if full else self.CLAUDE), self.second_scan(guard, lambda: full.append(1)):
+                with mock.patch.object(runaway, "load", side_effect=lambda: (_ for _ in ()).throw(none) if full else {}):
+                    self.assertEqual([name for name, _ in guard.step()], ["w1"])
+                    self.add(106, self.CLAUDE)  # a look with nothing to open still sees and still leaves the Claude alone
+                    self.assertEqual(guard.step(), [])
+        self.assertFalse(self.table[self.CLAUDE].stopped)
+        self.whole(guard)
+
+    def test_a_record_that_cannot_be_read_is_not_taken_for_an_empty_one(self):
+        store.write_json(store.path("runaway.json"), {"frozen": {"w9": {"boot": "x", "pids": [], "count": 1, "bytes": 0}}})
+        real = open
+
+        def unreadable(path, mode="r", *args, **kwargs):
+            if str(path).endswith("runaway.json") and "r" in mode:
+                raise OSError(23, "Too many open files in system")
+            return real(path, mode, *args, **kwargs)
+        guard = runaway.Guard()
+        with mock.patch("builtins.open", unreadable):
+            guard.step()
+        self.assertEqual(self.stopped(), {101, 102, 103, 104, 105})
+        guard.write()
+        self.assertEqual(set(runaway.load()["frozen"]), {"w1", "w9"})
+
+    def test_a_worker_whose_pid_file_goes_in_the_middle_of_a_freeze_keeps_its_claude(self):
+        """A retire takes the file away; a relaunch writes another pid in it."""
+        for change in (agents.pid_file("w1").unlink, lambda: agents.pid_file("w1").write_text("999")):
+            guard = runaway.Guard()
+            agents.pid_file("w1").write_text(str(self.CLAUDE))
+            with self.second_scan(guard, change):
+                self.assertEqual([(name, row["count"]) for name, row in guard.step()], [("w1", 5)])
+            guard.step()
+            self.assertNotIn(self.CLAUDE, [pid for pid, _ in self.sent])
+            self.assertNotIn(self.CLAUDE, [pid for pid, _ in runaway.load()["frozen"]["w1"]["pids"]])
+            runaway.decide("w1", signal.SIGCONT)
+            store.path("runaway.json").unlink()
+            self.sent.clear()
+
+    def test_a_guard_that_starts_after_a_relaunch_leaves_the_earlier_claude_alone_and_no_kill_ends_one(self):
+        """The new Claude in the same pane is the one on file. The old one, still there, carries the same name and pane."""
+        self.add(200, 1, ["claude", "--name", "w1"], {"ATHENA_WORKER": "w1", "REX_BLOCK": "b1"}, "claude")
+        agents.pid_file("w1").write_text("200")
+        runaway.Guard().step()
+        self.assertEqual(self.stopped(), {101, 102, 103, 104, 105})
+        record = runaway.load()
+        record["frozen"]["w1"]["pids"].append([self.CLAUDE, self.CLAUDE * 10])  # as a guard before this one could have left it
+        runaway.save(record)
+        runaway.decide("w1", signal.SIGKILL)
+        self.assertEqual(set(self.table), {self.CLAUDE, 200})
+        self.assertEqual([sig for pid, sig in self.sent if pid == self.CLAUDE], [signal.SIGCONT])
+
+    def test_when_coalitions_cannot_be_read_it_signals_nothing_and_says_so(self):
+        """Of everything, of the Claude alone, and of what it started alone. Mixed programs count together, as when they can be frozen."""
+        self.table[105] = self.table[105]._replace(name="other")
+        store.write_json(store.path("run", "watch-state.json"), {})
+        for unread in (set(self.table), {self.CLAUDE}, set(self.table) - {self.CLAUDE}):
+            with self.subTest(unread=sorted(unread)), mock.patch.object(procs, "coalition", lambda pid: 0 if pid in unread else 7):
+                guard = runaway.Guard()
+                self.assertEqual(guard.step(), [])
+                self.assertEqual(self.sent, [])
+                lines = runaway.tick(caps.CTX, time.time())
+                self.assertEqual([watch.allow_line(watch.safe(line.text)) for line in lines],
+                                 ["runaway not frozen: 5 copy 0.0 GB - too many processes - no worker proven"])
+                runaway._beat(0, 0, sum(map(len, guard.unprotected().values())))
+                check = runaway.checks(caps.CTX)[0]
+                self.assertFalse(check.ok)
+                self.assertIn("not protecting 5 processes", check.detail)
+                store.path("runaway.json").unlink()
+            guard.scan(time.time())  # macOS says it again
+            self.assertEqual(guard.unprotected(), {})
+            self.assertEqual(len(guard.of("w1")), 5)
+        runaway._beat(0, 0, 0)
+        self.assertTrue(runaway.checks(caps.CTX)[0].ok)
+
+    def test_the_guard_tells_doctor_at_once_when_it_stops_protecting(self):
+        """Not at the next beat, half a minute on."""
+        beats, looks = [], []
+
+        def step(guard):
+            looks.append(1)
+            if len(looks) == 4:
+                raise SystemExit(0)
+            if len(looks) == 2:
+                self.add(106, 105)  # what was proven before stays so: only what is new can be in doubt
+            guard.scan(time.time())
+            return []
+        with mock.patch.object(runaway.Guard, "step", step), mock.patch.object(procs, "coalition", lambda pid: 0 if len(looks) == 2 else 7), \
+                mock.patch.object(runaway, "_beat", lambda since, used, unprotected: beats.append(unprotected)), self.assertRaises(SystemExit):
+            runaway._loop(0.01, None)
+        self.assertEqual(beats, [0, 1, 0])
 
 
 PANIC = ("panic(cpu 1 caller 0x1234): userspace watchdog timeout: no successful checkins from ExampleService in 99 seconds\nservice: other, "
