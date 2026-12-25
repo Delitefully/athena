@@ -39,7 +39,7 @@ class Cloud(Case):
                         # as the real one: a new session needs a terminal, and it draws on it
                         '[ -t 0 ] && [ -t 1 ] || { echo "Error: --cloud requires an interactive terminal." >&2; exit 1; }\n'
                         '[ -n "$CLOUD_TRUST" ] && { echo "Is this a project you created or one you trust?"; sleep 30; }\n'
-                        'printf "\\033[?25l\\033[1mCreated cloud session:\\033[22m Fix the thing\\r\\n"\n'
+                        'printf "\\033[?25l\\033[1mCreated cloud session:\\033[22m %s\\r\\n" "${CLOUD_TITLE:-Fix the thing}"\n'
                         f'printf "View: \\033[4m{URL}?from=cli&m=0\\033[24m\\r\\n"\n')
         fake.chmod(0o755)
         os.environ.update(ATHENA_CLAUDE=str(fake), CLOUD_LOG=str(self.log))
@@ -142,6 +142,10 @@ class Launch(Cloud):
             self.launch()
         self.assertLess(time.monotonic() - begun, 20)
         self.assertEqual(ledger.get(NAME)["state"], "failed")
+
+    def test_a_session_whose_title_speaks_of_trust_is_launched(self):
+        os.environ["CLOUD_TITLE"] = "Check a folder is one you trust"
+        self.assertEqual(self.launch()["session_url"], URL)
 
     def test_the_cli_warns_about_local_only_resources(self):
         args = mock.Mock(json=False)

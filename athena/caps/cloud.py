@@ -115,14 +115,17 @@ def _plain(raw: bytes) -> str:
 def _on_terminal(argv, cwd, timeout):
     """(exit code or None, what it printed, why it was cut short or None) of `argv` on a pseudo-terminal of its own: `claude
     --cloud` refuses to make a session without one. Wide, so its link is never wrapped. A trust prompt ends it at once: only the
-    human answers one."""
+    human answers one, but only before a session is made: its title comes from the task."""
     master, child = pty.openpty()
-    fcntl.ioctl(child, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
     try:
+        fcntl.ioctl(child, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
         proc = subprocess.Popen(argv, cwd=cwd, stdin=child, stdout=child, stderr=child, start_new_session=True)
+    except BaseException:
+        os.close(master)
+        raise
     finally:
         os.close(child)
-    raw, why, deadline = b"", None, time.monotonic() + timeout
+    raw, why, deadline, finished = b"", None, time.monotonic() + timeout, False
     try:
         while True:
             left = deadline - time.monotonic()
@@ -141,17 +144,21 @@ def _on_terminal(argv, cwd, timeout):
             if not chunk:
                 break
             raw += chunk
-            if _TRUST.search(_plain(raw)):
+            seen = _plain(raw)
+            if _TRUST.search(seen) and not ("Created cloud session" in seen or _URL.search(seen)):
                 why = "trust"
                 break
+        finished = True
     finally:
-        if why:
+        if why or not finished:  # cut short, or interrupted: in a session of its own, it never got the Ctrl-C
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-        proc.wait()
-        os.close(master)
+        try:
+            proc.wait()
+        finally:
+            os.close(master)
     return proc.returncode, _plain(raw).strip(), why
 
 
@@ -194,10 +201,13 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT) -> dict:
                 pass
         try:
             gitops.prune(repo)
-            if made:  # the local branch was only the folder's; origin's is the worker's
-                gitops.git(repo, "branch", "--quiet", "-D", branch)
         except gitops.GitError:
             pass
+        if made:  # the local branch was only the folder's; origin's is the worker's
+            try:
+                gitops.git(repo, "branch", "--quiet", "-D", branch)
+            except gitops.GitError:
+                pass
     if code:
         raise CloudError(f"`claude --cloud` exited {code}: {said[-400:] or 'no output'}")
     if re.search(r"Branch \S+ is not on GitHub", said):
