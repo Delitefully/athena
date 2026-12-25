@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A worker can run in the cloud.** `athena spawn --cloud` pushes the branch and starts the worker as a Claude Code cloud
+  session there (`claude --cloud`), with the brief and goal as its task, instead of a worktree and a Rex window. It reports with
+  an empty commit on its branch that the watch reads, `athena send` reaches it through `claude -p --cloud`, and `athena retire`
+  records it retired and leaves the branch; its session is archived by hand. It counts toward the worker cap, not this Mac's
+  budget. Local workers are unchanged. See `docs/commands.md`.
+
 - **A finished worker woken by a message no longer wakes HQ again.** `athena report --unchanged` files its last DONE again as it
   was, so the turn can end, the full report stays, and the watch's line for it is quiet. It is refused when there is no earlier
   DONE or the worktree's HEAD has moved. A DONE with new concerns still wakes HQ. See `docs/commands.md`.

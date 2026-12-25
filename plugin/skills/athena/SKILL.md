@@ -89,6 +89,12 @@ For each ticket the human names (ids, Linear URLs or PR links):
    - **No ultracode:** `athena spawn` refuses `--agent pi --ultracode`; launch ultracode on Claude.
    - **No goal evaluator:** its goal arrives in words, not `/goal`, and the report gate alone holds it: a turn can't end without a filed report. `/goal clear` means nothing to it; restate a goal with `athena amend <w> "<condition>"`.
    - **No subagents, no progress band, no flame figures.** Its self-review is its own read of the diff, so review its PR as you would any.
+   **Cloud workers.** Add `--cloud` only when the human asks for a cloud worker on that ticket; local is the default, and no config changes that. The worker runs as a Claude Code cloud session on the branch, which spawn pushes first: no worktree, no Rex window. Refused with `--agent pi`, `--ultracode`, `--model` or `--effort`, and for a repo whose origin isn't on GitHub. What differs for such a worker:
+   - **Local-only resources:** it can't reach this Mac's files, VPN-only hosts, local secrets or local tools. Don't give it work that needs them, and keep VERIFY to commands that run in a fresh clone.
+   - **Reports:** it has no report gate. It reports with an empty commit on its branch whose message carries its report line (spawn tells it the format); the watch reads it within a minute or so and `athena status <w>` shows it as any report. A DONE without VERIFY passing or without an open PR shows as `idle-unreported`.
+   - **Messaging:** SendMessage doesn't reach it. Use `athena send <w> "<text>"` (or `nudge`); a slash command, `keys` and `screen` are refused. Restate a goal with `athena send`, not `amend`.
+   - **Retire:** `athena retire <w>` records it retired and leaves the branch; the session itself stays on claude.ai/code. Tell the human its link (the retire prints it) so they archive it.
+   - **Capacity:** it counts toward the worker cap, not toward this Mac's budget.
 5. **Write the brief** to `<state>/drafts/<name>.md`:
 
 ```
@@ -130,7 +136,7 @@ athena spawn --repo <path> --branch <gitBranchName> --name <name> --linear <ABC-
 
 With `--no-pr`, write clause (3) as "the work is committed on the branch". `athena spawn` adds the rest itself: the brief's path, that the report filed with `athena report` is the report and meets the goal whatever its status (so a BLOCKED report with a question ends the turn instead of looping), that merging, approvals, undrafting and checks the worker cannot fix are out of scope, and that SendMessage is tried once. Never add a SendMessage requirement, an outcome after DONE or a typed ATHENA-REPORT line to the condition: `athena brief check --goal` refuses all three. Each worker also runs a report hook: a turn cannot end without a report filed during it, nor DONE without VERIFY passing at its HEAD, so a worker that stops early comes back to you as a report, not silence. A worker files its report with `athena report` (docs/commands.md), never in the chat, and ends with a short plain summary: read the report in `athena status <w>`.
 
-With `--ultracode`, the spawn output and the ledger carry `ultracode: true` (and `workflow_size`), and `athena status` marks the worker `UC` (`UC:<size>`). With `--agent pi`, the ledger carries `agent: pi`, and `athena status`, the board and the dashboard mark it `[pi]`. Spawn says the goal in words for it and drops the SendMessage clause; keep the condition the same otherwise.
+With `--ultracode`, the spawn output and the ledger carry `ultracode: true` (and `workflow_size`), and `athena status` marks the worker `UC` (`UC:<size>`). With `--agent pi`, the ledger carries `agent: pi`, and `athena status`, the board and the dashboard mark it `[pi]`. With `--cloud`, the ledger carries `cloud: true` and the session's link, `athena status`, the board and the dashboard mark it `[cloud]`, and the launch prints the link and a warning about local-only resources. Spawn says the goal in words for it and drops the SendMessage clause; keep the condition the same otherwise.
 
 `athena spawn` refuses when the main checkout is not clean and on main, or when 16 workers are live. Report the refusal and the fix; for a dirty main checkout, propose a cleanup and wait for the human to confirm (decision D11).
 

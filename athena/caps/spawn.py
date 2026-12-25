@@ -235,11 +235,13 @@ def _wait_started(backend, record, timeout):
 def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, linear=None, title=None, model=None,
           effort=None, force=False, setup=True, ultracode=False, workflow_size=None, brief_check=True, gate=True,
           fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude", no_pr=False,
-          start=None) -> dict:
+          start=None, cloud=False) -> dict:
     repo = Path(os.path.expanduser(str(repo))).resolve()
     agent = agent or "claude"
     _check_agent(agent, ultracode)
-    if agent == "claude":  # Pi's own configured default model stands unless one is given
+    if cloud:
+        _check_cloud(agent, ultracode, model, effort, goal, prompt)
+    if agent == "claude" and not cloud:  # Pi's own configured default model stands unless one is given
         model, effort = model or config.get("model"), effort or config.get("effort")
     if not store.valid_name(name) or name in RESERVED:
         raise SpawnError(f"invalid worker name {name!r}: lowercase letters, digits, - and _ (max 32), not reserved")
@@ -275,9 +277,9 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
             raise SpawnError("the brief or goal would keep the goal evaluator saying not met:\n"
                              + "\n".join(f"- {p}" for p in found) + "\n(--skip-brief-check overrides)")
         skipped = found or None
-    if goal and brief_path:
+    if goal and brief_path and not cloud:
         goal_for(agent, goal, store.path("briefs", f"{name}.md"), no_pr)  # the path it is sent with: a launch never stops at its length
-    held = budget.over(3 if ultracode else 1)
+    held = [] if cloud else budget.over(3 if ultracode else 1)  # a cloud worker runs on Anthropic's machines, not this Mac
     if held and not force_budget:
         raise SpawnError("this Mac has no room for another worker: " + "; ".join(held) + " (--force-budget goes past it)")
     try:
@@ -290,6 +292,8 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         raise SpawnError(f"--start is for a new branch, and {branch} is there already, here or on origin")
     if start and not gitops.ok(repo, "rev-parse", "--verify", "--quiet", f"{start}^{{commit}}"):
         raise SpawnError(f"--start {start}: no such commit in {repo}")
+    if cloud:
+        return _spawn_cloud(name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped)
     path = config.path("worktree_root") / repo.name / gitops.slug(branch)
     if path.exists():
         raise SpawnError(f"{path} already exists; retire the old worker first")
@@ -386,6 +390,60 @@ def _start_claude(backend, name, label, path, brief, gate, ultracode, workflow_s
     record.update(space=place.space, window=place.window, block=place.block)
     ledger.append("update", name, space=place.space, window=place.window, block=place.block, claude_args=record["claude_args"],
                   setup_log=record.get("setup_log"))
+
+
+def _check_cloud(agent, ultracode, model, effort, goal, prompt):
+    """What a cloud session can't take. `claude --cloud` documents no model, effort or settings, so none is passed silently."""
+    if agent != "claude":
+        raise SpawnError("--cloud runs Claude Code on the web, so it can't take --agent pi")
+    if ultracode:
+        raise SpawnError("--cloud can't take --ultracode: a cloud session takes no settings file from athena")
+    if model or effort:
+        raise SpawnError("--cloud can't take --model or --effort: `claude --cloud` has no documented way to set them, so the "
+                         "session runs on its own defaults")
+    if not (goal or prompt):
+        raise SpawnError("--cloud needs --goal (with --brief) or --prompt: a cloud session starts with its task")
+
+
+def _spawn_cloud(name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped) -> dict:
+    """The branch pushed, then `claude --cloud` with the brief and goal as its task. Nothing local stays: no worktree, no window.
+    It counts toward the worker cap, as any live worker does, and not toward this Mac's budget."""
+    cloud = caps.get("cloud")
+    if not cloud:
+        raise SpawnError("the cloud capability is off (rex.caps), so no cloud worker can be launched")
+    slug = gitops.github_slug(repo)
+    if not slug:
+        raise SpawnError(f"--cloud needs {repo.name}'s origin on GitHub: a cloud session clones it from there")
+    brief_text = with_preferences(Path(os.path.expanduser(str(brief_path))).read_text()) if brief_path else ""
+    base = gitops.default_branch(repo)
+    text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr)
+    record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title, "model": None, "effort": None,
+              "backend": None, "label": label_for(name, title, linear, branch), "cloud": True}
+    if no_pr:
+        record["no_pr"] = True
+    if skipped:
+        record["brief_check_skipped"] = skipped
+    with store.locked("locks/spawn.lock"):
+        _check_capacity(name, force)
+        ledger.append("spawn", name, **record)
+    try:
+        if brief_path:
+            store.write_text(store.ensure("briefs") / f"{name}.md", brief_text)
+        record["start"] = cloud.push_branch(repo, branch, start)
+        old = store.path("workers", f"{name}.json")
+        if old.exists():
+            os.replace(old, old.with_name(f"{name}.json.prev"))
+        made = cloud.launch(repo, branch, text)
+    except (cloud.CloudError, gitops.GitError, OSError) as exc:
+        ledger.append("failed", name, reason=str(exc), cleaned=True)
+        raise SpawnError(f"launch of {name} failed: {exc}")
+    record.update(session_url=made["session_url"], cloud_session=made["cloud_session"], prompt="sent")
+    ledger.append("update", name, session_url=made["session_url"], cloud_session=made["cloud_session"], start=record["start"],
+                  prompt="sent", **({} if made["session_url"] else {"cloud_said": made["said"]}))
+    cloud.started(name, made["session_url"])
+    bus.emit("worker.spawned", name=name)
+    return {"name": name, **record, "pending": False, "warning": cloud.WARNING,
+            **({} if made["session_url"] else {"said": made["said"]})}
 
 
 def _deliver(backend, record, text) -> str:
@@ -485,7 +543,9 @@ def amend(ctx, name, condition=None, no_pr=False) -> dict:
     worker = ledger.get(name)
     if not worker or worker.get("state") != "live":
         raise SpawnError(f"no live worker named {name}")
-    if not ledger.managed(worker):
+    if worker.get("cloud") and condition:
+        raise SpawnError(f"{name} is a cloud worker: its goal was its first message. Restate it with athena send {name} \"<text>\"")
+    if not ledger.managed(worker) and not worker.get("cloud"):
         raise SpawnError(f"{name} is not on this backend; it belongs to the old athena")
     if no_pr and os.environ.get("ATHENA_WORKER") == name:
         raise SpawnError("whether your work needs a PR is the chief of staff's to say: file BLOCKED and ask")
@@ -538,6 +598,8 @@ def _configure(p):
     p.add_argument("--no-gate", action="store_true", help="no report gate for this worker")
     p.add_argument("--no-pr", action="store_true", help="this work ends without a PR: its DONE needs none")
     p.add_argument("--timeout", type=float, default=120.0)
+    p.add_argument("--cloud", action="store_true",
+                   help="run it as a Claude Code cloud session on the branch, pushed first, instead of a local worktree and window")
     p.add_argument("--json", action="store_true")
 
 
@@ -559,7 +621,9 @@ def _run(args):
     out = spawn(caps.CTX, args.repo, args.branch, args.name, args.brief, args.goal, args.prompt, args.linear, args.title,
                 args.model, args.effort, args.force, not args.no_setup, args.ultracode, args.workflow_size,
                 not args.skip_brief_check, not args.no_gate, not args.no_fetch, args.timeout,
-                force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start)
+                force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start, cloud=args.cloud)
+    if out.get("cloud"):
+        return _say_cloud(args, out)
     _say_trust(out)
     if args.json:
         print(json.dumps(out, indent=1))
@@ -573,6 +637,20 @@ def _run(args):
     if out.get("worktree_made") and not args.json:
         print(f"its worktree: {out['worktree_made']}")
     return 3 if out.get("pending") else 0
+
+
+def _say_cloud(args, out):
+    print(f"warning: {out['warning']}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(out, indent=1))
+        return 0
+    if out.get("session_url"):
+        print(f"{args.name} is running as a cloud session on {out['branch']}: {out['session_url']}")
+    else:
+        print(f"{args.name} was launched as a cloud session on {out['branch']}, but `claude --cloud` printed no session link, so "
+              f"`athena send` can't reach it. Find it at claude.ai/code. It said: {out.get('said') or 'nothing'}")
+    print(f"its report arrives as a commit on {out['branch']}; athena status {args.name} shows it")
+    return 0
 
 
 def _resume_cfg(p):

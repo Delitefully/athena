@@ -22,6 +22,7 @@ def render(rows, tails, width=100) -> str:
     for r in rows:
         report = (r.get("report") or {}).get("status") or ""
         agent = f"[{r['agent']}] " if r.get("agent", "claude") != "claude" else ""  # a Claude row reads as it always did
+        agent += "[cloud] " if r.get("cloud") else ""
         out.append(f"{MARKS.get(r['state'], ' ')} {r['name']:<16} {state_words(r):<15} {report:<20} {agent}{r.get('title') or r.get('branch') or ''}"[:width])
         for line in tails.get(r["name"], []):
             out.append(f"    {line}"[:width])

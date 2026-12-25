@@ -6,10 +6,19 @@ from athena.kernel.backend import BackendError
 SUMMARY = "type a message or slash command into a worker, safely"
 
 
-def record_of(name) -> dict:
+def _cloud():
+    return caps.get("cloud")
+
+
+def record_of(name, action=None) -> dict:
+    """A live worker on this backend. A cloud worker passes only where `action` is None (a message); else it is refused, saying so."""
     worker = ledger.get(name)
     if not worker or worker.get("state") != "live":
         raise UserError(f"no live worker named {name}")
+    if worker.get("cloud"):
+        if action and _cloud():
+            raise _cloud().refused(action, name)
+        return {**worker, "name": name}
     if not ledger.managed(worker):
         raise UserError(f"{name} is not on this backend; it belongs to the old athena")
     return {**worker, "name": name}
@@ -27,6 +36,12 @@ def broadcast(backend, text) -> dict:
     """One outcome per worker. Each is typed with the same care as a send, so someone's typing or a blocked worker refuses for itself."""
     out = {}
     for worker in ledger.live():
+        if worker.get("cloud") and _cloud():
+            try:
+                out[worker["name"]] = _cloud().send(worker, text)
+            except _cloud().CloudError as exc:
+                out[worker["name"]] = f"not sent: {exc}"
+            continue
         if not ledger.managed(worker):
             out[worker["name"]] = "on the old athena: not reached"
             continue
@@ -48,13 +63,27 @@ def _run(args):
         return 0 if all(o == "sent" for o in outcomes.values()) else 3
     if args.text is None:
         raise UserError("athena send <worker> <text>, or send --all <text>")
+    record = record_of(args.name)
+    if record.get("cloud"):
+        return _send_cloud(record, args.text, args.no_submit)
     try:
-        agents.send(caps.CTX.backend, record_of(args.name), args.text, submit=not args.no_submit,
+        agents.send(caps.CTX.backend, record, args.text, submit=not args.no_submit,
                     wait_box=args.wait_box)
     except agents.Refused as exc:
         print(f"refused: {exc}")
         return 3
     print("sent")
+    return 0
+
+
+def _send_cloud(record, text, no_submit=False):
+    """Through Claude Code's own follow-up for cloud sessions. There is no input box to type into and leave unsent."""
+    cloud = _cloud()
+    if not cloud:
+        raise UserError(f"{record['name']} is a cloud worker and the cloud capability is off, so it can't be reached")
+    if no_submit:
+        raise UserError(f"{record['name']} is a cloud worker: a message to it is sent whole, so --no-submit can't apply")
+    print(cloud.send(record, text))
     return 0
 
 
@@ -64,7 +93,7 @@ def _keys_cfg(p):
 
 
 def _keys(args):
-    caps.CTX.backend.press(agents.place_of(record_of(args.name)), *args.keys)
+    caps.CTX.backend.press(agents.place_of(record_of(args.name, "athena keys")), *args.keys)
     return 0
 
 
@@ -73,7 +102,7 @@ def _screen_cfg(p):
 
 
 def _screen(args):
-    print(caps.CTX.backend.screen(agents.place_of(record_of(args.name))), end="")
+    print(caps.CTX.backend.screen(agents.place_of(record_of(args.name, "athena screen"))), end="")
     return 0
 
 
@@ -92,6 +121,10 @@ def _nudge(args):
         raise UserError(f"{args.name} has not received its goal yet and may be at a startup prompt; the human answers that in its "
                         f"Rex session, then: athena resume {args.name}")
     text = " ".join(args.text)
+    if record.get("cloud"):
+        if text.startswith("/"):
+            raise UserError(f"{args.name} is a cloud worker: a slash command can't be typed into its session from here")
+        return _send_cloud(record, text)
     try:
         agents.send(caps.CTX.backend, record, text)
     except agents.Refused as exc:
