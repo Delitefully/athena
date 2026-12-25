@@ -11,11 +11,13 @@ ready. `athena revive` is the dry run: what a restart would bring back now, and 
 import argparse
 import datetime
 import json
+import os
 import re
 import shlex
 import time
 from collections import namedtuple
 
+from athena.cli import UserError
 from athena.kernel import agents, caps, inbox, ledger, store
 from athena.kernel.backend import BackendError
 
@@ -30,6 +32,8 @@ SETTLE_LIMIT = 120   # seconds after Rex starts in which a pane in doubt (plan.D
 FOLLOW_LIMIT = 600   # seconds a revived pane has to show its Claude, and to take its prompt
 PACE_LIMIT = 60      # seconds the queue waits for a relaunched Claude to come up before the next pane is typed anyway
 REVIVE_SETTLE = 2.0  # seconds a tick waits for a revived HQ's SessionStart to write its inbox down: a tick, so not hq.SETTLE
+RELEASED = ("The Mac crashed while a command of yours was running, so athena held you until HQ had looked. HQ has let you go on. Before you run "
+            "that command again, read what HQ says of it, and give it an end of its own; then carry on where you left off.")
 CONTINUE = "Rex restarted while you were mid-turn, and athena brought you back on this conversation: carry on where you left off."
 
 Instance = namedtuple("Instance", "id started_at")
@@ -306,6 +310,9 @@ def step(ctx, now) -> list:
             return []
         if handled.instance == instance.id:
             return _follow_all(ctx, handled, now) + _advance(ctx, handled, now)
+        crash = ctx.cap("crash")
+        if crash:
+            crash.settle(ctx, now)  # Rex may have restarted because the Mac went down: first who is held for it, then who comes back
         made = decisions(ctx)
         if _settling(made, instance, now):
             return []
@@ -316,6 +323,34 @@ def step(ctx, now) -> list:
 
 def tick(ctx, now):
     return step(ctx, now)
+
+
+def release(ctx, name, now) -> str:
+    """HQ's word on a worker held after a crash: it comes back at the watch's next look, as the others did, told what happened. What
+    became of it, in words."""
+    crash = ctx.cap("crash")
+    if not crash or name not in crash.held():
+        raise UserError(f"{name} is not held" + (f"; held: {', '.join(sorted(crash.held()))}" if crash and crash.held() else ""))
+    if os.environ.get("ATHENA_WORKER") == name:
+        raise UserError("a worker held after a crash is HQ's to release, not its own")
+    with store.locked(LOCK):
+        handled = load()
+        outcome = next((o for o in handled.panes if o.name == name and o.reason is Reason.HELD), None)
+        if outcome is None:
+            crash.let_go({name})  # its Rex restart is still to be handled, or was handled without it: the tick decides as for any other
+            return f"{name} is no longer held; revive brings it back with the next Rex restart it handles (athena revive)"
+        look = plan.Look(ctx, REX)
+        look.held.pop(name, None)
+        pane = next((p for p in plan.panes(ctx, look) if p.name == name), None)
+        made = plan.decide(pane, look, [name]) if pane else plan.Decision(name, Kind.WORKER, Reason.NOT_LIVE)
+        if made.reason in plan.DOUBT:  # it may be one to bring back in a moment, so it stays held until somebody can say
+            raise UserError(f"{name} stays held for now: {made.reason.words}. Run it again in a moment")
+        crash.let_go({name})
+        outcome.reason, outcome.detail, outcome.since = made.reason, made.detail if made.reason else "", now
+        if made.reason is None:
+            outcome.state, outcome.session, outcome.prompt = State.QUEUED, made.session, RELEASED
+        save(handled)
+    return f"{name} comes back at the watch's next look" if made.reason is None else f"{name} is no longer held, and is not brought back: {made.reason.words} {made.detail}".rstrip()
 
 
 def start(ctx):
@@ -394,9 +429,13 @@ def describe(out) -> list:
 
 def _configure(p: argparse.ArgumentParser):
     p.add_argument("--json", action="store_true")
+    p.add_argument("--release", metavar="WORKER", help="bring back a worker held since the Mac crashed under a command of its own")
 
 
 def _run(args):
+    if args.release:
+        print(release(caps.CTX, args.release, time.time()))
+        return 0
     out = dry_run(caps.CTX)
     print(json.dumps(out, indent=1) if args.json else "\n".join(describe(out)))
     return 0

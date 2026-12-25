@@ -15,7 +15,7 @@ from athena.kernel import config
 
 Proc = namedtuple("Proc", "pid ppid unique parent_unique stopped zombie name")
 
-_LISTPIDS_RUID, _SHORT_INFO, _UNIQUE_INFO, _RUSAGE_V2 = 5, 13, 17, 2  # sys/proc_info.h, sys/resource.h
+_LISTPIDS_RUID, _SHORT_INFO, _UNIQUE_INFO, _COALITION_INFO, _RUSAGE_V2 = 5, 13, 17, 20, 2  # sys/proc_info.h, sys/resource.h
 _SSTOP, _SZOMB = 4, 5
 _KERN, _KERN_PROCARGS2 = 1, 49
 _libproc = _libc = None
@@ -59,6 +59,14 @@ def same(proc):
     return now if now is not None and now.unique == proc.unique else None
 
 
+def coalition(pid) -> int:
+    """The group launchd started a process in, which all it starts stays in, detached and re-exec'd too. An app opened with `open` gets one
+    of its own, though it carries the environment of whoever opened it. 0 when unread."""
+    libproc, _ = _kernel()
+    info = (ctypes.c_uint64 * 5)()
+    return info[0] if libproc.proc_pidinfo(pid, _COALITION_INFO, 0, info, 40) == 40 else 0
+
+
 def footprint(pid) -> int:
     """The memory a process is charged for, in bytes, compressed and swapped included, as Activity Monitor's column. 0 unread."""
     libproc, _ = _kernel()
@@ -82,10 +90,10 @@ def arguments(pid) -> tuple:
 
 
 def sysctl(name):
-    """A number the kernel keeps, or None."""
+    """A number the kernel keeps, or None. Of a time, its seconds."""
     _, libc = _kernel()
-    value, size = ctypes.c_uint64(0), ctypes.c_size_t(8)
-    return None if libc.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)) else value.value
+    value, size = (ctypes.c_uint64 * 2)(), ctypes.c_size_t(16)
+    return None if libc.sysctlbyname(name.encode(), value, ctypes.byref(size), None, ctypes.c_size_t(0)) else value[0]
 
 
 def boot() -> str:

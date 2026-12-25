@@ -136,7 +136,9 @@ def _runs_on(ticket) -> bool:
 
 
 def _tickets() -> list:
-    """The living, in the order they came; a dead one's ticket goes. Under GATE."""
+    """The living, in the order they came; a dead one's ticket goes, or, when it ran as the Mac went down, is put aside for the crash
+    report (caps/crash.py). Under GATE."""
+    up_since = procs.sysctl("kern.boottime") or 0
     out = []
     for path in sorted(store.path("run", "heavy").glob("*.json")):
         ticket = {**store.read_dict(path), "seq": int(path.stem)}
@@ -146,7 +148,10 @@ def _tickets() -> list:
             out.append({**ticket, "alone": True, "first": False})  # FIRST went with its `athena heavy`
         else:
             with contextlib.suppress(OSError):
-                path.unlink()
+                if isinstance(ticket.get("started"), (int, float)) and ticket["started"] < up_since:
+                    os.replace(path, store.ensure("run", "heavy-before") / path.name)
+                else:
+                    path.unlink()
     return out
 
 

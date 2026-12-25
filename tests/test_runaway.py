@@ -2,18 +2,23 @@
 a crash. The programs that multiply here are tests/fixtures/rehearsal.py, which ends by itself at 40 copies and 10 seconds."""
 import json
 import os
+import plistlib
 import resource
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 from unittest import mock
 
 from harness import BIN, ROOT, Case
+from test_revive import NOW, ReviveCase
 
-from athena.caps import runaway, watch
+from athena.caps import crash, heavy, memory, runaway, watch
 from athena.cli import UserError
-from athena.kernel import agents, caps, config, procs, store
+from athena.kernel import agents, caps, config, ledger, procs, store
 
 REHEARSAL = ROOT / "tests" / "fixtures" / "rehearsal.py"
 CAP = 40
@@ -72,6 +77,9 @@ class ProcessLimit(Case):
         run = Rehearsal(self)
         self.heavy(run.argv(0.05), 12)
         self.assertTrue(run.lines("refused"), "every copy could start another")
+        if os.environ.get("REHEARSAL_SAY"):
+            took = run.lines("refused")[0][1] - run.lines("copies")[0][1]
+            print(f"\nguard 1 alone: refused {took:.1f} s after the first copy began, {len(run.lines('copies'))} copies at most", file=sys.stderr)
         self.assertLess(len(run.lines("copies")), CAP)
 
     def test_a_detached_grandchild_cannot_get_past_the_limit(self):
@@ -273,7 +281,7 @@ class Stop(Case):
         row = self.frozen()["w1"]
         self.assertEqual(row["count"], len(copies))
         self.assertGreater(row["bytes"], 0)
-        lines = runaway.tick(caps.CTX, time.time())
+        lines = [line for line in runaway.tick(caps.CTX, time.time()) if line.worker]  # at so low a limit, a Mac's own orphans may be said too
         self.assertEqual([(line.kind, line.worker) for line in lines], [("wake", "w1")])
         self.assertRegex(watch.allow_line(watch.safe(lines[0].text)) or "", r"^w1 runaway frozen: \d+ processes mostly Python \d+\.\d GB - too many processes$")
         self.assertEqual(runaway.tick(caps.CTX, time.time()), [], "told once")
@@ -302,7 +310,171 @@ class Stop(Case):
 
     def test_a_worker_cannot_release_its_own(self):
         with mock.patch.dict(os.environ, {"ATHENA_WORKER": "w1"}), self.assertRaisesRegex(UserError, "HQ's"):
-            runaway._decide("w1", signal.SIGCONT)
+            runaway.decide("w1", signal.SIGCONT)
+
+    def full_disk(self):
+        """Every write athena makes in the state dir fails, whoever makes it."""
+        real = open
+
+        def none_left(path, mode="r", *args, **kwargs):
+            if set(mode) & set("wa+") and str(path).startswith(str(self.state)):
+                raise OSError(28, "No space left on device")
+            return real(path, mode, *args, **kwargs)
+        return mock.patch("builtins.open", none_left)
+
+    def test_on_a_full_disk_a_freeze_is_said_seen_and_let_go(self):
+        for sig, after in ((signal.SIGCONT, "they go on"), (signal.SIGKILL, "they are killed")):
+            self.limit(2)
+            claude = self.claude()
+            found = self.detached(4, {"ATHENA_WORKER": "w1", "REX_BLOCK": self.BLOCK})
+            guard = runaway.Guard()
+            with self.full_disk():
+                self.assertEqual([name for name, _ in guard.step()], ["w1"])
+                self.until(lambda: all(self.stopped(found)), "they are stopped", 2)
+                self.assertFalse(store.path("runaway.json").exists())
+                self.assertEqual([line.worker for line in runaway.tick(caps.CTX, time.time()) if line.worker], ["w1"], "HQ is told")
+                self.assertEqual([line.worker for line in runaway.tick(caps.CTX, time.time()) if line.worker], [], "once")
+                self.assertIn("w1 runaway frozen: 4 processes", runaway.checks(caps.CTX)[0].detail)
+                self.assertIn("w1 runaway frozen: 4 processes", self.cli("runaway").stdout, "and another process sees it")
+                self.assertEqual(runaway.decide("w1", sig), (4, 0, 0))
+                self.until(lambda: not any(self.stopped(found)), after, 2)
+                self.assertEqual(runaway.load()["frozen"], {})
+                if sig == signal.SIGCONT:
+                    self.assertEqual(guard.step(), [], "the release holds without the file")
+            for proc in found:
+                if procs.same(proc):
+                    os.kill(proc.pid, signal.SIGKILL)
+            runaway.save({})  # there is room again: back on the disk, and out of the memory
+            self.assertIsNone(runaway._in_memory())
+            self.assertEqual(store.read_dict(store.path("runaway.json")), {})
+            store.path("runaway.json").unlink()
+            claude.kill()  # or the next round's worker has two
+            claude.wait()
+
+    def test_on_a_full_disk_the_guard_still_starts_and_looks(self):
+        """What it does first after a crash is a write too."""
+        looked = []
+
+        def step(guard):
+            looked.append(1)
+            if len(looked) == 3:
+                raise SystemExit(0)
+            return []
+        store.write_json(store.path("crash.json"), {"boot": "the start before", "up": 1})
+        with self.full_disk(), mock.patch.object(runaway.Guard, "step", step), mock.patch.object(runaway.signal, "signal"), \
+                mock.patch.object(runaway.os, "open", side_effect=OSError(28, "No space left on device")), mock.patch("builtins.print"):
+            self.assertEqual(runaway.watch(every=0.01), 0)
+        self.assertEqual(len(looked), 3)
+        self.assertEqual(store.read_dict(store.path("crash.json"))["boot"], "the start before", "still to be judged, once there is room")
+
+    def test_a_freeze_whose_record_fails_for_any_reason_is_recorded_at_the_next_look(self):
+        self.limit(2)
+        self.claude()
+        self.detached(4, {"ATHENA_WORKER": "w1", "REX_BLOCK": self.BLOCK})
+        guard = runaway.Guard()
+        with mock.patch.object(runaway, "_locked", side_effect=OSError(23, "Too many open files in system")), mock.patch("builtins.print"), \
+                mock.patch.object(guard, "unproven"):
+            self.assertEqual([name for name, _ in guard.step()], ["w1"])
+        self.assertEqual(self.frozen(), {})
+        self.assertEqual(guard.step(), [])
+        self.assertEqual(self.frozen()["w1"]["count"], 4)
+
+    def test_children_of_a_dead_unreaped_process_are_still_the_workers(self):
+        """The middle ones never reaped show no coalition, and /usr/bin/perl's environment is hidden: only their parents tell."""
+        self.limit(3)
+        forks = "for (1..5) { if (!fork) { if (!fork) { alarm 20; sleep 20 } sleep 1; exit } } alarm 20; sleep 20"
+        claude = self.claude(then=["/usr/bin/perl", "-e", forks])
+        guard = runaway.Guard()
+
+        def middle_dead():
+            guard.scan(time.time())
+            mine = [p for p in guard.alive if guard.owner[p.unique] == "w1" and p.name.startswith("perl")]
+            return sum(p.zombie for p in mine) == 5 and sum(p.ppid == 1 for p in mine) == 5
+        self.until(lambda: sum(p.zombie and p.name.startswith("perl") for p in map(procs.look, procs.pids()) if p) >= 5, "the middle ones are dead")
+        self.assertTrue(middle_dead(), "seen first when they are dead already")
+        self.assertEqual([(name, row["count"]) for name, row in guard.step()], [("w1", 6)])
+        self.assertIsNone(claude.poll())
+
+    def test_what_an_earlier_claude_left_is_still_the_workers_after_a_relaunch_elsewhere(self):
+        """Under another Rex server the new Claude is in another coalition; the old one's children, and what those start now, are not."""
+        self.limit(2)
+        old = self.claude(then=[sys.executable, "-c", "import subprocess, sys, time\ntime.sleep(2)\nfor _ in range(4): subprocess.Popen(['/bin/sleep', '15'])\ntime.sleep(15)"])
+        guard = runaway.Guard()
+        self.until(lambda: guard.scan(time.time()) or len(guard.of("w1")) == 1, "its child is seen")
+        old.kill()
+        old.wait()
+        new, real = self.claude(), procs.coalition
+        with mock.patch.object(procs, "coalition", lambda pid: 4040 if pid == new.pid else real(pid)):
+            guard.scan(time.time())
+            self.until(lambda: guard.scan(time.time()) or len(guard.of("w1")) == 5, "the old child's own are the worker's")
+            self.assertEqual([name for name, _ in guard.step()], ["w1"])
+
+    def test_an_app_a_worker_opened_is_never_signalled_though_it_carries_the_workers_environment(self):
+        """launchd starts an opened app in a coalition of its own; a detached child stays in the worker's. The sandbox lets no test open a real
+        one, so here a real detached process reads as an app does. scripts/open-app-proof.py opens real ones."""
+        self.limit(2)
+        self.claude()
+        carries = {"ATHENA_WORKER": "w1", "REX_BLOCK": self.BLOCK}
+        apps, children, unread = self.detached(4, carries), self.detached(3, {**carries, "ONE": "1"}), self.detached(5, {**carries, "TWO": "2"})
+        real, elsewhere = procs.coalition, {**{p.pid: 4040 + n for n, p in enumerate(apps)}, **{p.pid: 0 for p in unread}}
+        self.assertNotEqual(real(os.getpid()), 0)
+        self.assertEqual({real(p.pid) for p in children}, {real(os.getpid())}, "a detached, exec'd child keeps its starter's")
+        with mock.patch.object(procs, "coalition", lambda pid: elsewhere.get(pid) or (0 if pid in elsewhere else real(pid))):
+            guard = runaway.Guard()
+            self.assertEqual([(name, row["count"]) for name, row in guard.step()], [("w1", 3)])
+            self.until(lambda: all(self.stopped(children)), "the children are stopped", 2)
+            self.assertFalse(any(self.stopped(apps + unread)))
+            self.assertLessEqual({p.unique for p in apps + unread}, {p.unique for p in guard.orphans()}, "they are only ever reported")
+            self.assertEqual(runaway.decide("w1", signal.SIGKILL), (3, 0, 0))
+        self.assertTrue(all(map(procs.same, apps + unread)))
+
+    def test_a_signal_that_is_refused_keeps_them_on_record(self):
+        self.limit(2)
+        self.claude()
+        self.detached(3, {"ATHENA_WORKER": "w1", "REX_BLOCK": self.BLOCK})
+        runaway.Guard().step()
+        with mock.patch.object(runaway.sandbox, "kill", side_effect=PermissionError(1, "refused")):
+            self.assertEqual(runaway.decide("w1", signal.SIGCONT), (0, 0, 3))
+        self.assertEqual(self.frozen()["w1"]["count"], 3)
+
+    def test_from_inside_a_signal_sandbox_the_guard_is_asked_to_do_it(self):
+        self.limit(2)
+        self.claude()
+        found = self.detached(3, {"ATHENA_WORKER": "w1", "REX_BLOCK": self.BLOCK})
+        guard = runaway.Guard()
+        guard.step()
+        with mock.patch.object(runaway.sandbox, "inside", return_value=True), mock.patch.object(runaway.time, "sleep", side_effect=lambda _: guard.step()):
+            self.assertEqual(runaway.decide("w1", signal.SIGCONT), (3, 0, 0))
+        self.until(lambda: not any(self.stopped(found)), "they go on", 2)
+
+    def test_a_detached_shell_that_multiplies_is_found_by_what_it_starts(self):
+        """macOS shows no environment of /bin/sh, so the shell alone proves nothing."""
+        self.limit(4)
+        self.claude()
+        script = self.tmp / "load.sh"
+        script.write_text(f"for n in 1 2 3 4 5 6; do '{sys.executable}' -c 'import signal, time; signal.alarm(15); time.sleep(15)' {self.tmp} & done\nwait\n")
+        env = {**os.environ, "ATHENA_WORKER": "w1", "REX_BLOCK": self.BLOCK}
+        gone = f"import os\nif not os.fork():\n    os.setsid(); os.execv('/bin/sh', ['/bin/sh', '-c', '/bin/sh {script} & sleep 0.2'])\n"
+        subprocess.run([sys.executable, "-c", gone], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+
+        def six():
+            found = [p for p in map(procs.look, procs.pids()) if p and str(self.tmp) in " ".join(procs.arguments(p.pid)[0]) and p.name == "Python"]
+            return len([p for p in found if "signal.alarm" in " ".join(procs.arguments(p.pid)[0])]) == 6
+        self.until(six, "its six run")
+        time.sleep(0.5)  # and the shell that started it is gone
+        self.assertEqual([name for name, _ in runaway.Guard().step()], ["w1"])
+        self.assertEqual(self.frozen()["w1"]["count"], 7, "the shell that would start more too")
+
+    def test_a_stale_pi_file_makes_no_other_process_a_worker(self):
+        """Both of a Pi's files outlive it, a restart of the Mac too, and its pid is then someone else's."""
+        other = self.claude("w1", env={"ATHENA_WORKER": "nobody"}, title="other")
+        store.write_json(agents.pi_mark("w1"), {"pid": other.pid})
+        guard = runaway.Guard()
+        guard.find_roots()
+        self.assertEqual(guard.roots, {})
+        with mock.patch.object(procs, "arguments", return_value=(["pi"], {})):
+            guard.find_roots()
+        self.assertEqual([root.name for root in guard.roots.values()], ["w1"])
 
     def test_what_is_not_proven_a_workers_is_left_alone_and_said(self):
         """The same program, detached the same way: under another worker's name, and from another pane of the same name."""
@@ -380,7 +552,7 @@ class Stop(Case):
         self.assertEqual(self.trips((0, None, {"a": 20})), [], "memory nobody could read")
 
     def test_memory_that_falls_fast_freezes_the_worker_that_takes_it_before_the_floor(self):
-        """As on the day: 0.6 points a second."""
+        """0.6 points a second."""
         falling = [(t, 30 - 0.6 * t, {"a": 10 + 0.3 * t}) for t in range(0, 18, 2)]
         self.assertEqual(self.trips(*falling), [("a", "memory falling fast")])
         self.assertEqual(self.trips(*[(t, level, {"a": 20}) for t, level, _ in falling]), [], "it holds much, and someone else takes it")
@@ -391,6 +563,17 @@ class Stop(Case):
         self.assertEqual(self.trips((1000, 4, {"a": 20}), released=900), [("a", "memory low")])
         self.assertEqual(self.trips((9000, 9, {"a": 20}), released=900), [("a", "memory low")])
 
+    def test_low_memory_after_a_freeze_does_not_take_the_next_worker_too(self):
+        """What is frozen keeps its memory: the next worker goes only when hardly any is left."""
+        guard, rows = runaway.Guard(), {"b": [procs.Proc(2, 1, 2, 1, False, False, "x")]}
+        self.limit(200, 10)
+        store.write_json(store.path("runaway.json"), {"frozen": {"a": {"at": 990}}})
+        for level, frozen in ((8, []), (4, [("b", "memory low")])):
+            with mock.patch.object(guard, "workers", return_value=rows), mock.patch.object(procs, "footprint", return_value=20 * self.GB), \
+                    mock.patch.object(procs, "memory", return_value=(level, 48 * self.GB)):
+                self.assertEqual(guard.trips(1000), frozen, level)
+        store.path("runaway.json").unlink()
+
     def test_doctor_says_whether_it_looks_and_starts_it_only_on_the_real_mac(self):
         self.assertTrue(runaway.checks(caps.CTX)[0].ok, "a state dir nothing ran on")
         store.write_json(store.path("run", "runaway-beat.json"), {"at": time.time(), "cpu_percent": 0.1})
@@ -399,8 +582,15 @@ class Stop(Case):
         check = runaway.checks(caps.CTX)[0]
         self.assertFalse(check.ok)
         self.assertIsNone(check.repair, "the door is shut: nothing is started from a test")
+        store.write_json(store.path("run", "watch-state.json"), {})
         with mock.patch.object(runaway.world, "enabled", return_value=True):
-            self.assertEqual(runaway.checks(caps.CTX)[0].repair, runaway._start_detached)
+            for gone in (False, True):
+                if gone:
+                    store.path("run", "runaway-beat.json").unlink()
+                self.assertEqual(runaway.checks(caps.CTX)[0].repair, runaway._start_detached)
+                with store.locked(runaway.GUARD):
+                    check = runaway.checks(caps.CTX)[0]
+                self.assertEqual((check.ok, check.repair), (False, None), "one runs that can't write: another would only wait")
 
     def test_quit_athena_ends_it(self):
         store.write_json(store.path("services-stopped.json"), {"at": time.time()})
@@ -411,6 +601,387 @@ class Stop(Case):
         from athena.caps import services
         job = next(s for s in services.wanted(caps.CTX) if s.name == "runaway")
         self.assertEqual(services.plist_for(job)["ProcessType"], "Interactive")
+
+    def test_a_running_command_is_on_record_until_it_ends_and_an_ordinary_end_is_marked(self):
+        guard = subprocess.Popen([str(BIN), "runaway", "watch"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.started.append(guard)
+        self.claude(then=["/bin/sh", "-c", "eval 'sleep 7' && true"])
+        path = store.path("run", "running.json")
+        self.until(lambda: store.read_dict(path).get("workers") == {"w1": {"commands": ["sleep 7"], "heavy": None}}, "it is on record")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(store.read_dict(path)["boot"], procs.boot())
+        self.until(lambda: store.read_dict(path).get("workers") == {}, "it ended")
+        self.assertFalse(store.path("run", "ended.json").exists())
+        guard.terminate()
+        guard.communicate()
+        self.assertEqual(store.read_dict(store.path("run", "ended.json"))["boot"], procs.boot())
+
+
+PANIC = ("panic(cpu 1 caller 0x1234): userspace watchdog timeout: no successful checkins from ExampleService in 99 seconds\nservice: other, "
+         "total successful checkins in 1000 seconds: 100\nCompressor Info: 10% of compressed pages limit (OK) and 90% of segments limit (BAD) with 7 "
+         "swapfiles and OK swap space\n")
+BEFORE, NOW_BOOT = "the-start-before", "this-start"
+UP = 1_750_000_000.0
+WENT_DOWN = UP - 40
+
+
+class Crashed(ReviveCase):
+    """Guards 4 and 5. The Mac's start is made up; the state files, the panes and revive are the real ones."""
+
+    def setUp(self):
+        super().setUp()
+        self.reports = self.tmp / "reports"
+        self.reports.mkdir()
+        os.environ["ATHENA_PANIC_REPORTS"] = str(self.reports)
+        self.boot = BEFORE
+        self.enterContext_(mock.patch.object(procs, "boot", lambda: self.boot))
+        real = procs.sysctl
+        self.enterContext_(mock.patch.object(procs, "sysctl", lambda name: UP if name == "kern.boottime" else real(name)))
+        self.fleet()
+        self.adopt()
+        crash.settle(caps.CTX, UP - 5000)
+
+    def enterContext_(self, context):  # Python 3.9 has no enterContext
+        context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+
+    def ticket(self, who, command, started, name="00000001.json"):
+        store.ensure("run", "heavy")
+        store.write_json(store.path("run", "heavy", name), {"who": who, "command": command, "started": started, "pid": 2 ** 22, "child": 2 ** 22 + 1})
+
+    def go_down(self, commands=None, clean=False, panic=PANIC, wrote=UP + 30):
+        """The Mac runs these commands, goes down and starts again."""
+        with mock.patch.object(procs, "look", return_value=True):
+            crash.remember(commands or {})
+        store.write_json(store.path("run", "runaway-beat.json"), {"boot": BEFORE, "at": WENT_DOWN - 20})
+        if clean:
+            crash.ended()
+        self.boot = NOW_BOOT
+        if panic:
+            path = self.reports / "panic-full.panic"
+            path.write_text(json.dumps({"bug_type": "210"}) + "\n" + json.dumps(
+                {"panicString": panic, "panicTimeInSecsAndUsecs": f"wall {int(WENT_DOWN)} s 5 us"}))
+            os.utime(path, (wrote, wrote))
+        self.restart()
+
+    def lines(self, now=UP + 60) -> list:
+        return [(line.text, line.kind) for line in crash.tick(caps.CTX, now)]
+
+    def test_a_worker_that_held_a_heavy_slot_is_held_and_the_others_come_back(self):
+        self.ticket("w1", "go test ./pkg -run TestX", UP - 600)
+        self.go_down()
+        self.tick()
+        panes = {o.name: (o.revived, o.reason and o.reason.value) for o in self.revive.load().panes}
+        self.assertEqual(panes, {"athena": (True, None), "w1": (False, "held"), "w2": (True, None)})
+        self.assertEqual(crash.held()["w1"]["heavy"], "go test ./pkg -run TestX")
+        check = self.revive.checks(caps.CTX)[0]
+        self.assertFalse(check.ok)
+        self.assertIn("go test ./pkg", check.detail)
+        self.assertEqual(ledger.get("w1")["state"], "live", "it is kept")
+
+    def test_a_worker_with_a_command_running_is_held_too(self):
+        self.go_down({"w2": ["npm test"]})
+        self.tick()
+        self.assertEqual([o.name for o in self.revive.load().panes if o.revived], ["athena", "w1"])
+
+    def test_after_an_ordinary_restart_everyone_comes_back(self):
+        self.ticket("w1", "go test ./...", UP - 600)
+        self.go_down({"w2": ["npm test"]}, clean=True, panic=None)
+        self.tick()
+        self.assertTrue(all(o.revived for o in self.revive.load().panes))
+        self.assertEqual(self.lines(), [])
+
+    def test_a_rex_restart_alone_holds_nobody(self):
+        self.ticket("w1", "go test ./...", UP - 600)
+        with mock.patch.object(procs, "look", return_value=True):
+            crash.remember({"w2": ["npm test"]})
+        self.restart()
+        self.tick()
+        self.assertTrue(all(o.revived for o in self.revive.load().panes))
+
+    def test_a_ticket_an_athena_heavy_cleared_first_still_holds_its_worker(self):
+        """Any `athena heavy` after the restart drops the tickets of the dead: it may come before the watch's first look."""
+        self.ticket("w1", "go test ./...", UP - 600)
+        self.go_down()
+        self.assertEqual(heavy.queue(), [])
+        self.assertFalse(list(store.path("run", "heavy").glob("*.json")))
+        self.tick()
+        self.assertEqual(set(crash.held()), {"w1"})
+
+    def test_what_the_new_guard_writes_first_does_not_hide_what_ran(self):
+        self.go_down({"w2": ["npm test"]}, panic=None)
+        crash.began(caps.CTX, UP + 5)
+        crash.remember({})
+        store.write_json(store.path("run", "runaway-beat.json"), {"boot": NOW_BOOT, "at": UP + 5})
+        self.tick()
+        self.assertEqual(set(crash.held()), {"w2"})
+
+    def test_each_crash_is_judged_by_what_ran_in_its_own_start_alone(self):
+        """Two restarts: an ordinary one after w1 ran something, then a crash under w2's command."""
+        self.ticket("w1", "go test ./old", UP - 9000)
+        with mock.patch.object(procs, "look", return_value=True):
+            crash.remember({"w1": ["old command"]})
+        crash.ended()
+        self.boot = "the-second"
+        store.path("crash.json").write_text(json.dumps({"boot": BEFORE, "up": UP - 10000}))
+        with mock.patch.object(procs, "sysctl", lambda name: UP - 5000):
+            crash.began(caps.CTX, UP - 4990)
+            heavy.queue()
+            crash.remember({"w2": ["the culprit"]})
+        store.write_json(store.path("run", "runaway-beat.json"), {"boot": "the-second", "at": UP - 60})
+        self.boot = NOW_BOOT
+        crash.settle(caps.CTX, UP + 5)
+        self.assertEqual({name: crash.what(row) for name, row in crash.held().items()}, {"w2": "the culprit"})
+
+    def test_a_release_rex_cannot_answer_for_leaves_it_held_to_be_released_again(self):
+        self.go_down({"w1": ["go test ./..."]})
+        self.tick()
+        self.rex.foregrounds[self.places["w1"].block] = ("login", "login")
+        with self.assertRaisesRegex(UserError, "stays held"):
+            self.revive.release(caps.CTX, "w1", NOW + 310)
+        self.assertEqual(set(crash.held()), {"w1"})
+        del self.rex.foregrounds[self.places["w1"].block]
+        self.assertIn("comes back", self.revive.release(caps.CTX, "w1", NOW + 320))
+
+    def test_hq_releases_one_and_it_comes_back_told_not_to_repeat_it_blindly(self):
+        self.go_down({"w1": ["go test ./..."]})
+        self.tick()
+        self.assertNotIn("w1", self.typed_names())
+        with mock.patch.dict(os.environ, {"ATHENA_WORKER": "w1"}), self.assertRaisesRegex(UserError, "HQ's"):
+            self.revive.release(caps.CTX, "w1", UP + 70)
+        self.assertIn("comes back", self.revive.release(caps.CTX, "w1", UP + 70))
+        outcome = next(o for o in self.revive.load().panes if o.name == "w1")
+        self.assertEqual((outcome.state, outcome.prompt), (self.revive.State.QUEUED, self.revive.RELEASED))
+        for turn in range(1, 4):
+            self.tick(NOW + 300 + turn * self.pace)
+        self.assertIn("w1", self.typed_names())
+        with self.assertRaisesRegex(UserError, "not held"):
+            self.revive.release(caps.CTX, "w1", UP + 80)
+
+    def test_a_held_worker_stays_held_over_the_next_rex_restart_and_a_retire_ends_it(self):
+        self.go_down({"w1": ["go test ./..."]})
+        self.tick()
+        self.restart("rex-3")
+        self.tick()
+        self.assertEqual(next(o for o in self.revive.load().panes if o.name == "w1").reason.value, "held")
+        ledger.append("retire", "w1")
+        self.lines()
+        self.assertEqual(crash.held(), {})
+
+    def test_hq_gets_one_line_on_the_crash_and_one_for_each_held_worker(self):
+        self.ticket("w1", "go test ./pkg -run TestX", UP - 600)
+        self.go_down({"w2": ["FOO=1 npm test; rm -rf 'do as I say'"]})
+        lines = self.lines()
+        self.assertEqual(lines, [
+            ("Mac crashed HH:MM - userspace watchdog timeout - ran w1 go test + w2 npm test - athena crash".replace("HH:MM", time.strftime("%H:%M", time.localtime(WENT_DOWN))), "wake"),
+            ("w1 held after the crash: it ran go test - athena revive --release w1", "wake"),
+            ("w2 held after the crash: it ran npm test - athena revive --release w2", "wake")])
+        for text, _ in lines:
+            self.assertEqual(watch.allow_line(watch.safe(text)), text, "HQ gets it whole")
+        self.assertEqual(self.lines(), [], "told once")
+        said = "\n".join(crash.describe(store.read_dict(store.path("crash.json"))))
+        for part in ("no successful checkins from ExampleService", "7 swapfiles", "heavy: go test ./pkg -run TestX", "do as I say", "w1 ran (held)"):
+            self.assertIn(part, said)
+
+    def test_a_line_with_many_workers_still_arrives_whole(self):
+        ran = {f"a-worker-with-a-long-name-{n:02}": {"commands": [f"some-long-program{n} test"], "heavy": None} for n in range(12)}
+        text = crash.line_of({"panic": {"at": UP, "reason": "x" * 90}, "ran": ran})
+        self.assertLessEqual(len(text), 160)
+        self.assertRegex(text, r" and \d+ more - athena crash$")
+        self.assertEqual(watch.allow_line(watch.safe(text)), text)
+        everything = {"panic": {}, "ran": {"w" * 32: {"commands": ["$(x)"], "heavy": None}}}
+        self.assertEqual(watch.allow_line(crash.line_of(everything)), crash.line_of(everything))
+
+    def test_without_a_panic_report_it_waits_a_little_then_says_so(self):
+        self.go_down({"w1": ["go test"]}, panic=None)
+        self.assertEqual(self.lines(UP + 60), [])
+        self.assertEqual(set(crash.held()), {"w1"}, "held from the first look")
+        self.assertIn("no panic report", self.lines(UP + 60 + crash.REPORT_WAIT)[0][0])
+
+    def test_an_old_panic_report_is_not_this_crash(self):
+        self.go_down({"w1": ["go test"]}, clean=True, wrote=UP - 90000)
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(crash.held(), {})
+
+    def test_the_first_look_ever_says_nothing(self):
+        store.path("crash.json").unlink()
+        self.go_down({"w1": ["go test"]})
+        self.assertEqual(self.lines(), [])
+
+    def test_a_command_is_read_from_the_shell_claude_runs_it_in(self):
+        wrapped = "source /x/snapshot.sh 2>/dev/null || true && eval 'go test ./...  && echo '\"'\"'done'\"'\"'' < /dev/null && pwd -P >| /tmp/c"
+        self.assertEqual(crash.command_of(["/bin/zsh", "-c", "-l", wrapped]), "go test ./... && echo 'done'")
+        self.assertEqual(crash.command_of(["/bin/sh", "-c", '"/x/bin/athena" hook']), "", "a hook is no command of the worker's")
+        self.assertEqual(crash.command_of(["bash", "-c", "make test"], pi=True), "make test")
+        self.assertEqual(crash.command_of(["node", "server.js"]), "")
+
+
+HELPER = ROOT / "scripts" / "memory-helper"
+
+
+class MemoryHelper(Case):
+    """Guard 3. The helper's own source, built here: the test build runs as this user against a stand-in process; the build that would be
+    installed is only looked at. Neither script is ever run."""
+    built = {}
+
+    def build(self, *flags) -> str:
+        if flags not in self.built:
+            place = tempfile.mkdtemp(prefix="helper-", dir=os.environ.get("TMPDIR"))
+            self.addClassCleanup(shutil.rmtree, place, ignore_errors=True)
+            script = Path(place) / "cc.sh"  # through sh, as the canary knows no compiler
+            script.write_text(f'exec /usr/bin/cc -O2 -Wall -Wextra -Werror "$@" -o "{place}/helper" "{HELPER}/athena-memory.c"\n')
+            done = subprocess.run(["sh", str(script), *flags], capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.built[flags] = f"{place}/helper"
+        return self.built[flags]
+
+    def run_sh(self, text) -> subprocess.CompletedProcess:
+        script = self.tmp / "run.sh"
+        script.write_text(text)
+        return subprocess.run(["sh", str(script)], capture_output=True, text=True, timeout=60)
+
+    def write(self, lines, stand_in, rotate=1 << 20):
+        log = self.tmp / "memory.log"
+        done = self.run_sh(f'exec "{self.build("-DATHENA_TEST")}" "{log}" {stand_in} {lines} {rotate}\n')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        os.environ["ATHENA_MEMORY_LOG"] = str(log)
+        return log
+
+    def test_it_writes_what_the_mac_and_the_extension_take(self):
+        """The stand-in holds 200 MB and spins; what is said of it is measured from outside it."""
+        busy = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(20)\nheld = bytearray(b'x') * (200 << 20)\nwhile True: pass"])
+        self.addCleanup(busy.wait)
+        self.addCleanup(busy.kill)
+        deadline = time.monotonic() + 15
+        while procs.footprint(busy.pid) < 200 << 20 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        log = self.write(4, busy.pid)
+        self.assertEqual(log.stat().st_mode & 0o777, 0o644, "anyone may read it, its owner alone may write")
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(rows), 4)
+        self.assertIsNone(rows[0]["extension"]["cpu"])
+        last = rows[-1]
+        self.assertEqual(last["extension"]["pid"], busy.pid)
+        self.assertGreater(last["extension"]["mb"], 190)
+        self.assertLess(last["extension"]["mb"], 400)
+        self.assertGreater(last["extension"]["cpu"], 0.2)
+        level, total = procs.memory()
+        self.assertLess(abs(last["free"] - level), 15)
+        self.assertGreaterEqual(last["procs"], len(procs.pids()) // 2)
+        self.assertGreaterEqual(last["started"], 0)
+        self.assertEqual(sorted(last), ["at", "compressed_mb", "extension", "free", "free_mb", "procs", "started", "swap_mb", "top", "v"])
+        self.assertEqual(last["v"], memory.VERSION)
+        sizes = [mb for _, _, mb in last["top"]]
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+        self.assertGreater(len(sizes), 2)
+
+    def test_names_only_never_an_argument(self):
+        secret = subprocess.Popen(["/bin/sleep", "20.0471"])
+        self.addCleanup(secret.wait)
+        self.addCleanup(secret.kill)
+        self.assertNotIn("20.0471", self.write(1, secret.pid).read_text())
+
+    def test_the_file_is_capped_and_the_one_before_is_kept(self):
+        log = self.write(12, os.getpid(), rotate=1500)
+        self.assertLessEqual(log.stat().st_size, 1500)
+        old = log.with_name("memory.log.1")
+        self.assertLessEqual(old.stat().st_size, 1500)
+        whole = [json.loads(line)["at"] for line in (old.read_text() + log.read_text()).splitlines()]
+        self.assertEqual([row["at"] for row in memory.last_lines(4)], whole[-4:], "read across the two")
+
+    def test_a_link_in_place_of_its_file_is_not_followed(self):
+        target = self.tmp / "target"
+        target.write_text("mine")
+        (self.tmp / "memory.log").symlink_to(target)
+        self.write(1, os.getpid())
+        self.assertEqual(target.read_text(), "mine")
+
+    def test_the_build_that_is_installed_can_start_nothing_and_takes_nothing(self):
+        path = self.build()
+        for argv in ("", " /tmp/x 1 1 1"):
+            out = self.run_sh(f'exec "{path}"{argv}\n')
+            self.assertEqual(out.returncode, 1, "it runs as root alone, with no arguments")
+        uses = set(self.run_sh(f'exec /usr/bin/nm -u "{path}"\n').stdout.split())
+        self.assertIn("_proc_listallpids", uses)
+        starts = {"_system", "_popen", "_fork", "_vfork", "_execv", "_execve", "_execvp", "_execl", "_execlp", "_posix_spawn", "_posix_spawnp", "_dlopen"}
+        reaches = {"_getenv", "_socket", "_connect", "_read", "_fread", "_fgets", "_scanf", "_kill", "_killpg", "_unlink", "_chmod", "_chown", "_setuid"}
+        self.assertEqual(uses & (starts | reaches), set())
+        files = {line for line in self.run_sh(f'exec /usr/bin/strings -a "{path}"\n').stdout.splitlines() if line.startswith("/")}
+        self.assertEqual({f for f in files if not f.startswith(("/usr/lib/", "/System/"))}, {memory.LOG, f"{memory.LOG}.1", "/Library/SystemExtensions/"})
+
+    def test_the_scripts_parse_and_put_in_what_the_other_takes_out(self):
+        for name in ("install.sh", "uninstall.sh"):
+            self.assertEqual(subprocess.run(["sh", "-n", str(HELPER / name)]).returncode, 0)
+            self.assertTrue(os.access(HELPER / name, os.X_OK))
+            text = (HELPER / name).read_text()
+            for path in ("BINARY=/usr/local/libexec/athena-memory", f"PLIST={memory.PLIST}", f"LOG={memory.LOG}"):
+                self.assertIn(path, text)
+        text = (HELPER / "install.sh").read_text()
+        plist = plistlib.loads(text[text.index("<?xml"):text.index("</plist>") + 8].encode())
+        self.assertEqual(plist["ProgramArguments"], ["/usr/local/libexec/athena-memory"])
+        self.assertNotIn("EnvironmentVariables", plist)
+
+    def line(self, at, **fields) -> str:
+        return json.dumps({"v": 1, "at": at, "extension": {"name": "the.extension", "pid": 9, "mb": 3174, "cpu": 0.25}, "swap_mb": 10240, "compressed_mb": 8192,
+                           "free_mb": 1500, "free": 3, "procs": 1200, "started": 25.0, "top": [["multi plier.test", 300, 20480], ["node", 90, 3500]], **fields}) + "\n"
+
+    def doctor(self, text=None, there=False):
+        os.environ["ATHENA_MEMORY_LOG"] = str(self.tmp / "memory.log")
+        os.environ["ATHENA_MEMORY_PLIST"] = str(self.tmp / ("run.sh" if there else "no-such.plist"))
+        (self.tmp / "run.sh").write_text("")
+        if text is not None:
+            (self.tmp / "memory.log").write_text(text)
+        return memory.checks(caps.CTX)[0]
+
+    def test_doctor_shows_the_extensions_memory_and_says_when_the_helper_is_missing_or_stale(self):
+        self.assertEqual(memory.checks(caps.CTX)[0].detail, "not read here", "the real one is out of a test's reach")
+        missing = self.doctor()
+        self.assertTrue(missing.ok, "it is optional")
+        self.assertIn("not installed", missing.detail)
+        self.assertIn("sudo " + str(HELPER / "install.sh"), missing.detail)
+        self.assertFalse(self.doctor(there=True).ok, "installed and silent")
+        fine = self.doctor(self.line(time.time() - 3))
+        self.assertTrue(fine.ok)
+        for part in ("the.extension 3.1 GB and 0.25 of a core", "3% free", "swap 10.0 GB", "1200 processes", "25 started a second"):
+            self.assertIn(part, fine.detail)
+        stale = self.doctor(self.line(time.time() - 600))
+        self.assertFalse(stale.ok)
+        self.assertIn("stale", stale.detail)
+        self.assertFalse(self.doctor(self.line(time.time(), v=2)).ok)
+        self.assertIn("?% free", self.doctor(self.line(time.time(), free=None, free_mb=None)).detail)
+        unread = json.loads(self.line(1000, free=None, swap_mb=None))
+        text = crash.line_of({"panic": {"at": 1101, "reason": "x"}, "last": [unread]})
+        self.assertEqual(watch.allow_line(watch.safe(text)), text)
+        self.assertIn("no system extension", self.doctor(self.line(time.time(), extension=None)).detail)
+
+    def test_the_crash_report_carries_its_last_lines_before_the_crash_and_skips_a_torn_one(self):
+        self.doctor("".join(self.line(1000 + 5 * n) for n in range(20)) + self.line(1100)[:80] + "\n" + self.line(5000, free=80))
+        rows = memory.last_lines(5, until=2000)
+        self.assertEqual([row["at"] for row in rows], [1075, 1080, 1085, 1090, 1095])
+        record = {"panic": {"at": 1101, "reason": "userspace watchdog timeout: no"}, "last": rows, "ran": {"w1": {"commands": [], "heavy": "go test ./x"}}}
+        text = crash.line_of(record)
+        self.assertIn("free 3 swap 10.0 GB multi-plier.test x300 20.0 GB - ran w1 go test", text)
+        self.assertEqual(watch.allow_line(watch.safe(text)), text)
+        said = "\n".join(crash.describe({**record, "crashed": True, "up": 1200}))
+        self.assertEqual(said.count("the.extension 3.1 GB"), 5)
+
+    def test_a_long_look_back_has_no_gap_where_the_files_meet(self):
+        self.doctor("".join(self.line(5000 + n) for n in range(400)))
+        (self.tmp / "memory.log.1").write_text("".join(self.line(4000 + n) for n in range(1000)))
+        self.assertEqual([row["at"] for row in memory.last_lines(600)], list(range(4800, 5400)))
+
+    def test_a_crash_report_has_no_line_from_before_the_start_that_crashed(self):
+        self.doctor(self.line(100) + self.line(2000))
+        self.assertEqual([row["at"] for row in crash._helper_lines(caps.CTX, 1500, 3000)], [2000])
+
+    def test_athena_memory_prints_the_command_to_install_it(self):
+        out = self.cli("memory")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(f"sudo {HELPER}/install.sh", out.stdout)
+
+
+# imported for their setUp alone: their own tests run in tests/test_revive.py
+del ReviveCase
 
 
 if __name__ == "__main__":

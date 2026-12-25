@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A worker's command can no longer take the Mac down.** Everything `athena heavy` runs, and each worker's session, now has a limit on
+  processes that macOS itself keeps, detached copies included. A new job looks every 2 seconds and freezes what a worker started when it
+  multiplies or takes the Mac's last memory; HQ is told, and decides with `athena runaway release` or `kill`. After a crash, a worker that
+  had a command running waits for HQ (`athena revive --release`) instead of carrying on, and `athena crash` says when, why and what ran.
+  `sudo scripts/memory-helper/install.sh` adds an optional root helper that keeps a record of what takes the memory. Run `athena services
+  install` once after updating, for the new job. See `docs/commands.md` and `docs/configuration.md`.
+
 - **A worker can run in the cloud.** `athena spawn --cloud` pushes the branch and starts the worker as a Claude Code cloud
   session there (`claude --cloud`), with the brief and goal as its task, instead of a worktree and a Rex window. It reports with
   an empty commit on its branch that the watch reads, `athena send` reaches it through `claude -p --cloud`, and `athena retire`

@@ -7,17 +7,20 @@ It signals only what it has proved came from a worker's Claude:
 - anything whose parents lead back to it, by numbers the kernel never gives twice and keeps when a process is detached (kernel/procs.py);
 - a process whose parent was gone before anyone saw it, when its environment carries that worker's name and that very Claude's own Rex
   pane. macOS hides the environment of its own programs, so a detached /bin/sh may stay unproven.
-What isn't proved is left alone, and HQ is told of it when it multiplies or holds the memory. athena's own commands are never frozen:
+Either way it must also run in that Claude's own coalition (procs.coalition): an app a worker opened carries the worker's environment and is
+the human's all the same. What isn't proved is left alone, and HQ is told of it when it multiplies or holds the memory. athena's own commands are never frozen:
 one may hold a lock every session waits for.
 """
+import _posixshmem  # multiprocessing.shared_memory's own, without the process that module starts to clean up
 import collections
+import hashlib
 import json
+import mmap
 import os
 import re
 import resource
 import signal
 import subprocess
-import sys
 import time
 
 from athena.cli import UserError
@@ -37,12 +40,14 @@ FALL_BELOW = 50        # percent free: above it a fast fall is only a big progra
 REMEMBER = 60.0        # seconds a process that ended still names whose its children are
 RELEASED_FOR = 600.0   # seconds a worker HQ released is not frozen again for the same memory
 TELL_AGAIN = 3600.0    # an unproven runaway is told once in this
+SHARED_SIZE = 1 << 20  # some 40,000 frozen processes
 ROUNDS = 40            # looks for what was started while the rest was being frozen
+SHELLS = frozenset({"bash", "dash", "ksh", "sh", "zsh"})
 SERVERS = frozenset({"rex", "launchd"})  # what one of these starts belongs to its own pane or job, whoever started the server
 ATHENA = "from athena.cli import main"   # in the command line of every athena process (bin/athena)
 WHY_COUNT, WHY_LOW, WHY_FALLING = "too many processes", "memory low", "memory falling fast"
 
-Root = collections.namedtuple("Root", "name block proc")
+Root = collections.namedtuple("Root", "name block proc pi coalition")
 
 
 def program(name) -> str:
@@ -54,12 +59,89 @@ def _gb(size) -> float:
     return round(size / (1 << 30), 1)
 
 
+def _joined(before, row) -> dict:
+    """More of the same worker's, frozen after `before`: HQ has been told of that, and has not said yet."""
+    if not before or before.get("boot") != row["boot"]:
+        return row
+    return {**before, "count": before["count"] + row["count"], "bytes": before["bytes"] + row["bytes"], "pids": before["pids"] + row["pids"]}
+
+
 def is_athena(proc) -> bool:
     return any(ATHENA in word for word in procs.arguments(proc.pid)[0])
 
 
 def memory_floor() -> int:
     return procs.margin("runaway_memory")
+
+
+def _shared():
+    """The name of this state dir's record in shared memory, where it goes when the disk takes nothing."""
+    return "/athena-rw-" + hashlib.sha256(os.path.realpath(store.state_dir()).encode()).hexdigest()[:16]
+
+
+def _in_memory():
+    """The record as last kept in shared memory, or None when it is on the disk."""
+    try:
+        fd = _posixshmem.shm_open(_shared(), os.O_RDONLY, 0o600)
+    except OSError:
+        return None
+    try:
+        if os.fstat(fd).st_uid != os.getuid():  # its name is anyone's to take, and what it says gets processes signalled
+            return None
+        with mmap.mmap(fd, SHARED_SIZE, prot=mmap.PROT_READ) as held:
+            for _ in range(20):  # one being written has no size yet, for microseconds; one whose writer died there never gets one
+                size = int.from_bytes(held[:8], "little")
+                data = held[8:8 + size] if 0 < size <= SHARED_SIZE - 8 else b""
+                if data and int.from_bytes(held[:8], "little") == size:
+                    try:
+                        found = json.loads(data)
+                    except ValueError:
+                        continue
+                    return found if isinstance(found, dict) else None
+                time.sleep(0.005)
+        return None
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def load() -> dict:
+    """What is frozen, released, unproven and asked for."""
+    found = _in_memory()
+    return store.read_dict(store.path(RECORD)) if found is None else found
+
+
+def save(record):
+    """On the disk, or in shared memory while the disk takes nothing: the memory a runaway eats is swapped to that very disk, and a frozen
+    process nobody can see or let go is lost. Never raises for want of room. Under `_locked`."""
+    try:
+        store.write_json(store.path(RECORD), record)
+    except OSError:
+        data = json.dumps(record).encode()
+        if len(data) > SHARED_SIZE - 8:
+            raise
+        fd = _posixshmem.shm_open(_shared(), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.fstat(fd).st_uid != os.getuid():
+                raise
+            if os.fstat(fd).st_size == 0:  # macOS sizes one once
+                os.ftruncate(fd, SHARED_SIZE)
+            with mmap.mmap(fd, SHARED_SIZE) as held:
+                held[:8] = bytes(8)  # whoever reads it now finds nothing, not half of each
+                held[8:8 + len(data)] = data
+                held[:8] = len(data).to_bytes(8, "little")
+        finally:
+            os.close(fd)
+        return
+    try:
+        _posixshmem.shm_unlink(_shared())
+    except OSError:
+        pass  # the usual case: there is none
+
+
+def _locked():
+    return store.locked(LOCK, full_disk_ok=True)
 
 
 class Guard:
@@ -73,6 +155,8 @@ class Guard:
         self.levels = collections.deque()  # (when, percent free, {worker: bytes}) over FALLING
         self.alive = []
         self._pid_files = {}
+        self.unwritten = {}  # worker -> the row of what was frozen, until it is on record
+        self.homes = {}    # worker -> the coalitions its Claudes have run in: one started again under another Rex server is in another
 
     def find_roots(self):
         """Each live worker's own Claude or Pi. HQ is none: nothing it starts is ever frozen."""
@@ -88,9 +172,12 @@ class Guard:
                 continue
             proc = procs.look(pid)
             words, env = procs.arguments(pid) if proc else ([], {})
-            named = any(w == "--name" and following == name for w, following in zip(words, words[1:]))
-            if proc and ((named and env.get("ATHENA_WORKER") == name) or agents.pi_pid(name) == pid):
-                self._pid_files[name] = found[proc.unique] = Root(name, env.get("REX_BLOCK"), proc)
+            named = any(w == "--name" and following == name for w, following in zip(words, words[1:])) and env.get("ATHENA_WORKER") == name
+            # Pi's title hides its flags, and both its files outlive it, over a restart of the Mac too: the pid must still be a Pi's
+            pi = agents.pi_pid(name) == pid and agents._is_pi(" ".join(words)) and env.get("ATHENA_WORKER", name) == name
+            if proc and proc.name not in SERVERS and (named or pi):
+                self._pid_files[name] = found[proc.unique] = Root(name, env.get("REX_BLOCK"), proc, pi, procs.coalition(pid))
+                self.homes.setdefault(name, set()).add(found[proc.unique].coalition)
         if set(found) - set(self.roots):  # a new Claude: what was nobody's may be its
             self.owner = {unique: name for unique, name in self.owner.items() if name}
             self.unsure.clear()
@@ -105,11 +192,29 @@ class Guard:
         return proven
 
     def _owner_of(self, proc):
+        """The worker it is proven to come from, or None: its parent's, else the one its environment names, and only inside the coalition of
+        that worker's Claude. A detached shell shows no environment, as macOS hides it: it is the worker's too once something it started
+        proves to be."""
         if proc.name in SERVERS:
             return None
-        if proc.parent_unique in self.owner:
-            return self.owner[proc.parent_unique]
-        return self._by_environment(proc)
+        parent = self.owner.get(proc.parent_unique)
+        name = parent or self._by_environment(proc)
+        if not name:
+            return None
+        if parent and (proc.zombie or not procs.same(proc)):
+            return parent  # dead, so its coalition is unread and it is never signalled; it still names whose its children are
+        if not self._at_home(proc, name):
+            self.unsure.add(proc.unique)
+            return None
+        shell = None if parent else next((p for p in self.alive if p.unique == proc.parent_unique), None)
+        if shell and shell.name in SHELLS and shell.ppid == 1 and shell.parent_unique != 1 and not procs.arguments(shell.pid)[1] and self._at_home(shell, name):
+            self.owner[shell.unique] = name
+        return name
+
+    def _at_home(self, proc, name) -> bool:
+        """Unread on either side is no proof."""
+        here = procs.coalition(proc.pid)
+        return here != 0 and here in self.homes.get(name, ())
 
     def scan(self, now):
         """Every process of the user and whose it is. Oldest first, so a parent is always known before what it started."""
@@ -139,15 +244,20 @@ class Guard:
         return out
 
     def orphans(self) -> list:
-        """Nobody's, and whoever started them is gone: they may be a worker's, and nothing proves it. launchd's own jobs are none."""
-        return [p for p in self.alive if self.owner[p.unique] is None and p.ppid == 1 and (p.parent_unique != 1 or p.unique in self.unsure)
-                and not p.stopped and not p.zombie]
+        """Nobody's, and whoever started them is gone, with all they started: they may be a worker's, and nothing proves it. launchd's own
+        jobs are none."""
+        found = {}
+        for p in self.alive:  # oldest first
+            alone = p.ppid == 1 and (p.parent_unique != 1 or p.unique in self.unsure)
+            if not self.owner[p.unique] and p.name not in SERVERS and (alone or p.parent_unique in found):
+                found[p.unique] = p
+        return [p for p in found.values() if not p.stopped and not p.zombie]
 
     def trips(self, now) -> list:
         """[(worker, why)] to freeze on this look. A worker HQ released has twice what it ran then, until it is back under the limit."""
         running = self.workers()
         held = {name: sum(procs.footprint(p.pid) for p in mine) for name, mine in running.items()}
-        released = store.read_dict(store.path(RECORD)).get("released") or {}
+        released = load().get("released") or {}
         limit, out = procs.margin("runaway_processes"), []
         for name, mine in running.items():
             allowed = max(limit, 2 * int((released.get(name) or {}).get("count") or 0))
@@ -164,7 +274,8 @@ class Guard:
         if not floor or not held:
             return out
         most = max(held, key=held.get)
-        spared = most in released and now - float(released[most].get("at") or 0) < RELEASED_FOR and level > floor / 2
+        # what is frozen keeps its memory, so it stays low for a while: neither that nor a release is a reason for another freeze yet
+        spared = level > floor / 2 and (self.frozen_lately(now) or most in released and now - float(released[most].get("at") or 0) < RELEASED_FOR)
         if held[most] < HOLDS * total or spared or any(name == most for name, _ in out):
             return out
         if level <= floor:
@@ -200,13 +311,22 @@ class Guard:
             by_name[proc.name] += 1 if why == WHY_COUNT else sizes[proc.unique]
         row = {"at": now, "why": why, "program": program(by_name.most_common(1)[0][0]), "count": len(frozen), "running": len(was),
                "bytes": sum(sizes.values()), "memory": procs.memory()[0], "pids": [[p.pid, p.unique] for p in frozen.values()], "told": False, "boot": procs.boot()}
-        with store.locked(LOCK):
-            record = store.read_dict(store.path(RECORD))
-            before = (record.get("frozen") or {}).get(name)
-            if before and before.get("boot") == row["boot"]:  # more of the same: HQ has been told, and has not said yet
-                row = {**before, "count": before["count"] + row["count"], "bytes": before["bytes"] + row["bytes"], "pids": before["pids"] + row["pids"]}
-            store.write_json(store.path(RECORD), {**record, "frozen": {**(record.get("frozen") or {}), name: row}})
+        self.unwritten[name] = _joined(self.unwritten.get(name), row)
+        self.write()
         return row
+
+    def write(self):
+        """What was frozen, on record. Whatever keeps it from there (the lock can't be opened, say, with every file handle taken), it is tried
+        again at each look: a frozen process nobody knows of is lost."""
+        if self.unwritten:
+            try:
+                with _locked():
+                    record = load()
+                    frozen = record.get("frozen") or {}
+                    save({**record, "frozen": {**frozen, **{name: _joined(frozen.get(name), row) for name, row in self.unwritten.items()}}})
+                self.unwritten = {}
+            except OSError as exc:
+                _say(f"what was frozen is not on record yet: {exc}")
 
     def unproven(self, now):
         """A runaway nothing ties to a worker: never signalled, said to HQ once an hour."""
@@ -225,16 +345,16 @@ class Guard:
         if not why:
             return
         size = sum(procs.footprint(p.pid) for p in self.alive if p.name == name)
-        with store.locked(LOCK):
-            record = store.read_dict(store.path(RECORD))
+        with _locked():
+            record = load()
             said = [n for n in record.get("unproven") or [] if now - n["at"] < TELL_AGAIN]
-            if not any(n["program"] == program(name) and n["why"] == why for n in said):
+            if not any(n["why"] == why and (why == WHY_LOW or n["program"] == program(name)) for n in said):
                 said.append({"at": now, "program": program(name), "count": count, "bytes": size, "memory": level, "why": why, "told": False})
-                store.write_json(store.path(RECORD), {**record, "unproven": said})
+                save({**record, "unproven": said})
 
     def frozen_lately(self, now) -> bool:
         """Memory stays low for a while after a freeze: that is not another runaway."""
-        frozen = store.read_dict(store.path(RECORD)).get("frozen") or {}
+        frozen = load().get("frozen") or {}
         return any(now - float(row.get("at") or 0) < RELEASED_FOR for row in frozen.values())
 
     def settle(self, now):
@@ -248,15 +368,17 @@ class Guard:
             frozen = record.get("frozen") or {}
             return ({n for n, row in released.items() if len(running.get(n, ())) <= limit and now - float(row.get("at") or 0) > RELEASED_FOR},
                     {n for n, row in frozen.items() if row.get("told") and (row.get("boot") != boot or not any(u in here for _, u in row["pids"]))})
-        if any(over(store.read_dict(store.path(RECORD)))):
-            with store.locked(LOCK):
-                record = store.read_dict(store.path(RECORD))
+        if any(over(load())):
+            with _locked():
+                record = load()
                 free, ended = over(record)
-                store.write_json(store.path(RECORD), {**record, "released": {n: r for n, r in (record.get("released") or {}).items() if n not in free},
+                save({**record, "released": {n: r for n, r in (record.get("released") or {}).items() if n not in free},
                                                       "frozen": {n: r for n, r in (record.get("frozen") or {}).items() if n not in ended}})
 
     def step(self, now=None) -> list:
         now = time.time() if now is None else now
+        self.write()
+        _do_asked()
         self.scan(now)
         out = [(name, self.freeze(name, why, now)) for name, why in self.trips(now)]
         self.unproven(now)
@@ -271,24 +393,66 @@ def _signal(pid, sig) -> bool:
         return False
 
 
+def _frozen_row(record, name) -> dict:
+    frozen = record.get("frozen") or {}
+    if name not in frozen:
+        raise UserError(f"nothing of {name}'s is frozen" + (f"; frozen now: {', '.join(sorted(frozen))}" if frozen else ""))
+    return frozen[name]
+
+
 def _decide(name, sig) -> tuple:
-    """(signalled, no longer there) of what was frozen for `name`. Each is asked again whether it is still that process."""
-    if os.environ.get("ATHENA_WORKER") == name:
-        raise UserError("a worker's own processes are HQ's to release or kill, not the worker's")
-    with store.locked(LOCK):
-        record = store.read_dict(store.path(RECORD))
-        frozen = dict(record.get("frozen") or {})
-        row = frozen.pop(name, None)
-        if row is None:
-            raise UserError(f"nothing of {name}'s is frozen" + (f"; frozen now: {', '.join(sorted(frozen))}" if frozen else ""))
+    """(signalled, no longer there, refused) of what was frozen for `name`. Each is asked again whether it is still that process, and one
+    whose signal was refused stays on record."""
+    with _locked():
+        record = load()
+        row = _frozen_row(record, name)
+        frozen = {n: r for n, r in record["frozen"].items() if n != name}
         released = {**(record.get("released") or {}), name: {"at": time.time(), "count": row["count"]}} if sig == signal.SIGCONT else record.get("released") or {}
-        done = 0
-        store.write_json(store.path(RECORD), {**record, "frozen": frozen, "released": released})  # first: the guard may look between two signals
+        save({**record, "frozen": frozen, "released": released})  # first: the guard may look between two signals
+        done, refused = 0, []
         for pid, unique in row["pids"] if row.get("boot") == procs.boot() else ():
             now = procs.look(pid) if pid > 1 else None
-            if now and now.unique == unique and _signal(pid, sig):
-                done += 1
-    return done, len(row["pids"]) - done
+            if now and now.unique == unique:
+                if _signal(pid, sig):
+                    done += 1
+                elif procs.same(now):
+                    refused.append([pid, unique])
+        if refused:
+            save({**record, "frozen": {**frozen, name: {**row, "count": len(refused), "pids": refused}}, "released": released})
+    return done, len(row["pids"]) - done - len(refused), len(refused)
+
+
+def _ask(name, sig, timeout=15.0) -> tuple:
+    """From inside a signal sandbox (kernel/sandbox.py), which may signal none of them: the guard, outside it, does it at its next look."""
+    with _locked():
+        record = load()
+        _frozen_row(record, name)
+        save({**record, "asked": {**(record.get("asked") or {}), name: int(sig)}})
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        record = load()
+        if name not in (record.get("asked") or {}):
+            return tuple((record.get("answered") or {}).get(name) or (0, 0, 0))
+    raise UserError("the runaway guard did not do it: is it running? (athena doctor)")
+
+
+def _do_asked():
+    for name, sig in (load().get("asked") or {}).items():
+        try:
+            answer = _decide(name, signal.Signals(sig)) if sig in (signal.SIGCONT, signal.SIGKILL) else (0, 0, 0)
+        except UserError:
+            answer = (0, 0, 0)
+        with _locked():
+            record = load()
+            save({**record, "asked": {n: s for n, s in (record.get("asked") or {}).items() if n != name},
+                                                  "answered": {**(record.get("answered") or {}), name: list(answer)}})
+
+
+def decide(name, sig) -> tuple:
+    if os.environ.get("ATHENA_WORKER") == name:
+        raise UserError("a worker's own processes are HQ's to release or kill, not the worker's")
+    return _ask(name, sig) if sandbox.inside() else _decide(name, sig)
 
 
 def line_of(name, row) -> str:
@@ -302,27 +466,57 @@ def unproven_line(row) -> str:
 def tick(ctx, now) -> list:
     """What the guard found, as watch lines: each once, whichever watch runs."""
     from athena.caps.watch import Line
-    record = store.read_dict(store.path(RECORD))
+    record = load()
     rows = [*(record.get("frozen") or {}).values(), *(record.get("unproven") or [])]
     if all(row.get("told") for row in rows):
         return []
     lines = []
-    with store.locked(LOCK):
-        record = store.read_dict(store.path(RECORD))
+    with _locked():
+        record = load()
         for name, row in sorted((record.get("frozen") or {}).items()):
             if not row.get("told"):
                 lines.append(Line(line_of(name, row), "wake", name, str(row["at"])))
         lines += [Line(unproven_line(row), "wake", "", str(row["at"])) for row in record.get("unproven") or [] if not row.get("told")]
         for row in [*(record.get("frozen") or {}).values(), *(record.get("unproven") or [])]:
             row["told"] = True
-        store.write_json(store.path(RECORD), record)
+        save(record)
     return lines
+
+
+def _running(guard, seen) -> dict:
+    """{worker: [command]} of what its Claude has had running since the last look too: a crash takes longer than that, and most
+    commands are over sooner."""
+    crash = caps.get("crash")
+    now = {}
+    for root in guard.roots.values():
+        for proc in guard.alive:
+            if proc.parent_unique == root.proc.unique and proc.name in crash.SHELLS and not proc.zombie:
+                now[proc.unique] = seen[proc.unique] if proc.unique in seen else (root.name, crash.command_of(procs.arguments(proc.pid)[0], root.pi))
+    out = {}
+    for unique, (name, command) in now.items():
+        if command and unique in seen:
+            out.setdefault(name, []).append(command)
+    seen.clear()
+    seen.update(now)
+    return {name: sorted(commands) for name, commands in out.items()}
+
+
+def _ending(signum, frame):
+    raise SystemExit(0)
+
+
+def _say(text):
+    """Its log is on the disk that may be full, and that must not end the guard."""
+    try:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}", flush=True)
+    except OSError:
+        pass
 
 
 def _beat(since, used_at_start):
     usage = resource.getrusage(resource.RUSAGE_SELF)
     spent, lasted = usage.ru_utime + usage.ru_stime - used_at_start, time.monotonic() - since
-    store.write_json(store.path(*BEAT), {"pid": os.getpid(), "at": time.time(), "cpu_percent": round(100 * spent / max(lasted, 1), 2),
+    store.write_json(store.path(*BEAT), {"pid": os.getpid(), "at": time.time(), "boot": procs.boot(), "cpu_percent": round(100 * spent / max(lasted, 1), 2),
                                          "ran": round(lasted), "mb": usage.ru_maxrss >> 20})
 
 
@@ -333,31 +527,59 @@ def _stopped() -> bool:
 
 def watch(every=EVERY) -> int:
     """One at a time: launchd's waits here while one doctor started still runs, and takes over when that ends."""
-    with store.locked(GUARD):
-        guard, since, beat = Guard(), time.monotonic(), None
-        usage = resource.getrusage(resource.RUSAGE_SELF)
-        at_start = usage.ru_utime + usage.ru_stime
-        while not _stopped():
-            began = time.monotonic()
-            config.refresh()
+    crash = caps.get("crash")
+    with store.locked(GUARD, full_disk_ok=True):
+        signal.signal(signal.SIGTERM, _ending)
+        try:
+            _loop(every, crash)
+        except SystemExit:  # told to end, by a restart of the Mac among others: a crash gives no such chance
+            pass
+        if crash:
             try:
-                for name, row in guard.step():
-                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line_of(name, row)}", flush=True)
-            except Exception as exc:  # the next look may read better; a look that keeps failing leaves no beat, and doctor says so
-                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} a look failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            else:
-                if beat is None or began - beat >= BEAT_EVERY:
-                    try:
-                        _beat(since, at_start)
-                        beat = began
-                    except OSError:
-                        pass  # a full disk costs the beat, never the guard
-            time.sleep(max(0.2, every - (time.monotonic() - began)))
+                crash.ended()
+            except OSError:
+                pass
     return 0
 
 
+def _loop(every, crash):
+    guard, since, beat, seen, judged = Guard(), time.monotonic(), None, {}, crash is None
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    at_start = usage.ru_utime + usage.ru_stime
+    while not _stopped():
+        began = time.monotonic()
+        config.refresh()
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})  # told to end between a freeze and its record, it would leave them lost
+            try:
+                found = guard.step()
+            finally:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            for name, row in found:
+                _say(line_of(name, row))
+            if not judged:  # after the look, which must not wait for it; and before anything of this start goes over what the last one left
+                crash.began(caps.CTX, time.time())
+                judged = True
+            if crash:
+                crash.remember(_running(guard, seen))
+        except Exception as exc:  # the next look may read better; one that keeps failing leaves no beat, and doctor says so
+            _say(f"a look failed: {type(exc).__name__}: {exc}")
+        else:
+            if beat is None or began - beat >= BEAT_EVERY:
+                try:
+                    _beat(since, at_start)
+                    beat = began
+                except OSError:
+                    pass  # a full disk costs the beat, never the guard
+        time.sleep(max(0.2, every - (time.monotonic() - began)))
+
+
 def _start_detached():
-    with open(store.ensure("logs") / "service-runaway.log", "a") as out:
+    try:
+        out = open(store.ensure("logs") / "service-runaway.log", "a")
+    except OSError:  # a full disk is no reason to go without the guard
+        out = open(os.devnull, "w")
+    with out:
         subprocess.Popen([str(store.ROOT / "bin" / "athena"), "runaway", "watch"], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                          start_new_session=True)
 
@@ -365,17 +587,22 @@ def _start_detached():
 def checks(ctx):
     if _stopped():
         return [caps.Check("runaway", True, "stopped by Quit athena: Start athena brings it back")]
-    frozen = store.read_dict(store.path(RECORD)).get("frozen") or {}
+    frozen = load().get("frozen") or {}
     if frozen:
         said = "; ".join(f"{line_of(name, row)}, since {time.strftime('%H:%M', time.localtime(row['at']))}" for name, row in sorted(frozen.items()))
         return [caps.Check("runaway", False, f"{said}: athena runaway release <w>, or kill <w>", short="processes frozen")]
     beat = store.read_dict(store.path(*BEAT))
-    if not beat:
-        if not world.enabled() or not store.path("run", "watch-state.json").exists():
-            return [caps.Check("runaway", True, "has not run on this state dir yet", short="not run yet")]
-        return [caps.Check("runaway", False, "its job is not installed (athena services install), and none runs", _start_detached, short="not running")]
+    if not beat and not (world.enabled() and store.path("run", "watch-state.json").exists()):
+        return [caps.Check("runaway", True, "has not run on this state dir yet", short="not run yet")]
     age = time.time() - float(beat.get("at") or 0)
     if not -60 < age < STALE:
+        said = f"for {int(age)}s" if beat else "yet"
+        with store.locked(GUARD, blocking=False, full_disk_ok=True) as free:
+            pass
+        if not free:  # it runs: another beside it would only wait for its turn
+            return [caps.Check("runaway", False, f"it runs, and has noted no look {said}: is the disk full?", grace=60.0, short="no beat")]
+        if not beat:
+            return [caps.Check("runaway", False, "its job is not installed (athena services install), and none runs", _start_detached, short="not running")]
         return [caps.Check("runaway", False, f"last looked {int(age)}s ago", _start_detached if world.enabled() else None, 60.0, short="not looking")]
     return [caps.Check("runaway", True, f"looks every {EVERY:.0f}s, {beat.get('cpu_percent')}% of a core, last beat {int(max(age, 0))}s ago")]
 
@@ -388,7 +615,7 @@ def services(ctx):
 def status() -> dict:
     guard = Guard()
     guard.scan(time.time())
-    record = store.read_dict(store.path(RECORD))
+    record = load()
     level, _ = procs.memory()
     return {"beat": store.read_dict(store.path(*BEAT)), "limit": procs.margin("runaway_processes"), "floor": memory_floor(), "memory": level,
             "workers": {name: {"count": len(mine), "bytes": sum(procs.footprint(p.pid) for p in mine)} for name, mine in guard.workers().items()},
@@ -423,9 +650,10 @@ def _run(args):
         return 0
     if not args.worker:
         raise UserError(f"whose? athena runaway {args.action} <worker>")
-    done, gone = _decide(args.worker, signal.SIGCONT if args.action == "release" else signal.SIGKILL)
-    print(f"{args.worker}: {done} processes {'go on' if args.action == 'release' else 'killed'}" + (f", {gone} were gone already" if gone else ""))
-    return 0
+    done, gone, refused = decide(args.worker, signal.SIGCONT if args.action == "release" else signal.SIGKILL)
+    print(f"{args.worker}: {done} processes {'go on' if args.action == 'release' else 'killed'}" + (f", {gone} were gone already" if gone else "")
+          + (f", {refused} could not be signalled and stay frozen: run it again" if refused else ""))
+    return 1 if refused else 0
 
 
 def commands():
