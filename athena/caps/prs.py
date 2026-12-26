@@ -11,7 +11,7 @@ from athena.kernel import caps, config, gitops, lab, ledger, store, world
 
 SUMMARY = "follow PRs: checks, reviews, whose move, stacks and threads"
 FIELDS = ("number,url,title,state,isDraft,reviewDecision,headRefOid,mergeable,statusCheckRollup,comments,reviews,"
-          "reviewRequests,latestReviews,autoMergeRequest,mergeStateStatus,baseRefName,headRefName,author")
+          "reviewRequests,latestReviews,autoMergeRequest,mergeStateStatus,baseRefName,headRefName,author,labels")
 BOTS = {"github-actions", "github-advanced-security", "copilot", "linear-code"}
 FETCH_EVERY = 120
 RATE_BACKOFF = 900
@@ -105,7 +105,20 @@ def reduce(data: dict) -> dict:
                         if (r.get("author") or {}).get("login")},
             "teammate_reviewed_at": _teammate_reviewed_at(data), "queued": _queued(data), "author": owner,
             "auto_merge": bool(data.get("autoMergeRequest")), "base": data.get("baseRefName"),
-            "branch": data.get("headRefName"), "merge_state": data.get("mergeStateStatus")}
+            "branch": data.get("headRefName"), "merge_state": data.get("mergeStateStatus"),
+            "labels": [str(label.get("name")) for label in data.get("labels") or [] if isinstance(label, dict) and label.get("name")],
+            "pending_checks": _pending_checks(data.get("statusCheckRollup"))}
+
+
+def _pending_checks(rollup) -> list:
+    """The names of the checks still running or waiting, as the thread status reads a preview environment's build."""
+    out = []
+    for check in rollup or []:
+        state = str(check.get("conclusion") or check.get("state") or check.get("status") or "").upper()
+        name = check.get("name") or check.get("context")
+        if name and (state in _WAITING or state == ""):
+            out.append(str(name))
+    return out
 
 
 def summary(repo, branch):

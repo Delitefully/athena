@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **athena keeps a Slack thread's status reaction itself.** `athena thread link <worker|item> <channel> <ts>`, or `athena spawn
+  --slack-thread <channel>:<ts>`, ties a thread to its work. Each watch loop computes its status by fixed rules from the ledger,
+  the worker's report, its PR, the linked items and HQ's review, and swaps the root's reaction when it changed, so exactly one
+  mapped reaction remains. `athena thread list` shows each link's status, and `athena thread sync --dry-run` the planned swaps
+  without writing to Slack. `athena report --waiting` and `athena item --waiting` say work waits on a resource. The token needs
+  the `reactions:read` and `reactions:write` scopes. See `docs/commands.md` and `docs/configuration.md`.
+
 - **Cloud workers have a limit of their own.** `athena spawn --cloud` no longer counts toward the local worker cap
   (`max_workers`, `hard_cap`): cloud workers count toward `rex.cloud_workers` (40 by default) alone, so local workers at
   their cap no longer hold up a cloud one, and cloud workers take no local slot. `athena status` shows the local and cloud

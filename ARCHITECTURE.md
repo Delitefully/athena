@@ -110,7 +110,7 @@ The capabilities, by what they are for:
 - **Sessions:** `hq` (HQ's session, rotation, handoff), `spawn`, `send` (`send`, `nudge`, `keys`, `screen`), `retire`,
   `trust`, `brief`, `profiles`, `sessions`.
 - **What the sessions say:** `hooks`, `report`, `rules`, `progress`, `limits`.
-- **Following work:** `watch`, `prs`, `follow`, `reviews`, `slack`.
+- **Following work:** `watch`, `prs`, `follow`, `reviews`, `slack`, `threads/` (a linked Slack thread's status reaction; its rules in `threads/rules.py`).
 - **The human's view:** `status`, `items`, `dash/`, `board`, `flame/`, `menubar`.
 - **Keeping it running:** `doctor`, `services`, `install/`, `config`, `modules`.
 - **The Mac:** `workspaces`, `disk`, `heavy` (its line of waiting and running commands is `run/heavy/`, one locked ticket each), `runaway`, `crash`, `memory` (the three below).
@@ -367,6 +367,9 @@ round in five minutes.
 - **Slack** (`slack.py`), at most once a minute: new messages for the human in their DMs and watched channels, as
   `slack-new <id> <n>`, counting only what the human hasn't read. The token comes from the Keychain, through the door
   below.
+- **Slack thread status** (`threads/`), each loop on its own thread: every linked thread's status, computed by the fixed
+  rules in `threads/rules.py`, and the root's status reaction swapped when it changed (the doorbell's token; Slack is called
+  only on a change or a stale check). It tells HQ nothing. See docs/commands.md, `athena thread`.
 - **Rex** (`sessions.py`): labels put back, sessions left behind. On its own thread the watch follows Rex's event
   stream, and acts when the human closes a worker's window: it retires that worker the safe way.
 - **The account** (`limits.py`): a usage limit, an expired sign-in or an API outage, read from Rex's program status and

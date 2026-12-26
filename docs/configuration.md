@@ -47,6 +47,51 @@ the worktree is checked for unsaved work as anything else there, so a file it le
 
 `athena doctor` says when either command is missing or not executable.
 
+## Slack thread status
+
+How `athena thread` ([commands](commands.md#athena-thread)) computes a linked thread's status and which reaction shows it, under
+`thread_status` in `config.json`. These are the defaults:
+
+```json
+{"thread_status": {
+  "emoji": {"done": "status-done", "question": "status-question", "approval": "status-approval", "error": "status-error",
+            "queued": "status-queued", "pr-ready": "status-pr-ready", "revising": "status-revising", "paused": "status-paused",
+            "booting": "status-booting", "building": "status-building", "starting": "status-starting"},
+  "sticky": [],
+  "preview_labels": [],
+  "preview_checks": [],
+  "refresh_minutes": 30
+}}
+```
+
+| Key | What it does |
+|---|---|
+| `emoji` | Status name to the emoji name that shows it, without colons. Your map is laid over the default one, so name only what you change; a status of your own (one only used as sticky, say `"thread"`) is added here too. The default names are neutral placeholders: put your workspace's own emoji names in your local config. |
+| `sticky` | Statuses that stay on the root over every rule but `question` and `approval`, and come back once neither applies. Each must be in `emoji`. |
+| `preview_labels` | PR labels that mean its preview environment is building (`booting`). |
+| `preview_checks` | Check names that mean the same while they are pending. |
+| `refresh_minutes` | How old a link's last look at its root may get before an unchanged status is read again. |
+
+The rules, first match wins (`athena/caps/threads/rules.py`, one function each):
+
+| # | Status | When |
+|---|---|---|
+| 1 | `done` | The linked item is resolved; or the PR merged and nothing later is open: no open linked item, and the worker is not working. A merged PR alone is not done while a linked item is open. |
+| 2 | `question` | An open linked item of kind `decision` with next `you`; or the live worker's latest report is `BLOCKED` or `NEEDS_CONTEXT` without `waiting`. |
+| 3 | `approval` | The PR is approved, its checks green, no unresolved review threads, its repo in `human_merge_repos`, and no auto-merge or merge queue: the human's merge. |
+| 4 | `error` | Checks failing at the PR's head. |
+| 5 | `queued` | Auto-merge on, or the PR in a merge queue. |
+| 6 | `pr-ready` | HQ's review passed at the PR's head, checks green, no changes requested and no unresolved threads: waiting on a teammate's review or re-approval. |
+| 7 | `revising` | HQ's review failed at the head, unresolved review threads, or changes requested. |
+| 8 | `paused` | Waiting on a resource, said in a field: the live worker's report `waiting` (`athena report --waiting`), or an open linked item's (`athena item edit --waiting`). Words in a concern are never matched. |
+| 9 | `booting` | The PR's preview environment is building: a label in `preview_labels`, or a pending check in `preview_checks`. |
+| 10 | `building` | A live worker whose goal went out. |
+| 11 | `starting` | A live worker spawned, its goal not yet sent. |
+
+"Linked" items are the item the thread is linked to and the open items that name the linked worker. Rules 3 to 9 need an open
+PR; draft PRs never reach 3, 6 or 7. Green is a passing rollup, or no checks on a repo that runs no CI. Unresolved threads
+are those not outdated; when GitHub can't say, `approval` waits. No rule matching leaves the root's reactions as they are.
+
 ## Worker caps
 
 How many workers `athena spawn` lets live at once, under `rex` in `config.json`. Local workers and cloud workers
