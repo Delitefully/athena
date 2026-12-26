@@ -196,6 +196,13 @@ def _hq_line():
     return line
 
 
+def capacity_line(rows) -> str:
+    """Local and cloud workers counted apart, each against its own limit: a cloud worker takes no local slot."""
+    cloud = sum(1 for r in rows if r.get("cloud"))
+    return (f"workers: {len(rows) - cloud} local (cap {config.rex('max_workers')}, hard cap {config.rex('hard_cap')}), "
+            f"{cloud} cloud (limit {config.rex('cloud_workers')})")
+
+
 def _run(args):
     begun = time.perf_counter()
     rows = collect(args.workers or None)
@@ -217,6 +224,8 @@ def _run(args):
             print("\n".join(_detail(r)) if args.workers else _line(r))
         if not rows:
             print("no live workers")
+        elif not args.workers:
+            print(capacity_line(rows))
     if args.time:
         print(f"elapsed {1000 * (time.perf_counter() - begun):.1f} ms, {len(rows)} workers")
     return 0

@@ -33,16 +33,24 @@ def label_for(name, title=None, linear=None, branch=None) -> str:
     return (" ".join(words).strip(" :·|—–-") or name)[:48]
 
 
-def _check_capacity(name, force):
-    names = [w["name"] for w in ledger.live()]
+def _check_capacity(name, force, cloud=False):
+    """Local workers count toward max_workers and hard_cap; cloud ones, which use nothing of this Mac, toward cloud_workers alone."""
+    live = ledger.live()
+    if name in [w["name"] for w in live]:
+        raise SpawnError(f"{name} is already live")
+    if cloud:
+        limit = int(config.rex("cloud_workers"))
+        count = sum(1 for w in live if w.get("cloud"))
+        if count >= limit:
+            raise SpawnError(f"the cloud limit is {limit}, and {count} cloud workers are live")
+        return
+    count = sum(1 for w in live if not w.get("cloud"))
     hard = int(config.rex("hard_cap"))
     soft = 0 if force else min(int(config.rex("max_workers")), hard)
-    if name in names:
-        raise SpawnError(f"{name} is already live")
-    if len(names) >= hard:
-        raise SpawnError(f"the hard cap is {hard}, and {len(names)} are live")
-    if soft and len(names) >= soft:
-        raise SpawnError(f"the cap is {soft}, and {len(names)} are live; --force goes up to {hard}")
+    if count >= hard:
+        raise SpawnError(f"the hard cap is {hard}, and {count} local workers are live")
+    if soft and count >= soft:
+        raise SpawnError(f"the cap is {soft}, and {count} local workers are live; --force goes up to {hard}")
 
 
 def claude_env(name, repo) -> dict:
@@ -407,7 +415,7 @@ def _check_cloud(agent, ultracode, model, effort, goal, prompt):
 
 def _spawn_cloud(name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped) -> dict:
     """The branch pushed, then `claude --cloud` with the brief and goal as its task. Nothing local stays: no worktree, no window.
-    It counts toward the worker cap, as any live worker does, and not toward this Mac's budget."""
+    It counts toward the cloud limit, not the local worker cap or this Mac's budget."""
     cloud = caps.get("cloud")
     if not cloud:
         raise SpawnError("the cloud capability is off (rex.caps), so no cloud worker can be launched")
@@ -424,7 +432,7 @@ def _spawn_cloud(name, repo, branch, brief_path, goal, prompt, linear, title, fo
     if skipped:
         record["brief_check_skipped"] = skipped
     with store.locked("locks/spawn.lock"):
-        _check_capacity(name, force)
+        _check_capacity(name, force, cloud=True)
         ledger.append("spawn", name, **record)
     try:
         if brief_path:
@@ -588,7 +596,7 @@ def _configure(p):
                    help="what the worker runs: claude (the default), or pi (Pi with its own default model, e.g. DeepSeek)")
     p.add_argument("--model", help="Claude's model; with --agent pi, passed to Pi's --model as written (else Pi's own default)")
     p.add_argument("--effort", help="Claude's effort; with --agent pi, Pi's --thinking level")
-    p.add_argument("--force", action="store_true", help="go past the soft worker cap")
+    p.add_argument("--force", action="store_true", help="go past the soft local worker cap (not the cloud limit)")
     p.add_argument("--force-budget", action="store_true", help="launch even though this Mac is short of room")
     p.add_argument("--no-setup", action="store_true")
     p.add_argument("--ultracode", action="store_true")

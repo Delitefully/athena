@@ -94,7 +94,7 @@ For each ticket the human names (ids, Linear URLs or PR links):
    - **Reports:** it has no report gate. It reports with an empty commit on its branch whose message carries its report line (spawn tells it the format); the watch reads it within a minute or so and `athena status <w>` shows it as any report. A DONE without VERIFY passing or without an open PR shows as `idle-unreported`.
    - **Messaging:** SendMessage doesn't reach it. Use `athena send <w> "<text>"` (or `nudge`); a slash command, `keys` and `screen` are refused. Restate a goal with `athena send`, not `amend`.
    - **Retire:** `athena retire <w>` records it retired and leaves the branch; the session itself stays on claude.ai/code. Tell the human its link (the retire prints it) so they archive it.
-   - **Capacity:** it counts toward the worker cap, not toward this Mac's budget.
+   - **Capacity:** it counts toward its own cloud limit (`rex.cloud_workers`, 40), not toward the local worker cap (`max_workers`, `hard_cap`) or this Mac's budget: local workers at their cap don't hold up a cloud spawn.
 5. **Write the brief** to `<state>/drafts/<name>.md`:
 
 ```

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Cloud workers have a limit of their own.** `athena spawn --cloud` no longer counts toward the local worker cap
+  (`max_workers`, `hard_cap`): cloud workers count toward `rex.cloud_workers` (40 by default) alone, so local workers at
+  their cap no longer hold up a cloud one, and cloud workers take no local slot. `athena status` shows the local and cloud
+  counts apart, each against its limit. See `docs/configuration.md`.
+
 - **A worker's command can no longer take the Mac down.** Everything `athena heavy` runs, and each worker's session, now has a limit on
   processes that macOS itself keeps, detached copies included. A new job looks every 2 seconds and freezes what a worker started when it
   multiplies or takes the Mac's last memory; HQ is told, and decides with `athena runaway release` or `kill`. After a crash, a worker that
@@ -12,8 +17,8 @@
 - **A worker can run in the cloud.** `athena spawn --cloud` pushes the branch and starts the worker as a Claude Code cloud
   session there (`claude --cloud`), with the brief and goal as its task, instead of a worktree and a Rex window. It reports with
   an empty commit on its branch that the watch reads, `athena send` reaches it through `claude -p --cloud`, and `athena retire`
-  records it retired and leaves the branch; its session is archived by hand. It counts toward the worker cap, not this Mac's
-  budget. Local workers are unchanged. See `docs/commands.md`.
+  records it retired and leaves the branch; its session is archived by hand. It counts toward its own cloud limit, not the local
+  worker cap or this Mac's budget. Local workers are unchanged. See `docs/commands.md`.
 
 - **A finished worker woken by a message no longer wakes HQ again.** `athena report --unchanged` files its last DONE again as it
   was, so the turn can end, the full report stays, and the watch's line for it is quiet. It is refused when there is no earlier

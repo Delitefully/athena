@@ -108,13 +108,29 @@ class Launch(Cloud):
             spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
         self.assertTrue(self.launch()["cloud"])
 
-    def test_it_counts_toward_the_worker_cap(self):
-        os.environ["ATHENA_MAX_WORKERS"] = "1"
-        config.reset()
+    def test_local_workers_at_their_cap_leave_room_for_a_cloud_one(self):
+        self.write_config(rex={"max_workers": 1, "hard_cap": 1})
         spawn_record("other", self.tmp / "nowhere", self.repo_path)
-        with self.assertRaisesRegex(UserError, "the cap is 1"):
-            self.launch()
-        self.assertTrue(self.launch(force=True)["cloud"])
+        self.assertTrue(self.launch()["cloud"])
+        with self.assertRaisesRegex(UserError, "the hard cap is 1, and 1 local workers are live"):
+            spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+
+    def test_a_cloud_worker_takes_no_local_slot(self):
+        self.write_config(rex={"max_workers": 1, "hard_cap": 1})
+        self.launch()
+        spawn._check_capacity("l", False)
+        spawn_record("other", self.tmp / "nowhere", self.repo_path)
+        with self.assertRaisesRegex(UserError, "the hard cap is 1"):
+            spawn._check_capacity("l", False)
+
+    def test_cloud_workers_have_a_limit_of_their_own(self):
+        self.assertEqual(config.rex("cloud_workers"), 40)
+        self.write_config(rex={"cloud_workers": 1})
+        self.launch()
+        for force in (False, True):
+            with self.assertRaisesRegex(UserError, "the cloud limit is 1, and 1 cloud workers are live"):
+                self.launch(name="d", branch="t/d", force=force)
+        self.assertIsNone(ledger.get("d"))
 
     def test_what_a_cloud_session_cant_take_is_refused_before_anything_is_made(self):
         for more, words in (({"agent": "pi"}, "agent pi"), ({"ultracode": True}, "ultracode"), ({"model": "opus"}, "--model"),
@@ -356,3 +372,19 @@ class Marks(Cloud):
         r = status.collect(["l"])[0]
         self.assertNotIn("[cloud]", status._line(r))
         self.assertNotIn("[cloud]", board.render([r], {}))
+
+    def test_status_counts_local_and_cloud_workers_apart(self):
+        self.launch()
+        spawn_record("l", self.tmp / "nowhere", self.repo_path)
+        spawn_record("m", self.tmp / "nowhere", self.repo_path)
+        line = "workers: 2 local (cap 16, hard cap 16), 1 cloud (limit 40)"
+        self.assertEqual(status.capacity_line(status.collect()), line)
+        out = self.cli("status")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(line, out.stdout)
+        self.assertNotIn("workers:", self.cli("status", "l").stdout, "one worker's detail has no totals")
+
+    def test_config_show_lists_the_cloud_limit(self):
+        out = self.cli("config", "show")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertRegex(out.stdout, r"cloud_workers\D+40")
