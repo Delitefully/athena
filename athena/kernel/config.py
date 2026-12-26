@@ -42,6 +42,7 @@ REX_DEFAULTS = {
     "dash_port": 2843,
     "max_workers": 16,
     "hard_cap": 16,
+    "cloud_workers": 40,  # cloud workers (`spawn --cloud`) count toward this alone, never toward max_workers or hard_cap
     "heavy_slots": 1,  # how many `athena heavy` commands run at once, room allowing
     # How many processes may run past those already running when it starts, before the kernel refuses more: 0 is no limit (kernel/procs.py).
     "heavy_processes": 300,  # a command under `athena heavy`, and all it starts

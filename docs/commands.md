@@ -68,8 +68,10 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   is not documented, so when it prints none, the worker is still live and spawn says so: find the session at claude.ai/code. `athena status`, the board and the dashboard mark it `[cloud]`.
 - **Warning.** The launch says on stderr that a cloud worker can't reach local-only resources: local files, VPN-only hosts,
   local secrets, tools installed only here.
-- **Capacity.** It counts toward the worker cap (`max_workers`, `hard_cap`), and not toward this Mac's memory, disk and load
-  budget.
+- **Capacity.** It counts toward the cloud limit (`cloud_workers`, 40 by default), not toward the local worker cap
+  (`max_workers`, `hard_cap`) or this Mac's memory, disk and load budget: local workers at their cap leave room for cloud
+  ones, and the other way round. `--force` doesn't go past the cloud limit. `athena status` counts the two apart. See
+  [docs/configuration.md](configuration.md#worker-caps).
 - **Reports.** athena doesn't run in the cloud, so there is no Stop hook and no `athena report`. The worker files its report
   as the last commit on its branch, an empty one: `git commit --allow-empty -m "athena report: DONE" -m 'ATHENA-REPORT
   {"status":"DONE","verify":"make check -> pass","decisions":[],"concerns":[],"summary":"..."}'`, then pushes it. Each watch

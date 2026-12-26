@@ -183,8 +183,9 @@ it changes anything, and then builds the worker in order:
 1. **Checks.** A valid name that isn't reserved, a config that parses, no fleet-wide usage limit, no worker the ledger
    has lost, a brief that passes `brief check` (`--skip-brief-check` overrides), a goal under the length limit, room in
    the machine budget, a clean git preflight, a worktree path that doesn't exist yet, and Rex up.
-2. **Capacity.** Under `locks/spawn.lock`: at most `rex.max_workers` live workers (16; `--force` goes past it) and never
-   more than `rex.hard_cap` (16). Then the `spawn` line goes into the ledger.
+2. **Capacity.** Under `locks/spawn.lock`: at most `rex.max_workers` live local workers (16; `--force` goes past it) and never
+   more than `rex.hard_cap` (16). Cloud workers count toward neither, only toward `rex.cloud_workers` (40). Then the `spawn`
+   line goes into the ledger.
 3. **Worktree.** `git worktree add` under `worktree_root/<repo>/<branch slug>`, then the repo's setup script if
    `repos/<repo>.setup` exists beside the config. A repo's own `worktree_command` goes first when config has one
    ([docs/configuration.md](docs/configuration.md)).
