@@ -44,15 +44,18 @@ def _open_pr(path, branch):
     return "", None
 
 
-def build(status, verify, decisions=(), concerns=(), path=None) -> tuple:
+def build(status, verify, decisions=(), concerns=(), path=None, waiting=None) -> tuple:
     """(report, a note on the PR lookup or None). The fields are today's, so every reader reads it as it read a typed line."""
     path = path or os.getcwd()
     head = gitops.git(path, "rev-parse", "HEAD", check=False) or ""
     head = head if re.fullmatch(r"[0-9a-f]{7,64}", head) else ""  # a repo with no commit prints "HEAD", not a sha
     branch = gitops.git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False) or ""
     pr, note = _open_pr(path, branch if branch != "HEAD" else "")
-    return ({"status": status, "pr": pr, "head": head, "verify": verify, "decisions": list(decisions), "concerns": list(concerns)},
-            note)
+    report = {"status": status, "pr": pr, "head": head, "verify": verify, "decisions": list(decisions), "concerns": list(concerns)}
+    waiting = " ".join(str(waiting or "").split())[:40]
+    if waiting:
+        report["waiting"] = waiting  # a resource it waits on: a linked Slack thread shows paused, not question
+    return report, note
 
 
 def _again(hooks, name, path) -> tuple:
@@ -81,13 +84,14 @@ def _configure(p):
     p.add_argument("--decision", action="append", default=[], help="one short line; repeat for more")
     p.add_argument("--concern", action="append", default=[], help="one short line; repeat for more")
     p.add_argument("--summary", help="what you did, in a sentence or two; else your last chat message stands")
+    p.add_argument("--waiting", help="with BLOCKED: the resource you wait on (env, vm, load), not a question for the human")
     p.set_defaults(usage_error=p.error)
 
 
 def _check_flags(args):
     """`--unchanged` alone, or both of --status and --verify, told as argparse tells it."""
     if args.unchanged:
-        given = [f"--{flag}" for flag in ("status", "verify", "decision", "concern", "summary")
+        given = [f"--{flag}" for flag in ("status", "verify", "decision", "concern", "summary", "waiting")
                  if getattr(args, flag) not in (None, [])]
         if given:
             args.usage_error(f"--unchanged files your last report as it was, so it can't be combined with {', '.join(given)}")
@@ -108,7 +112,7 @@ def _run(args):
     if args.unchanged:
         report, summary, why = _again(hooks, name, path)
     else:
-        (report, note), summary, why = build(args.status, args.verify, args.decision, args.concern, path), args.summary, None
+        (report, note), summary, why = build(args.status, args.verify, args.decision, args.concern, path, args.waiting), args.summary, None
     why = why or hooks.refusal("", report, path, name)
     if why:
         print(f"not filed: {why}" + (f" ({note})" if note else ""))

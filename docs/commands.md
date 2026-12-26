@@ -123,9 +123,53 @@ athena report --unchanged
 - **When it counts:** at the turn's Stop. The report gate takes in the report filed this turn and moves it to `report`, the field status, watch, review and the dash read. A turn with none filed is sent back, as before. A DONE or DONE_WITH_CONCERNS still needs `--verify "... -> pass"` at the worktree's HEAD, and a PR when the repo is on GitHub, unless the worker was set to need none (`--no-pr`). Every Stop uses up what was filed, accepted or sent back, and so does a new prompt. A turn that is sent back, or that goes on after another Stop hook, needs a new filing.
 - **Refusals:** a DONE the gate would refuse is not filed. The command prints the gate's reason and exits 1, so the worker can fix it and file again.
 - **Nothing new to say:** `athena report --unchanged`, with no other flag, files the worker's last DONE or DONE_WITH_CONCERNS again as it was: status, PR, head, verify, decisions, concerns and summary. It is for a finished worker that a message woke with nothing to do: its turn can end, its full report stays, and the watch marks the repeat `quiet`, so HQ is not woken again. A DONE the watch has not told yet (the message came before it looked) still wakes HQ. It is not filed, and one sentence says what to run instead, when there is no earlier report, the last one was not a DONE, a newer one was filed and dropped before its turn ended, or the worktree's HEAD has moved since. The last report's summary is kept apart in the status file as `last_summary`, since a turn the gate sends back overwrites `summary`.
+- **Waiting on a resource:** `--waiting <resource>` (a few words: `env`, `vm`, `load`) adds `waiting` to the report: the worker waits on a resource, not on the human. A linked Slack thread then shows `paused` instead of `question` ([`athena thread`](#athena-thread)). Nothing reads the concerns' words for this.
 - **Output:** one line, `report filed: <STATUS> @ <head>, pr <url|none>, verify <...>`, which is what a goal evaluator reading the transcript sees.
 
 **Typed lines still work.** A worker started before this command can still end its message with `ATHENA-REPORT {...}`. When nothing was filed this turn, the gate parses that line as it always has and writes it to the same `report` field. When both are there, the filed report wins. A worker whose settings, written at its spawn, have no permission rule for `athena report` would stop at a prompt running it, so when the gate sends its turn back it also shows that worker the typed line.
+
+## `athena thread`
+
+Keeps one status reaction on each linked Slack thread root in step with its work, so the status never depends on someone
+remembering to swap it.
+
+```
+athena thread link <worker|item> <channel> <ts> [--sticky <status>]
+athena thread unlink <channel> <ts>
+athena thread list
+athena thread sync [--dry-run] [--force]
+athena spawn ... --slack-thread <channel>:<ts>
+```
+
+- **Links:** `link` ties a thread (its channel id and its root message's ts, both from the thread's link in Slack) to a worker or
+  an item, in `thread-links.json` in the state dir. A name that is both a worker and an item is said as `worker:<name>` or
+  `item:<id>`. A thread can have a worker and an item both; a worker or an item has one thread, so linking it again moves it.
+  `spawn --slack-thread <channel>:<ts>` links the new worker at launch, the thread checked before anything launches. An item with
+  no worker linked covers work that has none; an item's own `workers` stand in when the link names no worker. `unlink` forgets
+  a link and leaves the root's reactions as they are.
+- **The status:** computed by fixed rules from athena's own data: the ledger, the worker's latest report, the watch's snapshot of
+  its PR (else a read from GitHub, kept 5 minutes), its unresolved review threads, the linked open items and HQ's review. The
+  rules and their order are in [configuration](configuration.md#slack-thread-status) and in one file,
+  `athena/caps/threads/rules.py`. None matching leaves the root alone.
+- **The swap:** reads the root's reactions (`reactions.get`) and, among those the token's user put there, removes every mapped
+  one but the status's own and adds that one if missing (`reactions.add`, `reactions.remove`), so exactly one mapped reaction
+  remains. Reactions not in the map, and anyone else's, are never touched. It never posts a message and never reads a thread's
+  text.
+- **Sticky statuses:** one listed in `thread_status.sticky` stays on the root over every rule except `question` and `approval`,
+  and comes back once neither applies. Put its emoji on the root by hand, or link with `--sticky <status>`; removing it by hand
+  while it shows forgets it, and `--sticky ""` clears it.
+- **When Slack is called:** each watch loop computes every link's status from files and, on a thread of its own, calls Slack only
+  for a link whose status differs from the one it last applied, or whose last check is older than
+  `thread_status.refresh_minutes`. A failed call waits 5 minutes for that link; a rate limit or a refused token holds every
+  call for 5 minutes.
+- **`list`:** each link, what it is linked to, its computed status (and sticky one), and the status last applied.
+- **`sync`:** one pass now, printing per thread `<channel>:<ts>  <worker/item>  <status>  +<added> -<removed>`. `--force`
+  reads every root, however fresh. `--dry-run` reads the roots (or, with no Slack here, uses the reactions the last sync saw)
+  and prints the computed status and planned swaps without calling Slack's write methods. It exits 1 when a call failed.
+- **Slack:** the doorbell's token (the `athena-slack` Keychain item), which needs the `reactions:read` and `reactions:write`
+  scopes. Like every Slack call, it goes through the door to the real world, so a lab or test never reaches Slack.
+- **Resources:** `athena report --waiting <resource>` and `athena item add|edit --waiting <resource>` (`""` clears it) say
+  that work waits on a resource (an env slot, a VM, the Mac's load). That is what `paused` reads.
 
 ## `athena heavy`
 
