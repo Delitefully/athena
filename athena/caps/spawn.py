@@ -596,7 +596,7 @@ def _configure(p):
                    help="what the worker runs: claude (the default), or pi (Pi with its own default model, e.g. DeepSeek)")
     p.add_argument("--model", help="Claude's model; with --agent pi, passed to Pi's --model as written (else Pi's own default)")
     p.add_argument("--effort", help="Claude's effort; with --agent pi, Pi's --thinking level")
-    p.add_argument("--force", action="store_true", help="go past the soft worker cap")
+    p.add_argument("--force", action="store_true", help="go past the soft local worker cap (not the cloud limit)")
     p.add_argument("--force-budget", action="store_true", help="launch even though this Mac is short of room")
     p.add_argument("--no-setup", action="store_true")
     p.add_argument("--ultracode", action="store_true")

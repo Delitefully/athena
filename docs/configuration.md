@@ -62,7 +62,7 @@ How many workers `athena spawn` lets live at once, under `rex` in `config.json`.
 | `hard_cap` | Live local workers past which spawn refuses, `--force` or not. |
 | `cloud_workers` | Live cloud workers past which `spawn --cloud` refuses, `--force` or not. A cloud worker runs on Anthropic's machines, not this Mac, so it never counts toward the two above, nor they toward it. |
 
-`athena status` ends with the two counts, each against its limit:
+When workers are live, `athena status` (without worker names) prints the two counts, each against its limit:
 `workers: 3 local (cap 16, hard cap 16), 2 cloud (limit 40)`.
 
 ## Limits on what a worker's commands may start
