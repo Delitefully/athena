@@ -114,6 +114,17 @@ def _check_title(text):
     return text
 
 
+WAITING_MAX = 40
+
+
+def _check_waiting(value) -> str:
+    """What an item waits on, a resource in a few words (an env slot, a VM, the Mac's load): the thread status reads it as paused."""
+    value = " ".join(str(value or "").split())
+    if len(value) > WAITING_MAX:
+        raise UserError(f"--waiting is at most {WAITING_MAX} characters: name the resource, as env, vm or load")
+    return value
+
+
 def _check_default(item):
     if item.get("auto"):
         if not item.get("rec"):
@@ -294,7 +305,7 @@ def pr_key(pr):
 
 
 def add(text, name=None, kind=None, next_=None, why="", body="", options=(), rec=None, auto=False, stakes=(), due=None,
-        words=None, requests=(), workers=(), pr=None, links=(), fyi=False, now=None, previews=()) -> dict:
+        words=None, requests=(), workers=(), pr=None, links=(), fyi=False, now=None, previews=(), waiting=None) -> dict:
     now = time.time() if now is None else now
     text = _check_title(text)
     if len(body or "") > BODY_MAX:
@@ -322,7 +333,7 @@ def add(text, name=None, kind=None, next_=None, why="", body="", options=(), rec
                 "name": name or derive_name(text), "next": next_, "created": int(now), "updated": int(now), "log": []}
         for key, value in (("body", body), ("words", words), ("due", due), ("pr", pr), ("rec", rec),
                            ("requests", list(requests)), ("workers", list(workers)), ("links", list(links)),
-                           ("stakes", list(stakes))):
+                           ("stakes", list(stakes)), ("waiting", _check_waiting(waiting))):
             if value:
                 item[key] = value
         if auto:
@@ -367,11 +378,13 @@ def edit(item_id, now=None, **fields) -> dict:
                 value = parse_stakes(value)
             elif key == "pr":
                 value = pr_key(value)
+            elif key == "waiting":
+                value = _check_waiting(value)
             elif key == "body" and len(value) > BODY_MAX:
                 raise UserError(f"the body is {len(value)} characters; at most {BODY_MAX}")
             if key == "auto" and value is False:
                 item.pop("auto", None)
-            elif value in ("", None, []) and key in ("due", "pr", "stakes", "body"):
+            elif value in ("", None, []) and key in ("due", "pr", "stakes", "body", "waiting"):
                 item.pop(key, None)
             else:
                 item[key] = value
@@ -707,6 +720,7 @@ def _configure(p):
     a.add_argument("--stakes", action="append", default=[])
     a.add_argument("--auto", action="store_true")
     a.add_argument("--fyi", action="store_true")
+    a.add_argument("--waiting", help="the resource it waits on (env, vm, load): a linked thread shows paused")
     a.add_argument("--preview", action="append", default=[], metavar="FILE|DIR",
                    help=f"local HTML its full view embeds, copied into the state dir and served sandboxed; at most {PREVIEWS_MAX}")
     a.add_argument("--words-file")
@@ -714,6 +728,7 @@ def _configure(p):
     e.add_argument("id")
     for flag in ("--title", "--name", "--kind", "--next", "--why", "--body", "--due", "--pr", "--rec", "--words"):
         e.add_argument(flag)
+    e.add_argument("--waiting", help='the resource it waits on (env, vm, load); "" clears it')
     e.add_argument("--body-file")
     e.add_argument("--words-file")
     e.add_argument("--option", action="append")
@@ -769,13 +784,13 @@ def _run(args):
     action = args.action
     if action == "add":
         item = add(args.title, args.name, args.kind, args.next, args.why or "", _body(args) or "", args.option, args.rec,
-                   args.auto, args.stakes, args.due, _words(args), args.request, args.worker, args.pr, args.link, args.fyi, previews=args.preview)
+                   args.auto, args.stakes, args.due, _words(args), args.request, args.worker, args.pr, args.link, args.fyi, previews=args.preview, waiting=args.waiting)
         print(f"{item['id']} {item['name']}")
     elif action == "edit":
         item = edit(args.id, text=args.title, name=args.name, kind=args.kind, next=args.next, why=args.why,
                     body=_body(args), due=args.due, pr=args.pr, rec=args.rec, words=_words(args), options=args.option,
                     requests=args.request, workers=args.worker, links=args.link, stakes=args.stakes,
-                    auto=True if args.auto else False if args.no_auto else None)
+                    auto=True if args.auto else False if args.no_auto else None, waiting=args.waiting)
         print(f"{item['id']} {item['name']}")
     elif action == "body":
         item = edit(args.id, body=_read(args.file).strip("\n"))

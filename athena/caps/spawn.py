@@ -608,6 +608,8 @@ def _configure(p):
     p.add_argument("--timeout", type=float, default=120.0)
     p.add_argument("--cloud", action="store_true",
                    help="run it as a Claude Code cloud session on the branch, pushed first, instead of a local worktree and window")
+    p.add_argument("--slack-thread", metavar="CHANNEL:TS",
+                   help="link the worker to this Slack thread, whose root's status reaction athena then keeps (athena thread)")
     p.add_argument("--json", action="store_true")
 
 
@@ -626,10 +628,20 @@ def _run(args):
             raise UserError(f"cannot read the goal file {args.goal_file}: {exc}")
     if args.workflow_size and not args.ultracode:
         raise UserError("--workflow-size needs --ultracode")
+    threads = caps.get("threads") if args.slack_thread else None
+    if args.slack_thread:
+        if not threads:
+            raise UserError("--slack-thread needs the threads capability, which is off in config")
+        thread = threads.parse_thread(args.slack_thread)  # checked before anything launches
     out = spawn(caps.CTX, args.repo, args.branch, args.name, args.brief, args.goal, args.prompt, args.linear, args.title,
                 args.model, args.effort, args.force, not args.no_setup, args.ultracode, args.workflow_size,
                 not args.skip_brief_check, not args.no_gate, not args.no_fetch, args.timeout,
                 force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start, cloud=args.cloud)
+    if threads:
+        try:
+            threads.link(f"worker:{args.name}", *thread)
+        except UserError as exc:
+            print(f"warning: {args.name} launched, but its Slack thread was not linked: {exc}", file=sys.stderr)
     if out.get("cloud"):
         return _say_cloud(args, out)
     _say_trust(out)
