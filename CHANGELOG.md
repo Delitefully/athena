@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`athena hq rotate` works when HQ's Claude is gone.** It used to wait for a dead HQ to be idle, and skipped every time as "busy or
+  someone is typing", so `athena hq` kept bringing the old conversation back. Now it starts a fresh HQ from the handoff at once. A live
+  HQ that is busy or has text in its box is still left alone, and so is one whose state can't be read. A skipped rotation says the
+  real reason in `logs/hq-restart.log`, and two rotations at once start one HQ.
+- **`athena hq` and `athena hq rotate` notice an HQ that runs in the background.** Claude won't resume a conversation that one of its
+  background sessions holds, so `athena hq` used to open a window that ended at once, then time out. Now it starts nothing and prints
+  the `claude attach` and `claude stop` commands for that session. `rotate` waits for it to finish its turn, stops it only when it is
+  known to be idle, and never stops any other session. See `docs/commands.md`.
+
 - **Cloud workers have a limit of their own.** `athena spawn --cloud` no longer counts toward the local worker cap
   (`max_workers`, `hard_cap`): cloud workers count toward `rex.cloud_workers` (40 by default) alone, so local workers at
   their cap no longer hold up a cloud one, and cloud workers take no local slot. `athena status` shows the local and cloud

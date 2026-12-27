@@ -302,6 +302,7 @@ class DeadHQ(Case):
     def test_a_background_hq_that_does_not_stop_gets_no_second_hq(self):
         self.background()
         (self.tmp / "stop-fails").write_text("")
+        self.patch(agents.stop_background, "__defaults__", (0.5,))
         with self.assertRaisesRegex(UserError, "`claude stop abcd1234` did not end it"):
             hq.rotate("threads")
         self.assertEqual(self.launched, [])

@@ -683,6 +683,61 @@ def session_id(pid):
     return data.get("sessionId") if isinstance(data, dict) else None
 
 
+def _claude(*args, timeout=20) -> str:
+    """What `claude <args>` printed. Raises Unknown when it can't be run, fails or takes too long."""
+    said = f"`claude {args[0]}`"
+    try:
+        done = subprocess.run([*shlex.split(str(config.rex("claude"))), *args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise Unknown(f"{said} did not answer: {type(exc).__name__}")
+    if done.returncode:
+        raise Unknown(f"{said} failed ({done.returncode}): {(done.stderr or done.stdout).strip()[-200:]}")
+    return done.stdout
+
+
+def holder(session):
+    """The running session that has conversation `session` open, a background one first, as `claude agents --json` lists it, or None.
+    Raises Unknown when Claude can't say: no answer is never no session."""
+    try:
+        listed = json.loads(_claude("agents", "--json"))
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list) or not all(isinstance(e, dict) for e in listed):
+        raise Unknown("`claude agents --json` printed no list of sessions")
+    found = [e for e in listed if session and e.get("sessionId") == session]
+    return next((e for e in found if in_background(e)), found[0] if found else None)
+
+
+def in_background(entry) -> bool:
+    """Whether a `holder` is a background session with an id that `claude attach` and `claude stop` take."""
+    return entry.get("kind") == "background" and bool(re.fullmatch(r"\w[\w-]*", str(entry.get("id") or "")))
+
+
+def background_idle(entry) -> bool:
+    """Known to be idle, so that stopping it ends no work: its turn is done, and its job's own file counts nothing in flight or queued.
+    Anything else, a file that can't be read among it, is not known."""
+    if (entry.get("status"), entry.get("state")) != ("idle", "done"):
+        return False
+    job = store.read_dict(claude_dir() / "jobs" / entry["id"] / "state.json")
+    flight = job.get("inFlight")
+    return job.get("sessionId") == entry.get("sessionId") and isinstance(flight, dict) and (flight.get("tasks"), flight.get("queued")) == (0, 0)
+
+
+def stop_background(entry, timeout=15.0) -> bool:
+    """`claude stop` on a `holder` just looked up, only a background one known to be idle. True once nothing holds its conversation,
+    which is kept and can be resumed."""
+    if not in_background(entry) or not background_idle(entry):
+        return False
+    _claude("stop", entry["id"])
+    deadline = time.monotonic() + timeout
+    while holder(entry["sessionId"]):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
 def registry_entry(name=None, session=None):
     try:
         files = list((claude_dir() / "sessions").glob("*.json"))
