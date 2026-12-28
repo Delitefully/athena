@@ -243,9 +243,11 @@ def _wait_started(backend, record, timeout):
 def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, linear=None, title=None, model=None,
           effort=None, force=False, setup=True, ultracode=False, workflow_size=None, brief_check=True, gate=True,
           fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude", no_pr=False,
-          start=None, cloud=False) -> dict:
+          start=None, cloud=False, environment=None) -> dict:
     repo = Path(os.path.expanduser(str(repo))).resolve()
     agent = agent or "claude"
+    if environment and not cloud:
+        raise SpawnError("--environment needs --cloud: it names the Claude Code cloud environment a cloud session runs on")
     _check_agent(agent, ultracode)
     if cloud:
         _check_cloud(agent, ultracode, model, effort, goal, prompt)
@@ -301,7 +303,8 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
     if start and not gitops.ok(repo, "rev-parse", "--verify", "--quiet", f"{start}^{{commit}}"):
         raise SpawnError(f"--start {start}: no such commit in {repo}")
     if cloud:
-        return _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped)
+        return _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
+                            environment)
     path = config.path("worktree_root") / repo.name / gitops.slug(branch)
     if path.exists():
         raise SpawnError(f"{path} already exists; retire the old worker first")
@@ -413,8 +416,9 @@ def _check_cloud(agent, ultracode, model, effort, goal, prompt):
         raise SpawnError("--cloud needs --goal (with --brief) or --prompt: a cloud session starts with its task")
 
 
-def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped) -> dict:
-    """The branch pushed, then `claude --cloud` with the brief and goal as its task. Nothing local stays but its Rex window, `☁ <name>`
+def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
+                 environment=None) -> dict:
+    """The branch pushed, then `claude --cloud` with the brief and goal as its task, on `environment` when one is given. Nothing local stays but its Rex window, `☁ <name>`
     in its repo's session, which shows the session: no worktree. It counts toward the cloud limit, not the local worker cap or this
     Mac's budget."""
     cloud = caps.get("cloud")
@@ -430,6 +434,8 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
               "backend": None, "label": label_for(name, title, linear, branch), "cloud": True}
     if no_pr:
         record["no_pr"] = True
+    if environment:
+        record["environment"] = environment
     if skipped:
         record["brief_check_skipped"] = skipped
     with store.locked("locks/spawn.lock"):
@@ -442,7 +448,7 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
         old = store.path("workers", f"{name}.json")
         if old.exists():
             os.replace(old, old.with_name(f"{name}.json.prev"))
-        made = cloud.launch(repo, branch, text)
+        made = cloud.launch(repo, branch, text, environment=environment)
     except (cloud.CloudError, gitops.GitError, OSError) as exc:
         ledger.append("failed", name, reason=str(exc), cleaned=True)
         raise SpawnError(f"launch of {name} failed: {exc}")
@@ -613,6 +619,9 @@ def _configure(p):
     p.add_argument("--timeout", type=float, default=120.0)
     p.add_argument("--cloud", action="store_true",
                    help="run it as a Claude Code cloud session on the branch, pushed first, instead of a local worktree and window")
+    p.add_argument("--environment", metavar="ID",
+                   help="with --cloud: the Claude Code cloud environment its session runs on, passed to `claude --cloud "
+                        "--environment` as written (Claude Code takes self-hosted ccpool_... ids)")
     p.add_argument("--slack-thread", metavar="CHANNEL:TS",
                    help="link the worker to this Slack thread, whose root's status reaction athena then keeps (athena thread)")
     p.add_argument("--json", action="store_true")
@@ -641,7 +650,8 @@ def _run(args):
     out = spawn(caps.CTX, args.repo, args.branch, args.name, args.brief, args.goal, args.prompt, args.linear, args.title,
                 args.model, args.effort, args.force, not args.no_setup, args.ultracode, args.workflow_size,
                 not args.skip_brief_check, not args.no_gate, not args.no_fetch, args.timeout,
-                force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start, cloud=args.cloud)
+                force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start, cloud=args.cloud,
+                environment=args.environment)
     if threads:
         try:
             threads.link(f"worker:{args.name}", *thread)
@@ -669,10 +679,11 @@ def _say_cloud(args, out):
     if args.json:
         print(json.dumps(out, indent=1))
         return 0
+    on = f" on environment {out['environment']}" if out.get("environment") else ""
     if out.get("session_url"):
-        print(f"{args.name} is running as a cloud session on {out['branch']}: {out['session_url']}")
+        print(f"{args.name} is running as a cloud session on {out['branch']}{on}: {out['session_url']}")
     else:
-        print(f"{args.name} was launched as a cloud session on {out['branch']}, but `claude --cloud` printed no session link, so "
+        print(f"{args.name} was launched as a cloud session on {out['branch']}{on}, but `claude --cloud` printed no session link, so "
               f"`athena send` can't reach it. Find it at claude.ai/code. It said: {out.get('said') or 'nothing'}")
     print(f"its report arrives as a commit on {out['branch']}; athena status {args.name} shows it")
     if out.get("cloud_pane"):

@@ -182,8 +182,14 @@ def _on_terminal(argv, cwd, timeout):
     return proc.returncode, _plain(raw).strip(), why
 
 
-def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT) -> dict:
-    """`claude --cloud "<task>"`, run in a throwaway worktree on the branch, which is removed whatever happens. A local branch of
+def launch_argv(text, environment=None) -> list:
+    """The command that makes the session: the task, then the cloud environment it runs on, if one was named."""
+    return [*_claude(), "--cloud", text, *(["--environment", environment] if environment else [])]
+
+
+def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None) -> dict:
+    """`claude --cloud "<task>"` (with `--environment <id>` when one is given), run in a throwaway worktree on the branch, which is
+    removed whatever happens. A local branch of
     that name is used if there is one (it must match origin's), else one is made tracking origin's."""
     place = tempfile.mkdtemp(prefix="athena-cloud-")
     os.rmdir(place)  # git makes the folder
@@ -205,7 +211,7 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT) -> dict:
             except trust.TrustError:
                 pass
         try:
-            code, said, why = _on_terminal([*_claude(), "--cloud", text], place, timeout)
+            code, said, why = _on_terminal(launch_argv(text, environment), place, timeout)
         except OSError as exc:
             raise CloudError(f"`claude --cloud` did not run: {exc}")
         if why == "timeout":

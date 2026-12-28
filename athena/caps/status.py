@@ -67,7 +67,7 @@ def row(worker, hook, alive, stat=None, seen=None) -> dict:
                 f"its {'Pi' if agents.agent_of(worker) == 'pi' else 'Claude'} is stopped and not reading input" if str(stat or "").startswith("T") else (
                     "its goal may not have arrived: resume --resend" if worker.get("goal_unconfirmed") else None)),
             "athena_review": worker.get("review"), "ultracode": bool(worker.get("ultracode")), "agent": agents.agent_of(worker),
-            "cloud": bool(worker.get("cloud")), "session_url": worker.get("session_url"),
+            "cloud": bool(worker.get("cloud")), "session_url": worker.get("session_url"), "environment": worker.get("environment"),
             "background": background, "urgency": URGENCY.get(state, 3)}
 
 
@@ -157,7 +157,8 @@ def _line(r) -> str:
 
 def _detail(r) -> list:
     report = r.get("report") or r.get("last_report") or {}
-    where = (f"  cloud session {r.get('session_url') or '-'}" if r.get("cloud") else
+    where = (f"  cloud session {r.get('session_url') or '-'}" + (f"  environment {r['environment']}" if r.get("environment") else "")
+             if r.get("cloud") else
              f"  session {(r.get('session') or {}).get('id') or '-'}  path {r.get('path')}")
     lines = [_line(r), where]
     if r.get("summary"):
