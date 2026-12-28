@@ -29,6 +29,8 @@ def classify(spaces, workers, hq_space) -> list:
     for worker in sorted(workers.values(), key=lambda w: float(w.get("spawned") or 0)):
         if worker.get("space") and worker.get("backend"):
             by_space.setdefault(worker["space"], []).append(worker)
+        elif (worker.get("cloud_pane") or {}).get("space"):  # a cloud worker's window, in its repo's session
+            by_space.setdefault(worker["cloud_pane"]["space"], []).append(worker)
     rows = []
     for space in spaces:
         held = by_space.get(space["id"]) or []
@@ -115,6 +117,7 @@ def _configure(p):
 
 def _open(ctx, name):
     record = store.read_dict(store.path("hq.json")) if name == "hq" else (ledger.get(name) or {})
+    record = record if record.get("space") else record.get("cloud_pane") or {}
     if not record.get("space"):
         raise UserError(f"no session on record for {name}")
     ctx.backend.focus(record["space"], record.get("window"))

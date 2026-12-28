@@ -428,8 +428,10 @@ transcripts that holds their shape and cost, never their text ([docs/flame.md](d
 the tail of each busy worker's screen, redrawn from status. It is for a glance, never for typing.
 
 **Cloud workers** (`athena spawn --cloud`, `athena/caps/cloud.py`) run as Claude Code cloud sessions (`claude --cloud`) on
-their pushed branch, with no worktree, window or hooks here. Their ledger record has `cloud: true` and the session's link,
-and no `space`, so everything that walks Rex places passes them by. The capability's `tick` fetches each one's branch and
+their pushed branch, with no worktree or hooks here. Their ledger record has `cloud: true` and the session's link, and no
+`space`, so everything that walks Rex places passes them by. Their Rex window, `☁ <name>` in the repo's session, running
+`athena cloud-pane <name>`, is on record apart, as `cloud_pane`: only the cloud capability (spawn, retire, its `tick` and its
+doctor check) and `sessions` read it. The capability's `tick` fetches each one's branch and
 writes the report commit it finds to `workers/<name>.json`, so status, the watch and the dash read it as a gate's report.
 `send` and `retire` take their own path for them ([docs/commands.md](docs/commands.md#athena-spawn---cloud)).
 

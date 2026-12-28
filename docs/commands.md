@@ -42,7 +42,7 @@ athena spawn --agent pi --repo <path> --branch <branch> --name <name> --brief <f
 
 ## `athena spawn --cloud`
 
-Runs the worker as a Claude Code cloud session (Claude Code on the web) instead of a local worktree and Rex window:
+Runs the worker as a Claude Code cloud session (Claude Code on the web) instead of a local worktree and Claude:
 
 ```
 athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr]
@@ -55,8 +55,8 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   `claude --cloud` refuses to start a session without an interactive terminal, so spawn runs it on a pseudo-terminal of its
   own. The folder is marked trusted first, as a local worker's is; if Claude's trust prompt comes anyway, the launch fails
   at once and says so. One that keeps running after letting go of its terminal is killed 10 s later, with anything it
-  started; the launch stands if it had printed its session link. Nothing stays on this Mac: no worktree, no branch, no
-  window, no settings file.
+  started; the launch stands if it had printed its session link. Nothing stays on this Mac but its Rex window (below): no
+  worktree, no branch, no settings file.
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
   in words, and how to work from there: commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
@@ -84,8 +84,28 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
 - **Messages.** `athena send <w> "<text>"` and `athena nudge` go through Claude Code's documented follow-up, `claude -p
   "<text>" --cloud <session>`. A slash command, `athena keys` and `athena screen` are refused: there is no terminal here.
   HQ's SendMessage doesn't reach a cloud session. `athena amend <w> --no-pr` works; a new condition is sent with `athena send`.
+- **Its Rex window.** Spawn opens a window named `☁ <name>` in the repo's Rex session, beside its local workers', running
+  `athena cloud-pane <name>`. The pane shows the session's claude.ai link, how to watch it, and the worker's status as
+  `athena status <w>` has it, report included, redrawn every 15 s. Enter in the pane opens Claude Code's live view of the
+  session, `claude --cloud <session>`, which shows it working and takes what you type; quitting that view comes back to
+  the status, and the session runs on. Two things to know before pressing Enter:
+  - While the live view is open, this Mac is attached to the session, and the session can ask to run tools here (commands,
+    hooks, local files). It asks first. That ends the isolation described under **Warning** for as long as you watch, which
+    is why the view opens only when asked, not by default. It is also a local `claude` process per window.
+  - Attaching to an existing cloud session is not open to every account yet. Where it isn't, Claude Code says so in the
+    pane (`Attaching to an existing cloud session is not enabled for your account`), and Enter brings the status back.
+    `claude --teleport` is no substitute: it pulls a local copy of the session that diverges from the cloud one.
+
+  `athena cloud-pane <w> --once` prints the pane once. The window is only a view: closing it never retires the worker, and
+  the worker's place in Rex is kept apart from a local worker's (`cloud_pane` in the ledger), so `send`, the watch's
+  close-means-retire and revive's relaunch never take it for a Claude here. After a Rex restart, which keeps the window but
+  drops what it ran, the pane stops beating, and the watch opens it again in a new window within about two minutes. A
+  window that is gone is the doctor's: `cloud-pane:<name>` fails, and its repair opens it again. If Rex is down at spawn,
+  the session is launched all the same, and spawn says the doctor will make the window. `athena sessions` counts a repo
+  session holding only cloud windows as a worker's, never an orphan to close.
 - **Retire.** Claude Code documents no command to stop or archive a cloud session. `athena retire <w>` records the worker
-  retired, never touches its branch, and prints the session's link to archive it by hand.
+  retired, closes its Rex window (and the repo's session, if that was its last window), never touches its branch, and
+  prints the session's link to archive it by hand.
 
 ## `athena spawn --start <ref>`
 

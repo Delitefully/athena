@@ -245,7 +245,7 @@ def retire(ctx, name, force=False, keep_worktree=False, grace=8.0) -> dict:
         cloud = ctx.cap("cloud")
         if not cloud:
             raise RetireError(f"{name} is a cloud worker and the cloud capability is off, so it can't be retired here")
-        return cloud.retire(name, {**worker, "name": name})
+        return cloud.retire(name, {**worker, "name": name}, ctx.backend)
     path, repo = worker.get("path"), worker.get("repo")
     if any(w.get("path") == path and w["name"] != name for w in ledger.live()):
         path = None
