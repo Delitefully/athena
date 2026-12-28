@@ -238,6 +238,30 @@ sudo <athena>/scripts/memory-helper/uninstall.sh
 - **`athena doctor`** has a `memory-helper` line: that extension's memory now, or that the helper is not installed (which is no failure), or
   that it has stopped writing.
 
+## `athena hq`, `athena hq rotate`
+
+`athena hq` (or `athena hq open`) shows HQ, or brings it back on its last conversation when its Claude is gone. `athena hq rotate` replaces
+HQ with a fresh one that starts from a handoff; what it does then is written to `logs/hq-restart.log` in the state dir. What each does depends on
+where HQ's Claude is:
+
+| HQ's Claude | `athena hq` | `athena hq rotate` |
+|---|---|---|
+| runs in its window, idle, nothing typed | shows it | ends it and starts a fresh one |
+| runs in its window, busy or with text in its box | shows it | waits up to two minutes, then skips |
+| gone: it ended, crashed or was stopped | resumes its conversation | starts a fresh one |
+| runs in the background, idle | starts nothing; prints how to attach to it or stop it | stops it and starts a fresh one |
+| runs in the background, busy or not known to be idle | starts nothing; prints how to attach to it or stop it | waits up to two minutes, then skips |
+| can't be told, as `ps` or Rex doesn't answer | starts nothing | skips |
+| gone, but `claude agents` doesn't answer | resumes its conversation, and says it could not check | skips |
+
+- **In the background** means a Claude Code background session, as `claude agents` lists them, that holds HQ's own conversation. Claude
+  won't resume a conversation while one does. `claude attach <id>` opens it. `claude stop <id>` ends it, with any work in progress, and
+  keeps the conversation, so `athena hq` can then resume it.
+- **Known to be idle** means its turn is done and nothing it started is running or queued. Only a session with HQ's conversation id is ever stopped.
+- **A skipped rotation changes nothing** but `handoff.md`, and its line in the log says why. The old conversation of one that went through
+  is `previous_session` in `hq.json`.
+- **After a launch that failed**, so HQ has no process on record, `rotate` skips and says so: run `athena hq` first.
+
 ## `athena brief check <brief> [--goal "<condition>"] [--no-pr]`
 
 Flags wording a goal evaluator could never call met. `--goal` also flags a goal that needs a SendMessage to succeed, and one that asks for a typed `ATHENA-REPORT` line, since a worker files its report with `athena report`. A brief whose GOAL, SCOPE (its `Out:` side too), FORBIDDEN or NOTES forbids pushing or opening a PR is flagged unless `--no-pr` is given, since that worker's DONE would be refused; with `--no-pr`, a goal that asks for a PR is flagged instead. It reads words, so a brief that only mentions work with no PR can be flagged too. Exit 1 on any problem. `athena spawn` runs it, and `--skip-brief-check` overrides it.

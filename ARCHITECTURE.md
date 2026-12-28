@@ -153,7 +153,9 @@ Files: `athena/caps/hq.py`, `prompts/hq.md`, `plugin/`.
 
 1. Takes `locks/hq.lock`, so only one HQ starts on a state dir.
 2. If HQ's Claude is already running, it only relabels and focuses HQ's session.
-3. Otherwise it starts Claude in HQ's session (a new window in the recorded session if it still exists, else a new
+3. If a Claude background session holds HQ's conversation, which Claude then won't resume, it starts nothing and prints the
+   commands that attach to that session or stop it.
+4. Otherwise it starts Claude in HQ's session (a new window in the recorded session if it still exists, else a new
    session), resuming HQ's last conversation when there is one (from `hq-start.json`, which HQ's SessionStart hook
    writes, else `hq.json`). The arguments are:
    - `--append-system-prompt-file prompts/hq.md`: the rules that never change;
@@ -162,11 +164,11 @@ Files: `athena/caps/hq.py`, `prompts/hq.md`, `plugin/`.
      `"idleCompaction": false`;
    - `--model <hq_model>` when config `hq_model` is set (`hq open --model` wins over it); with `""`, the default, HQ
      runs on the user's Claude Code default.
-4. Writes `hq.json` (backend, space, window, block, cwd, the Claude arguments, the conversation), keeping the last copy
+5. Writes `hq.json` (backend, space, window, block, cwd, the Claude arguments, the conversation), keeping the last copy
    as `hq.json.prev`.
-5. Once HQ is ready, types its routine prompt: load the athena skill, run `athena status`, check doctor shows the watch
+6. Once HQ is ready, types its routine prompt: load the athena skill, run `athena status`, check doctor shows the watch
    running, then report what is live. The skill's §1 is the rest of the session start.
-6. `athena hq open` then runs a `doctor --fix` pass, starts the dashboard and opens the board, each skippable by a flag.
+7. `athena hq open` then runs a `doctor --fix` pass, starts the dashboard and opens the board, each skippable by a flag.
 
 HQ's state (`hq.state`) is computed from `hq.json` and whether its Claude runs, never stored: `absent`, `running`,
 `gone`, `gone-fresh`, `lost` or `unrecorded`. Doctor reports a gone HQ and never restarts it; `athena hq` opens it again
@@ -547,7 +549,7 @@ when that can't be reached, and then only while HQ is idle with an empty input b
 2. `build_handoff` writes `handoff.md` from athena's state: the fleet, PRs, every open item by name (never cut), the
    threads, the notes tail and the standing orders' path, at most 150 lines.
 3. The rest runs detached (`logs/hq-restart.log`), since HQ asked from its own Bash tool. It waits up to two minutes for
-   HQ to be idle with an empty input box, else skips; `/exit`s HQ's Claude; starts a fresh one with no `--resume`; and
+   HQ to be idle with an empty input box, else skips and says why; `/exit`s HQ's Claude; starts a fresh one with no `--resume`; and
    sends it a prompt, to its new inbox (typed only when that can't be reached), telling it to read `handoff.md` and run
    the session start. The fresh Claude starts in the same block, under the old conversation, which stays there to
    scroll back to. HQ's block runs a relay (`run/<hq>.relay.sh`): it runs the launcher as a child, and runs it again
@@ -556,6 +558,11 @@ when that can't be reached, and then only while HQ is idle with an empty input b
    before, and that window's relay serves the next rotation. With nothing armed, the relay ends with its Claude. The arm
    names its rotation's pid and time: the relay takes it only while it is under 30 s old, or its rotation still runs (under
    10 minutes), and deletes it otherwise, so a killed rotation never brings an unprompted HQ back on the human's own `/exit`.
+   When HQ's Claude is gone there is nothing to wait for or `/exit`, and the fresh one starts in a new window. Gone takes
+   evidence (`_why_not_dead`): a pid on record that is no longer HQ's Claude, and a Rex that answers. Before it launches, the rotation
+   asks `claude agents --json` whether a session still holds HQ's conversation: a background one known to be idle is stopped,
+   anything else, no answer included, skips the rotation. Under `locks/hq.lock` every rotation checks that HQ is still the one
+   it started from, so of two at once one skips.
 4. The old conversation stays resumable, recorded in `hq.json` as `previous_session`, and `threads.md` moves to
    `threads.prev.md`.
 
