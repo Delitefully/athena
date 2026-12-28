@@ -182,9 +182,15 @@ def _on_terminal(argv, cwd, timeout):
     return proc.returncode, _plain(raw).strip(), why
 
 
+PERMISSION_MODE = "auto"  # a cloud session has no one at it to answer a permission prompt, so it starts in auto mode
+
+
 def launch_argv(text, environment=None) -> list:
-    """The command that makes the session: the task, then the cloud environment it runs on, if one was named."""
-    return [*_claude(), "--cloud", text, *(["--environment", environment] if environment else [])]
+    """The command that makes the session: the task, the permission mode it starts in, then the cloud environment it runs on,
+    if one was named. Without `--permission-mode`, the session would start in the mode Claude Code picks for it (Accept edits),
+    where it stalls on a prompt no one is there to answer."""
+    return [*_claude(), "--cloud", text, "--permission-mode", PERMISSION_MODE,
+            *(["--environment", environment] if environment else [])]
 
 
 def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None) -> dict:

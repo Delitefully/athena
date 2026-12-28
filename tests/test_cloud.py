@@ -216,8 +216,16 @@ class Launch(Cloud):
         out = self.launch(environment=ENV)
         args = [line[4:] for line in self.said().splitlines() if line.startswith("arg ")]
         self.assertEqual(args[0], "--cloud")
-        self.assertEqual(args[2:], ["--environment", ENV], "the task first, then the environment it runs on")
+        self.assertEqual(args[2:], ["--permission-mode", "auto", "--environment", ENV],
+                         "the task first, then its permission mode, then the environment it runs on")
         self.assertEqual((out["environment"], ledger.get(NAME)["environment"]), (ENV, ENV))
+
+    def test_the_session_starts_in_auto_mode(self):
+        self.launch()
+        args = [line[4:] for line in self.said().splitlines() if line.startswith("arg ")]
+        self.assertEqual(args[0], "--cloud")
+        self.assertEqual(args[2:4], ["--permission-mode", "auto"], "no one is there to answer a prompt, so it starts in auto mode")
+        self.assertEqual(cloud.launch_argv("task")[-2:], ["--permission-mode", "auto"])
 
     def test_without_an_environment_none_is_passed_or_recorded(self):
         self.launch()
