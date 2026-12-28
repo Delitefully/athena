@@ -234,10 +234,33 @@ class Launch(Cloud):
         self.assertIn("--environment needs --cloud", out.stderr)
         self.assertIsNone(ledger.get("l"))
 
-    def test_spawn_help_lists_the_environment_flag(self):
+    def test_an_environment_that_is_no_id_is_refused_before_anything_is_made(self):
+        for bad in ("", " ", "-x", "--model", "ccpool_01 x", "ccpool_01\n", "ccpool/01"):
+            with self.subTest(environment=bad), self.assertRaisesRegex(UserError, "--environment .* is not an environment id"):
+                self.launch(environment=bad)
+        self.assertIsNone(ledger.get(NAME))
+        self.assertEqual(self.said(), "")
+        self.assertFalse(gitops.ok(self.origin, "show-ref", "--verify", "--quiet", f"refs/heads/{BRANCH}"), "no branch was pushed")
+
+    def test_the_cli_refuses_an_empty_or_option_like_environment(self):
+        for bad in ("", "-x"):
+            with self.subTest(environment=bad):
+                out = self.cli("spawn", "--cloud", "--repo", str(self.repo_path), "--branch", BRANCH, "--name", NAME, "--prompt", "hi",
+                               f"--environment={bad}")
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn(f"--environment {bad!r} is not an environment id", out.stderr)
+        self.assertIsNone(ledger.get(NAME))
+
+    def test_an_empty_environment_without_cloud_is_refused_too(self):
+        with self.assertRaisesRegex(UserError, "--environment needs --cloud"):
+            spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1, environment="")
+        self.assertIsNone(ledger.get("l"))
+
+    def test_spawn_help_says_which_environments_work(self):
         out = self.cli("spawn", "--help")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("--environment", out.stdout)
+        self.assertIn("onlyself-hostedccpool_...idswork", "".join(out.stdout.split()), "however argparse wraps it")
 
     def test_the_cli_names_the_environment_it_runs_on(self):
         args = mock.Mock(json=False)
