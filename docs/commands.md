@@ -53,13 +53,15 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   `--start`, else from what a local worker's branch would start from), adds a throwaway worktree on it, runs
   `claude --cloud` there and removes that worktree, and the local branch it made for it, as soon as the command returns.
   `claude --cloud` refuses to start a session without an interactive terminal, so spawn runs it on a pseudo-terminal of its
-  own. The folder is marked trusted first, as a local worker's is; if Claude's trust prompt comes anyway, the launch fails
+  own. The session starts in auto permission mode (`claude --cloud "<task>" --permission-mode auto`): no one is at a cloud
+  worker to answer a permission prompt, and without the flag it would start in Accept edits and stall at the first one.
+  The folder is marked trusted first, as a local worker's is; if Claude's trust prompt comes anyway, the launch fails
   at once and says so. One that keeps running after letting go of its terminal is killed 10 s later, with anything it
   started; the launch stands if it had printed its session link. Nothing stays on this Mac but its Rex window (below): no
   worktree, no branch, no settings file.
 - **Environment.** `--environment <id>` runs the session on that Claude Code cloud environment: spawn passes it to
-  `claude --cloud "<task>" --environment <id>` as written. Only self-hosted environment ids (`ccpool_…`) work: Claude Code
-  (2.1.x) refuses any other id, including the id of a claude.ai environment, before it makes a session, and that fails the
+  `claude --cloud "<task>" --permission-mode auto --environment <id>` as written. Only self-hosted environment ids
+  (`ccpool_…`) work: Claude Code (2.1.x) refuses any other id, including the id of a claude.ai environment, before it makes a session, and that fails the
   launch. Without the flag, no `--environment` is passed and the session runs on the account's default environment. Spawn
   itself refuses the flag without `--cloud`, and an id that is empty, starts with `-` or has anything but letters, digits,
   `_` and `-`, before it makes anything.
