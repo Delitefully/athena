@@ -472,6 +472,14 @@ class Panes(Cloud):
         retire.retire(caps.CTX, NAME)
         self.assertEqual(ledger.get(NAME)["state"], "retired")
 
+    def test_retire_with_rex_down_retires_it_and_says_the_window_was_left(self):
+        self.launch()
+        data = self.fake()
+        (self.tmp / "fake.json").write_text(json.dumps({**data, "up": False}))
+        out = retire.retire(caps.CTX, NAME)
+        self.assertEqual(ledger.get(NAME)["state"], "retired")
+        self.assertIn("server_down", out["pane_left_open"])
+
     def test_closing_its_window_by_hand_never_retires_the_worker(self):
         self.launch()
         pane = ledger.get(NAME)["cloud_pane"]
