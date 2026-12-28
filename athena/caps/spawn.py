@@ -246,8 +246,10 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
           start=None, cloud=False, environment=None) -> dict:
     repo = Path(os.path.expanduser(str(repo))).resolve()
     agent = agent or "claude"
-    if environment and not cloud:
+    if environment is not None and not cloud:
         raise SpawnError("--environment needs --cloud: it names the Claude Code cloud environment a cloud session runs on")
+    if environment is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", environment):
+        raise SpawnError(f"--environment {environment!r} is not an environment id: letters, digits, _ and -, not starting with -")
     _check_agent(agent, ultracode)
     if cloud:
         _check_cloud(agent, ultracode, model, effort, goal, prompt)
@@ -621,7 +623,7 @@ def _configure(p):
                    help="run it as a Claude Code cloud session on the branch, pushed first, instead of a local worktree and window")
     p.add_argument("--environment", metavar="ID",
                    help="with --cloud: the Claude Code cloud environment its session runs on, passed to `claude --cloud "
-                        "--environment` as written (Claude Code takes self-hosted ccpool_... ids)")
+                        "--environment` as written; only self-hosted ccpool_... ids work")
     p.add_argument("--slack-thread", metavar="CHANNEL:TS",
                    help="link the worker to this Slack thread, whose root's status reaction athena then keeps (athena thread)")
     p.add_argument("--json", action="store_true")

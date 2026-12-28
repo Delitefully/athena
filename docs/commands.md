@@ -58,10 +58,11 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   started; the launch stands if it had printed its session link. Nothing stays on this Mac but its Rex window (below): no
   worktree, no branch, no settings file.
 - **Environment.** `--environment <id>` runs the session on that Claude Code cloud environment: spawn passes it to
-  `claude --cloud "<task>" --environment <id>` as written. Claude Code (2.1.x) takes only self-hosted environment ids
-  (`ccpool_…`) there and refuses any other id, a claude.ai environment's included, before it makes a session; that refusal
-  fails the launch. Without the flag, no `--environment` is passed and the session runs on the account's default
-  environment. It is refused without `--cloud`.
+  `claude --cloud "<task>" --environment <id>` as written. Only self-hosted environment ids (`ccpool_…`) work: Claude Code
+  (2.1.x) refuses any other id, including the id of a claude.ai environment, before it makes a session, and that fails the
+  launch. Without the flag, no `--environment` is passed and the session runs on the account's default environment. Spawn
+  itself refuses the flag without `--cloud`, and an id that is empty, starts with `-` or has anything but letters, digits,
+  `_` and `-`, before it makes anything.
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
   in words, and how to work from there: commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
