@@ -29,6 +29,7 @@ DEFAULTS = {
 ERROR_WAIT = 300  # a link whose Slack call failed waits this long before the next try
 STOP_WAIT = 300  # a rate limit or a dead token: no Slack call for this long
 PR_TTL = 300  # a PR, or its unresolved threads, read from GitHub by this capability is reused this long
+MISS_TTL = 60  # no PR yet, or a failed GitHub read, is reused this long before GitHub is asked again
 _CHANNEL = re.compile(r"^[A-Z][A-Z0-9]{5,20}$")
 _TS = re.compile(r"^\d{1,12}\.\d{1,6}$")
 _ITEM = re.compile(r"^a\d{1,7}$")
@@ -159,13 +160,12 @@ def _cache():
 
 
 def _cached(cache, table, key, now, read):
-    """`read()` at most once in PR_TTL for this key; a failed read (None) is not kept."""
+    """`read()` at most once in PR_TTL for this key, or once in MISS_TTL when it found nothing (no PR yet, or a failed read)."""
     found = (cache.setdefault(table, {}).get(key) or {})
-    if found and now - float(found.get("at") or 0) < PR_TTL:
+    if found and now - float(found.get("at") or 0) < (PR_TTL if found.get("value") is not None else MISS_TTL):
         return found.get("value")
     value = read()
-    if value is not None:
-        cache[table][key] = {"at": now, "value": value}
+    cache[table][key] = {"at": now, "value": value}
     return value
 
 

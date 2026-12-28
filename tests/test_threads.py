@@ -288,6 +288,28 @@ class Facts(Linked):
         self.assertEqual(reduced["labels"], ["preview"])
         self.assertEqual(reduced["pending_checks"], ["deploy-preview"])
 
+    def worker_pr(self, cache, now):
+        return threads._pr_of_worker(prs, "w1", {"repo": "acme/web", "branch": "t/w"}, {}, cache, now)
+
+    def test_no_pr_yet_is_kept_for_miss_ttl_then_read_again(self):
+        cache = {}
+        with mock.patch.object(prs, "summary", return_value=None) as summary:
+            self.assertIsNone(self.worker_pr(cache, 1000.0))
+            self.assertIsNone(self.worker_pr(cache, 1000.0 + threads.MISS_TTL - 1))
+            self.assertEqual(summary.call_count, 1)
+            self.assertIsNone(self.worker_pr(cache, 1000.0 + threads.MISS_TTL))
+            self.assertEqual(summary.call_count, 2)
+
+    def test_a_found_pr_is_kept_for_pr_ttl(self):
+        cache, found = {}, open_pr(branch="t/w", slug="acme/web", number=7)
+        self.assertLess(threads.MISS_TTL, threads.PR_TTL)
+        with mock.patch.object(prs, "summary", return_value=found) as summary:
+            self.assertEqual(self.worker_pr(cache, 1000.0), found)
+            self.assertEqual(self.worker_pr(cache, 1000.0 + threads.PR_TTL - 1), found)
+            self.assertEqual(summary.call_count, 1)
+            self.worker_pr(cache, 1000.0 + threads.PR_TTL)
+            self.assertEqual(summary.call_count, 2)
+
 
 class Sync(Linked):
     def test_a_swap_leaves_exactly_one_mapped_reaction(self):
