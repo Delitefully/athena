@@ -723,7 +723,7 @@ def why_not_idle(entry):
     job = store.read_dict(claude_dir() / "jobs" / entry["id"] / "state.json")
     flight = job.get("inFlight")
     if job.get("sessionId") != entry.get("sessionId") or not isinstance(flight, dict) or not {"tasks", "queued"} <= set(flight):
-        return "its job's file can't be read"
+        return "its job's file doesn't say what is in flight"
     if flight["tasks"] != 0 or flight["queued"] != 0 or flight.get("drainableMonitors"):
         return "it has work running or queued"
     return None

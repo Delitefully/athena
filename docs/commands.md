@@ -251,7 +251,7 @@ where HQ's Claude is:
 | gone: it ended, crashed or was stopped | resumes its conversation | starts a fresh one |
 | runs in the background, idle | starts nothing; prints how to attach to it or stop it | stops it and starts a fresh one |
 | runs in the background, busy or not known to be idle | starts nothing; prints how to attach to it or stop it | waits up to two minutes, then skips |
-| can't be told, as `ps` or Rex doesn't answer | an error, and starts nothing | skips |
+| can't be told, as `ps` or Rex doesn't answer | starts nothing | skips |
 | gone, but `claude agents` doesn't answer | resumes its conversation, and says it could not check | skips |
 
 - **In the background** means a Claude Code background session, as `claude agents` lists them, that holds HQ's own conversation. Claude

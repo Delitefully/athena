@@ -291,6 +291,22 @@ class DeadHQ(Case):
         self.assertEqual(hq.rotate("threads")["outcome"], "rotated")
         self.assertEqual(self.stops(), ["stop abcd1234"])
 
+    def test_a_background_hq_that_moved_to_another_conversation_during_the_wait_is_left_alone(self):
+        """A /clear in an attached background HQ: nothing holds the old conversation any more, but HQ still runs, on the new one."""
+        self.background(status="busy", state="working")
+        self.patch(hq, "TYPING_WAIT", 10)
+
+        def cleared():
+            store.write_json(store.path("hq-start.json"), {"session_id": NEW, "source": "clear"})
+            self.background(session=NEW, status="busy", state="working")
+        timer = threading.Timer(0.5, cleared)
+        timer.start()
+        self.addCleanup(timer.join)
+        with self.assertRaisesRegex(UserError, "^rotation skipped: HQ moved on to another conversation meanwhile"):
+            hq.rotate("threads")
+        self.assertEqual((self.launched, self.stops()), ([], []))
+        self.assertEqual(hq.resumable(), NEW)
+
     def test_a_background_hq_not_known_to_be_idle_is_not_stopped(self):
         for case, reason in (({"status": "busy", "state": "working"}, "it is busy"), ({"status": "idle", "state": "blocked"}, "it is blocked"),
                              ({"status": None, "state": "done"}, "its status is unknown"), ({"tasks": 1}, "it has work running or queued")):
@@ -301,7 +317,7 @@ class DeadHQ(Case):
                     hq.open_hq(focus=False)
         self.background()
         (self.home / ".claude" / "jobs" / "abcd1234" / "state.json").unlink()
-        self.left_alone("its job's file can't be read")
+        self.left_alone("its job's file doesn't say what is in flight")
 
     def test_a_state_that_cant_be_read_once_the_wait_is_over_is_the_reason_given(self):
         for down, reason in ((lambda: fake._save({**fake._load(), "up": False}), "can't be read .*server down"),

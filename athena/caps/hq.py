@@ -293,7 +293,7 @@ def _why_not_quiet(backend, record) -> str:
         now = agents.state(backend, record)
         if now["state"] is None:
             backend.spaces()  # raises when Rex doesn't answer
-            return _why_not_dead(backend) or "HQ's Claude is gone, which was not clear when the rotation began: run `athena hq rotate` again"
+            return _why_not_dead(backend) or "HQ's Claude is no longer in its window: run `athena hq rotate` again"
         if now["state"] not in agents.READY:
             return f"HQ is {now['state']}" + (f" ({now['msg']})" if now.get("msg") else "")
         if agents.typing(backend, record):
@@ -359,6 +359,8 @@ def _replace_dead(record, args, prompt, why, seen) -> dict:
     with store.locked("locks/hq.lock"):
         _same_hq(seen, why)
         held, reason = None, _why_not_dead(ctx.backend)
+        if not reason and resumable() != session:  # a /clear in a background HQ: it may still run, on a conversation not looked for
+            reason = "HQ moved on to another conversation meanwhile"
         if not reason:
             held, reason = _held(session)
         if reason:
