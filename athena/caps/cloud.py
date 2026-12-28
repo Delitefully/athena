@@ -13,6 +13,7 @@ as they read any report. A commit after the report means the worker is working a
 Messages go through Claude Code's documented follow-up, `claude -p "<text>" --cloud <session>`. Claude Code documents no command to
 stop or archive a cloud session, so a retire records the worker retired and says where to archive it by hand.
 """
+import contextlib
 import fcntl
 import json
 import os
@@ -40,7 +41,7 @@ SEND_TIMEOUT = 60
 LOOK_EVERY = 60  # how often a cloud worker's branch is fetched for a new report
 LOG_DEPTH = 50  # how far back a branch is read for its newest report
 MARK = "\u2601"  # ☁, in its Rex window's name
-PANE_EVERY = 15  # how often its pane redraws, and beats
+PANE_EVERY = 5  # how often its pane redraws, and beats
 PANE_STALE = 120  # a pane that hasn't beaten for this long has stopped
 ATTACH_SAID = 30  # how long a failed live view's words stay up
 STOPPED = "its pane stopped (a Rex restart drops what a window ran)"
@@ -453,6 +454,8 @@ def pane_trouble(backend, name, worker, now=None):
     seconds while its block is still there was dropped by a Rex restart, which keeps the block and starts a shell in it. Raises
     BackendError when Rex can't say."""
     pane = worker.get("cloud_pane") or {}
+    if pane.get("space") and pane_quit(name):  # quit with q: left closed until it is opened again
+        return None
     if not pane.get("space") or not pane.get("block"):
         return "no Rex window on record"
     if not backend.has_block(_place(pane), strict=True):
@@ -480,6 +483,7 @@ def open_pane(backend, name, worker, only_if_needed=False, now=None) -> dict:
         pane = {"space": place.space, "window": place.window, "block": place.block, "opened": time.time(),
                 "slept": _slept()}
         ledger.append("update", name, cloud_pane=pane)
+        _quit_marker(name).unlink(missing_ok=True)
         old = worker.get("cloud_pane") or {}
         if old.get("space"):
             try:
@@ -497,6 +501,7 @@ def close_pane(backend, name):
             agents.close(backend, pane)
         ledger.append("update", name, cloud_pane=None)
         _beat(name).unlink(missing_ok=True)
+        _quit_marker(name).unlink(missing_ok=True)
 
 
 def _revive_pane(ctx, worker, now):
@@ -518,6 +523,8 @@ def checks(ctx):
         if not is_cloud(worker) or ledger.is_retiring(worker):
             continue
         name = worker["name"]
+        if pane_quit(name):  # its pane was quit with q, on purpose: neither fine nor to repair
+            continue
         try:
             why = pane_trouble(ctx.backend, name, worker)
         except BackendError:  # the server check speaks for a Rex that doesn't answer
@@ -536,25 +543,96 @@ def attach_argv(worker) -> list:
     return [*_claude(), "--cloud", worker.get("cloud_session") or worker.get("session_url")]
 
 
-def pane_text(name, now=None) -> str:
-    """What its pane shows between looks at the session itself: its link, how to watch it here, and its status as `athena status
-    <name>` has it, report included."""
-    worker = ledger.get(name) or {}
-    head = f"{pane_label(name)}  cloud session on {worker.get('branch') or '-'}"
+def link_of(worker):
+    """The session's claude.ai/code link, or None. A bare session id makes one, as claude.ai/code names its sessions."""
+    if worker.get("session_url"):
+        return worker["session_url"]
+    if worker.get("cloud_session"):
+        return f"https://claude.ai/code/{worker['cloud_session']}"
+    return None
+
+
+NO_LINK = "no session link: its launch printed none. Find the session at claude.ai/code"
+KEYS = "Enter open in browser   w watch live here   q quit"
+
+
+def _report_line(record) -> str:
+    """The newest report in one line: its status, then its summary."""
+    report = record.get("report") or record.get("last_report") or {}
+    if not report:
+        return "none yet"
+    return " ".join(str(bit) for bit in (report.get("status"), report.get("summary")) if bit) or "filed, empty"
+
+
+def pane_view(name, worker, record=None, now=None, said=None, every=None) -> list:
+    """What its pane shows, from its ledger entry and its status record as `athena status <name>` has it: name, branch, state, the
+    last report, the link, and the keys."""
+    record = record or {}
+    lines = [f"{pane_label(name)}  cloud session", ""]
     if worker.get("state") != "live":
-        return f"{head}\n\n{name} is {worker.get('state') or 'not on record'}: this window closes with it."
-    lines = [head, ""]
-    if worker.get("cloud_session") or worker.get("session_url"):
-        lines += [f"open it: {worker.get('session_url') or worker.get('cloud_session')}",
-                  "press Enter to watch it here, live, and type to it (`claude --cloud`, where your account can attach); quit "
-                  "that view to come back. While you watch, the session can ask to run tools on this Mac."]
-    else:
-        lines.append("its launch printed no session link: find it at claude.ai/code")
+        return lines + [f"{name} is {worker.get('state') or 'not on record'}: this window closes with it."]
     status = caps.get("status")
-    if status:
-        lines += ["", *status._detail(status.collect([name])[0])]
+    state = status.state_words(record) if status and record else str(record.get("state") or "unknown")
+    report = record.get("report") or record.get("last_report") or {}
+    lines += [f"  branch   {worker.get('branch') or '-'}",
+              f"  state    {state}" + (f"  ({record['detail']})" if record.get("detail") else ""),
+              f"  report   {_report_line(record)}"]
+    if record.get("summary"):
+        lines.append(f"  last     {record['summary']}")
+    for key in ("verify", "pr"):
+        if report.get(key):
+            lines.append(f"  {key:<8} {report[key]}")
+    for entry in report.get("concerns") or []:
+        lines.append(f"  concern  {entry}")
+    if (record.get("pr") or {}).get("number"):
+        lines.append(f"  pr       #{record['pr']['number']}")
+    lines.append(f"  session  {link_of(worker) or NO_LINK}")
+    lines += ["", KEYS]
+    if said:
+        lines += ["", said]
     stamp = time.strftime("%H:%M:%S", time.localtime(time.time() if now is None else now))
-    return "\n".join(lines + ["", f"refreshed {stamp}, every {PANE_EVERY}s"])
+    return lines + ["", f"refreshed {stamp}, every {every or PANE_EVERY}s"]
+
+
+def pane_text(name, now=None, said=None, every=None) -> str:
+    """Its pane as text, read fresh from the ledger and `athena status`."""
+    worker = ledger.get(name) or {}
+    status = caps.get("status")
+    record = status.collect([name])[0] if status and worker.get("state") == "live" else {}
+    return "\n".join(pane_view(name, worker, record, now, said, every))
+
+
+def pane_key(key, worker):
+    """What a key pressed in the pane does: (action, words to show). Enter opens the link, w the live view, q quits."""
+    if key in ("\r", "\n"):
+        return ("open", None) if link_of(worker) else (None, NO_LINK)
+    if key in ("q", "Q"):
+        return "quit", None
+    if key in ("w", "W"):
+        return ("watch", None) if (worker.get("cloud_session") or worker.get("session_url")) else (None, NO_LINK)
+    return None, None
+
+
+def open_link(url) -> str:
+    """Opens `url` in the browser, macOS's `open` (xdg-open elsewhere). Returns what to show."""
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        done = subprocess.run([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"could not open the link ({exc}): {url}"
+    if done.returncode != 0:
+        return f"could not open the link ({(done.stderr or '').strip() or f'exit {done.returncode}'}): {url}"
+    return f"opened {url}"
+
+
+def _quit_marker(name):
+    return store.path("run", f"cloud-pane-{name}.quit")
+
+
+def pane_quit(name) -> bool:
+    """Whether its pane was quit with q: the watch and the doctor then leave its window be."""
+    return _quit_marker(name).exists()
 
 
 def _beating(name, every):
@@ -569,39 +647,81 @@ def _beating(name, every):
     threading.Thread(target=keep_beating, daemon=True).start()
 
 
-def _enter_within(timeout) -> bool:
-    """Whether Enter was pressed in the pane within `timeout` seconds."""
+def _key_within(timeout):
+    """The key pressed in the pane within `timeout` seconds, or None."""
     try:
         ready, _, _ = select.select([sys.stdin], [], [], timeout)
     except (OSError, ValueError):  # no terminal to read
         time.sleep(timeout)
-        return False
+        return None
     if not ready:
-        return False
-    line = sys.stdin.readline()
-    if not line:  # at its end: no key will come
-        time.sleep(timeout)
-    return bool(line)
-
-
-def _attach(argv, cwd):
-    """The live view, until it is quit. One that fails (an account that can't attach yet, say) leaves what it said on screen a while."""
+        return None
     try:
-        code = subprocess.run(argv, cwd=cwd).returncode
-    except OSError as exc:
-        print(f"`claude --cloud` did not run: {exc}")
-        code = None
+        key = os.read(sys.stdin.fileno(), 1).decode(errors="replace")
+    except OSError:
+        key = ""
+    if not key:  # at its end: no key will come
+        time.sleep(timeout)
+        return None
+    return key
+
+
+def _attach(argv, cwd, terminal=None):
+    """The live view, until it is quit. One that fails (an account that can't attach yet, say) leaves what it said on screen a while."""
+    with (terminal.cooked() if terminal else contextlib.nullcontext()):
+        try:
+            code = subprocess.run(argv, cwd=cwd).returncode
+        except OSError as exc:
+            print(f"`claude --cloud` did not run: {exc}")
+            code = None
     if code != 0:
-        print(f"\nthe live view ended{f' (exit {code})' if code is not None else ''}; Enter comes back to the status")
-        _enter_within(ATTACH_SAID)
+        print(f"\nthe live view ended{f' (exit {code})' if code is not None else ''}; any key comes back to the status")
+        _key_within(ATTACH_SAID)
 
 
-def serve_pane(name, every=PANE_EVERY, out=None, enter_within=_enter_within, attach=_attach, rounds=None) -> int:
-    """Its pane, redrawn every `every` seconds until it is retired; Enter opens the live session, and quitting that comes back here."""
+class _Keys:
+    """The pane's terminal, read a key at a time with nothing echoed, and given back as it was on the way out."""
+    def __init__(self, stream=None):
+        self.fd, self.saved = None, None
+        stream = stream or sys.stdin
+        try:
+            if stream.isatty():
+                self.fd = stream.fileno()
+                self.saved = termios.tcgetattr(self.fd)
+        except (OSError, ValueError, termios.error):
+            self.fd = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            import tty
+            tty.setcbreak(self.fd)
+            sys.stdout.write("\x1b[?25l")  # no cursor
+            sys.stdout.flush()
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+            sys.stdout.write("\x1b[?25h")
+            sys.stdout.flush()
+
+    @contextlib.contextmanager
+    def cooked(self):
+        """As it was, for the live view, then back to a key at a time."""
+        self.__exit__()
+        try:
+            yield
+        finally:
+            self.__enter__()
+
+
+def serve_pane(name, every=PANE_EVERY, out=None, key_within=_key_within, opener=open_link, attach=_attach, rounds=None) -> int:
+    """Its pane, redrawn every `every` seconds until it is retired or quit. Enter opens the session's link in the browser, w its live
+    view here (quitting that comes back), q ends the pane."""
     out = out or sys.stdout
+    said = None
     while True:
-        text = pane_text(name)
-        out.write("\x1b[H\x1b[2J" + text + "\n")
+        out.write("\x1b[H\x1b[2J" + pane_text(name, said=said, every=every) + "\n")
         out.flush()
         try:
             beat(name)
@@ -614,10 +734,25 @@ def serve_pane(name, every=PANE_EVERY, out=None, enter_within=_enter_within, att
             rounds -= 1
             if rounds <= 0:
                 return 0
-        if enter_within(every) and (worker.get("cloud_session") or worker.get("session_url")):
+        key = key_within(every)
+        if key is None:  # no key: a redraw, what was said stays
+            continue
+        action, said = pane_key(key, worker)
+        if action == "quit":
+            try:
+                store.write_json(_quit_marker(name), {"at": time.time()})
+            except OSError:
+                pass
+            out.write("\x1b[H\x1b[2J")
+            out.flush()
+            return 0
+        if action == "open":
+            said = opener(link_of(worker))
+        elif action == "watch":
             out.write(f"\x1b[H\x1b[2Jopening {name}'s cloud session...\n")
             out.flush()
             attach(attach_argv(worker), worker.get("repo") or None)
+            said = None
 
 
 def _pane_configure(p):
@@ -632,8 +767,10 @@ def _pane_run(args):
     if args.once:
         print(pane_text(args.worker))
         return 0
+    _quit_marker(args.worker).unlink(missing_ok=True)
     _beating(args.worker, PANE_EVERY)
-    return serve_pane(args.worker)
+    with _Keys() as keys:
+        return serve_pane(args.worker, attach=lambda argv, cwd: _attach(argv, cwd, keys))
 
 
 def commands():
