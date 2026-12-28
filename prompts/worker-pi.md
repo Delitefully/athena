@@ -61,4 +61,6 @@ athena report --status DONE|DONE_WITH_CONCERNS|IN_PROGRESS|NEEDS_CONTEXT|BLOCKED
 
 It fills in your worktree's HEAD and your branch's open PR itself, and prints `report filed: ...`. If it prints `not filed: ...` instead, fix what it says and run it again. Then end your turn with a short plain-language summary of what you did, in a sentence or two.
 
+When what stops you is a resource you wait on (an env slot, a VM, the Mac's load), not a question, add `--waiting <resource>` to a `BLOCKED` or `IN_PROGRESS` report, as `--waiting env`.
+
 Each `--decision` and `--concern` is one short line, about 80 characters or fewer. Use `DONE_WITH_CONCERNS` when the goal is met but something deserves a human look. A repo with no GitHub remote needs no PR.

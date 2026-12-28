@@ -81,6 +81,8 @@ athena report --status DONE|DONE_WITH_CONCERNS|IN_PROGRESS|NEEDS_CONTEXT|BLOCKED
 It fills in your worktree's HEAD and your branch's open PR itself, and prints `report filed: ...`. If it prints `not filed: ...` instead, fix what it says and run it again.
 3. End your turn with a short plain-language summary of what you did, in a sentence or two, with no JSON and no report line.
 
+When what stops you is a resource you wait on (an env slot, a VM, the Mac's load), not a question, add `--waiting <resource>` to a `BLOCKED` or `IN_PROGRESS` report, as `--waiting env`.
+
 Each `--decision` and `--concern` is one short line, about 80 characters or fewer: name the decision or the concern, not its justification. The reasons go in the PR body or the SendMessage, never in the report. Longer entries are cut with an ellipsis when drawn.
 
 - Good: `--decision "Stacked PR 2 on PR 1's branch"`, `--concern "CI not run on the rebased head"`

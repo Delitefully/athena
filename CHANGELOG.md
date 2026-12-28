@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **athena keeps a Slack thread's status reaction itself.** `athena thread link <worker|item> <channel> <ts>`, or `athena spawn
+  --slack-thread <channel>:<ts>`, ties a thread to its work. Each watch loop computes its status by fixed rules from the ledger,
+  the worker's report, its PR, the linked items and HQ's review, and swaps the root's reaction when it changed, so exactly one
+  mapped reaction remains. `athena thread list` shows each link's status, and `athena thread sync --dry-run` the planned swaps
+  without writing to Slack. `athena report --waiting` and `athena item --waiting` say work waits on a resource. The token needs
+  the `reactions:read` and `reactions:write` scopes. See `docs/commands.md` and `docs/configuration.md`.
+
 - **`athena hq rotate` works when HQ's Claude is gone.** It used to wait for a dead HQ to be idle, and skipped every time as "busy or
   someone is typing", so `athena hq` kept bringing the old conversation back. Now it starts a fresh HQ from the handoff at once. A live
   HQ that is busy or has text in its box is still left alone, and so is one whose state can't be read. A skipped rotation says the

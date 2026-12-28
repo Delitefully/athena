@@ -1,7 +1,8 @@
 """The Slack doorbell: rings `slack-new <id> <n>` when the human's DMs or configured channels have new messages, and
 `slack-new <id> <n> [dm] thread <ts>` for new replies in a thread of a DM, or of a channel's thread the human started or replied
 in. It reads each message's author and time; its text only to test, in memory, whether it addresses Claude or athena
-(`_addressed`), keeping nothing of it but that yes or no. The token only ever goes in an Authorization header of read methods.
+(`_addressed`), keeping nothing of it but that yes or no. The token only ever goes in an Authorization header: of read methods,
+and of the one write athena makes, the thread capability's reactions.add and reactions.remove on a linked thread's root (`post`).
 
 State is in its own slack-rex.json: the old athena's slack.json has its own shape and stays untouched.
 """
@@ -74,22 +75,29 @@ class Client:
 
     def call(self, method, **params) -> dict:
         world.require("Slack")
-        url = f"{API}{method}?" + urllib.parse.urlencode(params)
+        return self._tried(method, f"{API}{method}?" + urllib.parse.urlencode(params), None)
+
+    def post(self, method, **params) -> dict:
+        """A write method, its arguments form-encoded in the body, as Slack asks of writes."""
+        world.require("Slack")
+        return self._tried(method, f"{API}{method}", urllib.parse.urlencode(params).encode())
+
+    def _tried(self, method, url, body) -> dict:
         for pause in (*RETRIES, None):
             try:
-                return self._bounded(method, url)
+                return self._bounded(method, url, body)
             except _Dropped as exc:
                 if pause is None or time.time() + pause >= self.deadline:
                     raise SlackError(f"{method}: {exc}")
                 time.sleep(pause)
 
-    def _bounded(self, method, url) -> dict:
+    def _bounded(self, method, url, body=None) -> dict:
         left = min(CALL_TIMEOUT, self.deadline - time.time())
         if left <= 0:
             self.timed_out = method
             raise TimedOut(method, READ_LIMIT)
         box = {}
-        worker = threading.Thread(target=self._fetch, args=(method, url, left, box), name="slack-call", daemon=True)
+        worker = threading.Thread(target=self._fetch, args=(method, url, left, box, body), name="slack-call", daemon=True)
         worker.start()
         end = time.time() + left
         while worker.is_alive() and time.time() < end:
@@ -101,14 +109,17 @@ class Client:
             raise box["error"]
         return box["data"]
 
-    def _fetch(self, method, url, left, box):
+    def _fetch(self, method, url, left, box, body=None):
         try:
-            box["data"] = self._get(method, url, left)
+            box["data"] = self._get(method, url, left, body)
         except BaseException as exc:
             box["error"] = exc
 
-    def _get(self, method, url, left) -> dict:
-        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {self._token}"})
+    def _get(self, method, url, left, body=None) -> dict:
+        headers = {"Authorization": f"Bearer {self._token}"}
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        request = urllib.request.Request(url, data=body, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=left) as response:
                 data = json.load(response)
