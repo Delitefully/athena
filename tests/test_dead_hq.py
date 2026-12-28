@@ -28,7 +28,7 @@ exit $code
 CLAUDE = """#!/bin/sh
 echo "$*" >> "{tmp}/claude-calls"
 case "$1" in
-agents) [ -f "{tmp}/agents-down" ] && {{ echo "no agents here" >&2; exit 1; }}; cat "{tmp}/agents.json" ;;
+agents) [ -f "{tmp}/agents-down" ] && {{ echo "no agents here" >&2; exit 1; }}; case "$*" in *--all*) cat "{tmp}/agents-all.json" ;; *) cat "{tmp}/agents.json" ;; esac ;;
 stop) [ -f "{tmp}/stop-fails" ] || echo "[]" > "{tmp}/agents.json" ;;
 esac
 """
@@ -92,15 +92,23 @@ class DeadHQ(Case):
         data["spaces"][place.space]["blocks"][place.block].update(status={"state": status} if status else None, screen=screen)
         fake._save(data)
 
-    def listing(self, entries):
+    def listing(self, entries, ended=()):
+        """`entries` are what `claude agents --json` prints; with `--all` it prints the `ended` ones too."""
+        (self.tmp / "agents-all.json").write_text(json.dumps([*entries, *ended]))
         (self.tmp / "agents.json").write_text(json.dumps(entries))
 
+    def entry(self, session=OLD, short="abcd1234", **live):
+        """The fields Claude Code 2.1.358 lists, captured from real background sessions, with made-up values. `live` is `pid` and `status`,
+        which only one with a process has, and `state`."""
+        return {"id": short, "cwd": "/somewhere", "kind": "background", "startedAt": 1700000000000, "sessionId": session, "name": self.name, **live}
+
     def background(self, session=OLD, status="idle", state="done", tasks=0, short="abcd1234"):
-        """A background session as `claude agents --json` lists it, and its job's own file."""
-        self.listing([{"id": short, "kind": "background", "sessionId": session, "pid": 77, "name": self.name, "status": status, "state": state}])
+        """A live background session, as listed, and its job's own file."""
+        self.listing([self.entry(session, short, pid=77, state=state, **({"status": status} if status else {}))])
         job = self.home / ".claude" / "jobs" / short
         job.mkdir(parents=True, exist_ok=True)
-        (job / "state.json").write_text(json.dumps({"sessionId": session, "state": state, "inFlight": {"tasks": tasks, "queued": 0}}))
+        (job / "state.json").write_text(json.dumps({"sessionId": session, "state": state, "tempo": "idle" if state == "done" else "active",
+                                                     "inFlight": {"tasks": tasks, "queued": 0, "kinds": [], "drainableMonitors": 0}}))
 
     def stops(self):
         path = self.tmp / "claude-calls"
@@ -273,6 +281,37 @@ class DeadHQ(Case):
         (self.tmp / "agents-down").write_text("")
         self.assertEqual(hq.open_hq(focus=False, routine=False)["outcome"], "resumed", "Claude itself refuses a held conversation")
         self.assertEqual(self.stops(), [])
+
+    def test_a_background_hq_that_ended_or_was_stopped_holds_nothing(self):
+        """Only `--all` lists it, with no pid, and Claude resumes its conversation: seen with real sessions, stopped and killed."""
+        for state in ("done", "stopped", "failed"):
+            self.listing([], ended=[self.entry(state=state)])
+            self.assertEqual(hq.open_hq(focus=False, routine=False)["outcome"], "resumed", state)
+            self.assertIn(f"--resume {OLD}", self.launched[-1])
+            self.processes.write_text("")
+        self.assertEqual(hq.rotate("threads")["outcome"], "rotated")
+        self.assertEqual(self.stops(), [])
+
+    def test_an_unfinished_background_hq_whose_process_ended_still_holds_its_conversation(self):
+        """Claude starts it again by itself within seconds, so it stays listed, with no pid or status."""
+        for state in ("working", "blocked"):
+            self.listing([self.entry(state=state)])
+            self.left_alone("not known to be idle")
+            with self.assertRaisesRegex(UserError, "running in the background"):
+                hq.open_hq(focus=False)
+
+    def test_a_background_hq_that_got_busy_just_before_the_stop_is_not_stopped(self):
+        self.background()
+        real = hq._stop_held
+
+        def busy_now(*args):
+            self.background(status="busy", state="working")
+            return real(*args)
+        with mock.patch.object(hq, "_stop_held", side_effect=busy_now):
+            with self.assertRaisesRegex(UserError, "^rotation skipped: .*not known to be idle \\(it is busy\\)"):
+                hq.rotate("threads")
+        self.assertEqual((self.stops(), self.launched), ([], []))
+        self.assertEqual(hq.resumable(), OLD)
 
     def test_rotate_stops_an_idle_background_hq_and_starts_a_fresh_one(self):
         self.background()

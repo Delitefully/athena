@@ -358,15 +358,12 @@ def _replace_dead(record, args, prompt, why, seen) -> dict:
         time.sleep(BACKGROUND_POLL)
     with store.locked("locks/hq.lock"):
         _same_hq(seen, why)
-        held, reason = None, _why_not_dead(ctx.backend)
+        reason = _why_not_dead(ctx.backend)
         if not reason and resumable() != session:  # a /clear in a background HQ: it may still run, on a conversation not looked for
             reason = "HQ moved on to another conversation meanwhile"
-        if not reason:
-            held, reason = _held(session)
         if reason:
             raise UserError(f"{why} skipped: {reason}")
-        if held:
-            _stop_held(held, why)
+        _stop_held(session, why)
         _save(record)  # the old conversation as previous_session, before what named it goes: a launch that fails still leaves it to open
         store.path("hq-start.json").unlink(missing_ok=True)
         updated = _launch(record, args, record.get("cwd") or str(config.path("projects_dir")))
@@ -376,7 +373,14 @@ def _replace_dead(record, args, prompt, why, seen) -> dict:
     return _first_prompt(record, updated, prompt, why)
 
 
-def _stop_held(held, why):
+def _stop_held(session, why):
+    """Ends the idle background session that holds conversation `session`, if one does, or UserError. Looked at here, right before the
+    stop: what was idle a moment ago may be busy now."""
+    held, reason = _held(session)
+    if reason:
+        raise UserError(f"{why} skipped: {reason}")
+    if not held:
+        return
     try:
         if agents.stop_background(held):
             return

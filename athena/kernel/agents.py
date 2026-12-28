@@ -697,8 +697,10 @@ def _claude(*args, timeout=20) -> str:
 
 
 def holder(session):
-    """The running session that has conversation `session` open, a background one first, as `claude agents --json` lists it, or None.
-    Raises Unknown when Claude can't say: no answer is never no session."""
+    """The session that has conversation `session` open, a background one first, as `claude agents --json` lists it, or None. Raises
+    Unknown when Claude can't say: no answer is never no session.
+    What it lists is what keeps `--resume` out (2.1.358): a session with a process, idle and done too, and an unfinished one whose process
+    died, which Claude starts again. Never with `--all`: that adds the ended and the stopped, whose conversations can be resumed."""
     try:
         listed = json.loads(_claude("agents", "--json"))
     except ValueError:
@@ -730,8 +732,8 @@ def why_not_idle(entry):
 
 
 def stop_background(entry, timeout=15.0) -> bool:
-    """`claude stop` on a `holder` just looked up, only a background one known to be idle. True once nothing holds its conversation,
-    which is kept and can be resumed."""
+    """`claude stop` on a `holder` looked up right before this, only a background one known to be idle. True once nothing holds its
+    conversation, which is kept and can be resumed."""
     if not in_background(entry) or why_not_idle(entry):
         return False
     _claude("stop", entry["id"])
