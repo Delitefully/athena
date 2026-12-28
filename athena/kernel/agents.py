@@ -714,20 +714,25 @@ def in_background(entry) -> bool:
     return entry.get("kind") == "background" and bool(re.fullmatch(r"\w[\w-]*", str(entry.get("id") or "")))
 
 
-def background_idle(entry) -> bool:
-    """Known to be idle, so that stopping it ends no work: its turn is done, and its job's own file counts nothing in flight or queued.
-    Anything else, a file that can't be read among it, is not known."""
-    if (entry.get("status"), entry.get("state")) != ("idle", "done"):
-        return False
+def why_not_idle(entry):
+    """Why a background session is not known to be idle, or None once it is, so that stopping it ends no work: its turn is done, and its
+    job's own file counts no task, monitor or message in flight."""
+    for field, idle in (("status", "idle"), ("state", "done")):
+        if entry.get(field) != idle:
+            return f"it is {entry[field]}" if entry.get(field) else f"its {field} is unknown"
     job = store.read_dict(claude_dir() / "jobs" / entry["id"] / "state.json")
     flight = job.get("inFlight")
-    return job.get("sessionId") == entry.get("sessionId") and isinstance(flight, dict) and (flight.get("tasks"), flight.get("queued")) == (0, 0)
+    if job.get("sessionId") != entry.get("sessionId") or not isinstance(flight, dict) or not {"tasks", "queued"} <= set(flight):
+        return "its job's file can't be read"
+    if flight["tasks"] != 0 or flight["queued"] != 0 or flight.get("drainableMonitors"):
+        return "it has work running or queued"
+    return None
 
 
 def stop_background(entry, timeout=15.0) -> bool:
     """`claude stop` on a `holder` just looked up, only a background one known to be idle. True once nothing holds its conversation,
     which is kept and can be resumed."""
-    if not in_background(entry) or not background_idle(entry):
+    if not in_background(entry) or why_not_idle(entry):
         return False
     _claude("stop", entry["id"])
     deadline = time.monotonic() + timeout

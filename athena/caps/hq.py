@@ -6,7 +6,7 @@ hq.json stays what the old athena reads (session, previous_session, claude_args,
 
     absent -open-> running -stop-> absent          running -rotate-> running
     running -its Claude dies-> gone or gone-fresh  gone, lost -open-> running (doctor only flags it)
-    gone, absent -rotate-> running, on a new conversation, once HQ ran here before (_dead)
+    gone, absent -rotate-> running, on a new conversation, once HQ ran here before (_why_not_dead)
     gone-fresh -open-> running, on a new conversation
 
 Computed by `state`, never stored. `unrecorded` and `lost` are a lost hq.json, with its Claude running or gone.
@@ -176,7 +176,7 @@ def _launch(record, args, cwd, inline=False, held=None) -> dict:
         pass
     resumed = args[1] if args[:1] == ["--resume"] else None
     updated = {**record, "backend": ctx.backend.name, "space": place.space, "window": place.window, "block": place.block, "cwd": str(cwd),
-               "claude_args": args[2:] if resumed else list(args), "session": resumed}
+               "claude_args": args[2:] if resumed else list(args), "session": resumed, "launched": time.time()}
     updated.pop("trust_skipped", None)
     _save(updated)
     if held:
@@ -266,12 +266,8 @@ def _refuse_held(session):
         print(f"could not check whether HQ's conversation is running in the background ({exc.message}); opening it anyway", file=sys.stderr)
         return
     if held and agents.in_background(held):
-        raise UserError(f"HQ's conversation is running in the background ({_doing(held)}), so nothing was started. `claude attach {held['id']}` "
+        raise UserError(f"HQ's conversation is running in the background ({agents.why_not_idle(held) or 'it is idle'}), so nothing was started. `claude attach {held['id']}` "
                         f"opens it as it is; `claude stop {held['id']}` ends it, with any work in progress, and `athena hq` then brings HQ back here")
-
-
-def _doing(held) -> str:
-    return "idle" if agents.background_idle(held) else str(held.get("status") or held.get("state") or "state unknown")
 
 
 def _record_for_agents(record) -> dict:
@@ -297,39 +293,40 @@ def _why_not_quiet(backend, record) -> str:
         now = agents.state(backend, record)
         if now["state"] is None:
             backend.spaces()  # raises when Rex doesn't answer
-            if not now["pid"]:
-                return "HQ has no pid on record: it is only just starting, or was never started here (`athena hq` opens it)"
-            return "HQ's Claude ended while the rotation waited for it; run `athena hq rotate` again"
+            return _why_not_dead(backend) or "HQ's Claude is gone, which was not clear when the rotation began: run `athena hq rotate` again"
         if now["state"] not in agents.READY:
             return f"HQ is {now['state']}" + (f" ({now['msg']})" if now.get("msg") else "")
         if agents.typing(backend, record):
             return "its box holds unsent text, or its screen can't be read"
     except BackendError as exc:
         return f"HQ's state can't be read ({exc})"
-    return "HQ was busy or someone was typing in its box until just now"
+    return "HQ was not idle with an empty box, or could not be read, until just now"
 
 
 def _generation(record):
-    """Which HQ this is. A rotation acts only on the one it started from: another rotation or an open may have replaced it meanwhile."""
-    return record.get("space"), record.get("block"), trusted_session(record)
+    """Which launch of HQ this is. A rotation acts only on the one it started from: another rotation or an open may have replaced it
+    meanwhile, in the same block too."""
+    return record.get("space"), record.get("block"), record.get("launched")
 
 
 def _same_hq(seen, why):
     """Under HQ's lock."""
     if _generation(load()) != seen:
-        raise UserError(f"{why} skipped: HQ was started or rotated meanwhile")
+        raise UserError(f"{why} skipped: HQ was stopped, started or rotated meanwhile")
 
 
-def _dead(backend) -> bool:
-    """Positive evidence that HQ's Claude is not running: a pid on record that is no longer its Claude, and a Rex that answers. No pid
-    on record is a launch on its way (each removes the last pid first). When nobody can say, it is not dead."""
+def _why_not_dead(backend):
+    """None on positive evidence that HQ's Claude is not running: a pid on record that is no longer its Claude, and a Rex that answers.
+    Else why not. No pid on record may be a launch on its way, as each removes the last pid first."""
     try:
-        if not agents.read_pid(name()) or alive():
-            return False
+        if not agents.read_pid(name()):
+            return "HQ has no pid on record: it is only just starting, its last launch failed, or it never ran here (`athena hq` opens it)"
+        if alive():
+            return "HQ is running again"
         backend.spaces()
-        return True
-    except BackendError:
-        return False
+    except BackendError as exc:
+        return f"HQ's state can't be read ({exc})"
+    return None
 
 
 def _held(session) -> tuple:
@@ -343,16 +340,17 @@ def _held(session) -> tuple:
         return None, None
     if not agents.in_background(held):
         return held, f"HQ's conversation is open in another Claude (pid {held.get('pid')})"
-    if agents.background_idle(held):
+    busy = agents.why_not_idle(held)
+    if not busy:
         return held, None
-    return held, (f"HQ is running in the background ({_doing(held)}) and not known to be idle; `claude attach {held['id']}` opens it, "
+    return held, (f"HQ is running in the background and not known to be idle ({busy}); `claude attach {held['id']}` opens it, "
                   f"`claude stop {held['id']}` ends it with any work in progress")
 
 
 def _replace_dead(record, args, prompt, why, seen) -> dict:
     """A rotation with no live HQ: nothing to wait for or /exit in its pane, so a fresh HQ starts in a new window. A background session
     that holds the old conversation is waited on like a live HQ, then stopped; one that never gets idle is left alone. The lock is held
-    until the fresh Claude shows as running, so that nothing else sees no HQ and starts a second."""
+    until the fresh Claude shows as running, so that no `open` or other rotation sees no HQ and starts a second."""
     sandbox.require(UserError)
     ctx, session = caps.CTX, record["previous_session"]
     deadline = time.monotonic() + TYPING_WAIT
@@ -360,15 +358,15 @@ def _replace_dead(record, args, prompt, why, seen) -> dict:
         time.sleep(BACKGROUND_POLL)
     with store.locked("locks/hq.lock"):
         _same_hq(seen, why)
-        if not _dead(ctx.backend):
-            raise UserError(f"{why} skipped: HQ was started or rotated meanwhile")
-        held, reason = _held(session)
+        held, reason = None, _why_not_dead(ctx.backend)
+        if not reason:
+            held, reason = _held(session)
         if reason:
             raise UserError(f"{why} skipped: {reason}")
         if held:
             _stop_held(held, why)
         _save(record)  # the old conversation as previous_session, before what named it goes: a launch that fails still leaves it to open
-        _forget_start(seen[2])
+        store.path("hq-start.json").unlink(missing_ok=True)
         updated = _launch(record, args, record.get("cwd") or str(config.path("projects_dir")))
         deadline = time.monotonic() + LAUNCH_WAIT
         while not _shows_running() and time.monotonic() < deadline:
@@ -383,7 +381,7 @@ def _stop_held(held, why):
         problem = "it is still running"
     except agents.Unknown as exc:
         problem = exc.message
-    raise UserError(f"{why} failed: HQ is idle in the background and `claude stop {held['id']}` did not end it ({problem})")
+    raise UserError(f"{why} failed: HQ is in the background and not known to have ended after `claude stop {held['id']}` ({problem})")
 
 
 def _shows_running() -> bool:
@@ -711,7 +709,7 @@ def rotate(threads=None, dry_run=False, if_context_over=None, unattended=False) 
         used = context_percent(trusted_session(record))
         if used is None or used < if_context_over:
             return {"outcome": "skipped", "context": used}
-    seen, dead = _generation(record), not dry_run and _dead(caps.CTX.backend)
+    seen, dead = _generation(record), not dry_run and not _why_not_dead(caps.CTX.backend)
     previous = resumable(record) if dead else trusted_session(record)
     text = build_handoff(threads if threads is not None and threads.strip() else threads_for_handoff(record), previous_session=previous)
     handoff = store.path("handoff.md")

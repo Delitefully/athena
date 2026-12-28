@@ -559,7 +559,7 @@ when that can't be reached, and then only while HQ is idle with an empty input b
    names its rotation's pid and time: the relay takes it only while it is under 30 s old, or its rotation still runs (under
    10 minutes), and deletes it otherwise, so a killed rotation never brings an unprompted HQ back on the human's own `/exit`.
    When HQ's Claude is gone there is nothing to wait for or `/exit`, and the fresh one starts in a new window. Gone takes
-   evidence (`_dead`): a pid on record that is no longer HQ's Claude, and a Rex that answers. Before it launches, the rotation
+   evidence (`_why_not_dead`): a pid on record that is no longer HQ's Claude, and a Rex that answers. Before it launches, the rotation
    asks `claude agents --json` whether a session still holds HQ's conversation: a background one known to be idle is stopped,
    anything else, no answer included, skips the rotation. Under `locks/hq.lock` every rotation checks that HQ is still the one
    it started from, so of two at once one skips.

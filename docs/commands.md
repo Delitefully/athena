@@ -251,14 +251,16 @@ where HQ's Claude is:
 | gone: it ended, crashed or was stopped | resumes its conversation | starts a fresh one |
 | runs in the background, idle | starts nothing; prints how to attach to it or stop it | stops it and starts a fresh one |
 | runs in the background, busy or not known to be idle | starts nothing; prints how to attach to it or stop it | waits up to two minutes, then skips |
-| can't be told: `ps`, Rex or `claude agents` doesn't answer | as if no background session were there, if only `claude agents` fails | skips |
+| can't be told, as `ps` or Rex doesn't answer | an error, and starts nothing | skips |
+| gone, but `claude agents` doesn't answer | resumes its conversation, and says it could not check | skips |
 
 - **In the background** means a Claude Code background session, as `claude agents` lists them, that holds HQ's own conversation. Claude
   won't resume a conversation while one does. `claude attach <id>` opens it. `claude stop <id>` ends it, with any work in progress, and
   keeps the conversation, so `athena hq` can then resume it.
-- **Known to be idle** means its turn is done and it has no task running or queued. Only a session with HQ's conversation id is ever stopped.
+- **Known to be idle** means its turn is done and nothing it started is running or queued. Only a session with HQ's conversation id is ever stopped.
 - **A skipped rotation changes nothing** but `handoff.md`, and its line in the log says why. The old conversation of one that went through
   is `previous_session` in `hq.json`.
+- **After a launch that failed**, so HQ has no process on record, `rotate` skips and says so: run `athena hq` first.
 
 ## `athena brief check <brief> [--goal "<condition>"] [--no-pr]`
 

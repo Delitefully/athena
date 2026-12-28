@@ -199,19 +199,37 @@ class DeadHQ(Case):
             [t.start() for t in threads]
             [t.join(30) for t in threads]
         self.assertEqual(len(self.launched), 1)
-        self.assertEqual(sorted(outcomes), ["rotated", "rotation skipped: HQ was started or rotated meanwhile"])
+        self.assertEqual(sorted(outcomes), ["rotated", "rotation skipped: HQ was stopped, started or rotated meanwhile"])
         self.assertEqual(hq.load()["previous_session"], OLD)
 
     def test_a_rotation_that_waited_on_a_live_hq_does_not_rotate_the_next_one(self):
         self.runs(OLD_PID, self.old)
 
         def rotated_meanwhile(*_):
-            store.write_json(store.path("hq-start.json"), {"session_id": NEW})
+            hq._launch(hq.load(), hq.claude_args(), str(self.tmp), inline=True)  # in the same block, as its relay does
             return True
         with mock.patch.object(hq, "_wait_quiet", side_effect=rotated_meanwhile):
-            with self.assertRaisesRegex(UserError, "HQ was started or rotated meanwhile"):
+            with self.assertRaisesRegex(UserError, "HQ was stopped, started or rotated meanwhile"):
                 hq.rotate("threads")
         self.assertEqual((self.launched, fake._load()["typed"]), ([], []))
+
+    def test_a_live_hq_that_was_cleared_during_the_wait_still_rotates(self):
+        self.runs(OLD_PID, self.old)
+
+        def cleared(*_):
+            store.write_json(store.path("hq-start.json"), {"session_id": NEW, "source": "clear"})
+            return True
+        with mock.patch.object(hq, "_wait_quiet", side_effect=cleared), mock.patch.object(agents, "graceful_exit", return_value=True):
+            self.assertEqual(hq.rotate("threads")["outcome"], "rotated")
+
+    def test_a_launch_that_got_no_pid_is_not_called_a_dead_hq(self):
+        with mock.patch.object(type(self.backend), "new_window", side_effect=agents.BackendError("timeout", "Rex did not answer")):
+            with self.assertRaises(agents.BackendError):
+                hq.rotate("threads")
+        with self.assertRaisesRegex(UserError, "no pid on record: .*its last launch failed.*`athena hq` opens it"):
+            hq.rotate("threads")
+        self.assertEqual(hq.open_hq(focus=False, routine=False)["outcome"], "resumed")
+        self.assertIn(f"--resume {OLD}", self.launched[-1])
 
     def test_the_lock_is_held_until_the_fresh_hq_shows_as_running(self):
         """Its launcher writes its pid a moment after Rex opened the block: an `open` let in before then would see no HQ and start one."""
@@ -274,14 +292,30 @@ class DeadHQ(Case):
         self.assertEqual(self.stops(), ["stop abcd1234"])
 
     def test_a_background_hq_not_known_to_be_idle_is_not_stopped(self):
-        for case in ({"status": "busy", "state": "working"}, {"status": "idle", "state": "blocked"}, {"status": None, "state": "done"},
-                     {"tasks": 1}):
+        for case, reason in (({"status": "busy", "state": "working"}, "it is busy"), ({"status": "idle", "state": "blocked"}, "it is blocked"),
+                             ({"status": None, "state": "done"}, "its status is unknown"), ({"tasks": 1}, "it has work running or queued")):
             with self.subTest(case):
                 self.background(**case)
-                self.left_alone("running in the background .*not known to be idle.*`claude stop abcd1234`")
+                self.left_alone(rf"running in the background and not known to be idle \({reason}\).*`claude stop abcd1234`")
+                with self.assertRaisesRegex(UserError, rf"running in the background \({reason}\)"):
+                    hq.open_hq(focus=False)
         self.background()
         (self.home / ".claude" / "jobs" / "abcd1234" / "state.json").unlink()
-        self.left_alone("not known to be idle")
+        self.left_alone("its job's file can't be read")
+
+    def test_a_state_that_cant_be_read_once_the_wait_is_over_is_the_reason_given(self):
+        for down, reason in ((lambda: fake._save({**fake._load(), "up": False}), "can't be read .*server down"),
+                             (lambda: (self.tmp / "ps-down").write_text(""), "can't be read .*ps failed")):
+            real, looks = hq._held, []
+
+            def held(session):
+                if not looks:
+                    down()
+                looks.append(session)
+                return real(session)
+            with mock.patch.object(hq, "_held", side_effect=held):
+                self.left_alone(reason)
+            fake._save({**fake._load(), "up": True})
 
     def test_a_background_session_with_another_id_is_never_stopped(self):
         self.background(session=OTHER)
@@ -303,7 +337,7 @@ class DeadHQ(Case):
         self.background()
         (self.tmp / "stop-fails").write_text("")
         self.patch(agents.stop_background, "__defaults__", (0.5,))
-        with self.assertRaisesRegex(UserError, "`claude stop abcd1234` did not end it"):
+        with self.assertRaisesRegex(UserError, "not known to have ended after `claude stop abcd1234`"):
             hq.rotate("threads")
         self.assertEqual(self.launched, [])
         self.assertEqual(hq.resumable(), OLD)
