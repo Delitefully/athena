@@ -23,12 +23,15 @@ import shlex
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
+import threading
 import time
 
 from athena.cli import UserError
-from athena.kernel import bus, caps, config, gitops, ledger, store
+from athena.kernel import agents, bus, caps, config, gitops, ledger, store
+from athena.kernel.backend import BackendError, Place
 
 SUMMARY = "cloud workers (spawn --cloud): their reports from their branch, messages to their session"
 LAUNCH_TIMEOUT = 180
@@ -36,6 +39,11 @@ EXIT_WAIT = 10  # how long `claude --cloud` may run on once it has let go of its
 SEND_TIMEOUT = 60
 LOOK_EVERY = 60  # how often a cloud worker's branch is fetched for a new report
 LOG_DEPTH = 50  # how far back a branch is read for its newest report
+MARK = "\u2601"  # ☁, in its Rex window's name
+PANE_EVERY = 15  # how often its pane redraws, and beats
+PANE_STALE = 120  # a pane that hasn't beaten for this long has stopped
+ATTACH_SAID = 30  # how long a failed live view's words stay up
+STOPPED = "its pane stopped (a Rex restart drops what a window ran)"
 WARNING = ("a cloud worker runs on Anthropic's machines, not this Mac: it can't reach local files, VPN-only hosts, local "
            "secrets or tools that are only installed here, and athena's report gate doesn't run there")
 _URL = re.compile(r"https://claude\.ai/code/[\w./-]*?((?:session|cse)_[A-Za-z0-9_-]+)")
@@ -355,6 +363,7 @@ def tick(ctx, now):
         if not is_cloud(worker) or now - _looked.get(name, 0) < LOOK_EVERY:
             continue
         _looked[name] = now
+        _revive_pane(ctx, worker, now)
         try:
             look(name, worker, now)
         except gitops.GitError as exc:  # one branch that won't fetch doesn't keep the others from being read
@@ -364,8 +373,9 @@ def tick(ctx, now):
     return []
 
 
-def retire(name, worker) -> dict:
-    """Recorded retired; its branch is never touched. Claude Code documents no command that stops or archives a cloud session."""
+def retire(name, worker, backend=None) -> dict:
+    """Recorded retired, then its Rex window closed; its branch is never touched. Claude Code documents no command that stops or
+    archives a cloud session."""
     ledger.append("update", name, retiring=time.time())
     try:
         from athena.caps.retire import _history
@@ -375,9 +385,245 @@ def retire(name, worker) -> dict:
         ledger.append("update", name, retiring=None)
         raise
     bus.emit("worker.retired", name=name)
-    return {"name": name, "cloud": True, "session_url": worker.get("session_url"), "branch": worker.get("branch"), "kept": [],
-            "removed": False}
+    out = {"name": name, "cloud": True, "session_url": worker.get("session_url"), "branch": worker.get("branch"), "kept": [],
+           "removed": False}
+    if backend is not None:
+        try:
+            close_pane(backend, name)
+        except BackendError as exc:  # retired all the same: its pane sees that and stops
+            out["pane_left_open"] = str(exc)
+    return out
+
+
+# Its Rex window
+
+
+def pane_label(name) -> str:
+    return f"{MARK} {name}"
+
+
+def _beat(name):
+    return store.path("run", f"cloud-pane-{name}.beat")
+
+
+def pane_argv(name) -> list:
+    """What its window runs: `athena cloud-pane <name>`, under this state dir, as Rex starts it with the server's own environment."""
+    env = {"ATHENA_STATE_DIR": str(store.state_dir())}
+    env.update({key: os.environ[key] for key in ("ATHENA_CONFIG", "ATHENA_HQ") if os.environ.get(key)})
+    return ["/usr/bin/env", *(f"{k}={v}" for k, v in sorted(env.items())), str(store.ROOT / "bin" / "athena"), "cloud-pane", name]
+
+
+def _place(pane) -> Place:
+    return Place(pane.get("space"), pane.get("block"), pane.get("window"))
+
+
+def _slept():
+    """Seconds this Mac has slept since it booted, as the doctor reads them, or None."""
+    from athena.caps.doctor import slept
+    return slept()
+
+
+def beat(name):
+    """The pane's sign of life, with how long the Mac had slept then: a sleep stops the pane's clocks, and is no stop."""
+    store.write_json(_beat(name), {"slept": _slept()})
+
+
+def _awake_since(at, slept_then, now) -> float:
+    """Seconds since `at`, less what the Mac slept since. The wall clock's where either reading is missing, or it rebooted since."""
+    age, later = now - at, _slept()
+    if isinstance(slept_then, (int, float)) and isinstance(later, (int, float)) and later >= slept_then:
+        age -= later - slept_then
+    return max(0.0, age)
+
+
+def pane_trouble(backend, name, worker, now=None):
+    """Why its window needs making again, or None. Its pane beats while it runs; one that stopped beating for PANE_STALE awake
+    seconds while its block is still there was dropped by a Rex restart, which keeps the block and starts a shell in it. Raises
+    BackendError when Rex can't say."""
+    pane = worker.get("cloud_pane") or {}
+    if not pane.get("space") or not pane.get("block"):
+        return "no Rex window on record"
+    if not backend.has_block(_place(pane), strict=True):
+        return "its Rex window is gone"
+    last = (float(pane.get("opened") or 0), pane.get("slept"))
+    try:
+        last = max(last, (_beat(name).stat().st_mtime, store.read_dict(_beat(name)).get("slept")), key=lambda seen: seen[0])
+    except OSError:
+        pass
+    if _awake_since(*last, time.time() if now is None else now) > PANE_STALE:
+        return STOPPED
+    return None
+
+
+def open_pane(backend, name, worker, only_if_needed=False, now=None) -> dict:
+    """Its window, `☁ <name>`, in its repo's Rex session, on record before the one it replaces is closed. With `only_if_needed`, the
+    doctor's and the watch's way, under a lock they share, and only when it still needs making."""
+    with store.locked(f"locks/cloud-pane-{name}.lock"):
+        worker = {**worker, **(ledger.get(name) or {})}
+        if only_if_needed and (worker.get("state") != "live" or ledger.is_retiring(worker)
+                               or not pane_trouble(backend, name, worker, now)):
+            return worker.get("cloud_pane") or {}
+        repo = worker["repo"]
+        place = agents.repo_window(backend, repo, repo, pane_argv(name), pane_label(name), name)
+        pane = {"space": place.space, "window": place.window, "block": place.block, "opened": time.time(),
+                "slept": _slept()}
+        ledger.append("update", name, cloud_pane=pane)
+        old = worker.get("cloud_pane") or {}
+        if old.get("space"):
+            try:
+                agents.close(backend, old)
+            except BackendError:
+                pass
+        return pane
+
+
+def close_pane(backend, name):
+    """Under open_pane's lock, and whatever window is on record by then: a repair that ran meanwhile may have replaced it."""
+    with store.locked(f"locks/cloud-pane-{name}.lock"):
+        pane = (ledger.get(name) or {}).get("cloud_pane") or {}
+        if pane.get("space"):
+            agents.close(backend, pane)
+        ledger.append("update", name, cloud_pane=None)
+        _beat(name).unlink(missing_ok=True)
+
+
+def _revive_pane(ctx, worker, now):
+    """A pane a Rex restart dropped comes back in a new window, as revive brings back a local worker's. A window that is gone is the
+    doctor's to make again."""
+    if not (worker.get("cloud_pane") or {}).get("space") or ledger.is_retiring(worker, now):
+        return
+    try:
+        if pane_trouble(ctx.backend, worker["name"], worker, now) == STOPPED:
+            open_pane(ctx.backend, worker["name"], worker, only_if_needed=True, now=now)
+    except (BackendError, OSError):  # Rex can't say, or is down: the doctor says so
+        pass
+
+
+def checks(ctx):
+    """Each live cloud worker has its window. One that is gone is made again: it is only a view, so nothing is lost."""
+    out, fine = [], 0
+    for worker in ledger.live():
+        if not is_cloud(worker) or ledger.is_retiring(worker):
+            continue
+        name = worker["name"]
+        try:
+            why = pane_trouble(ctx.backend, name, worker)
+        except BackendError:  # the server check speaks for a Rex that doesn't answer
+            continue
+        if not why:
+            fine += 1
+            continue
+        out.append(caps.Check(f"cloud-pane:{name}", False, f"{name}'s cloud pane: {why}",
+                              lambda name=name, worker=worker: open_pane(ctx.backend, name, worker, only_if_needed=True),
+                              short="cloud pane missing"))
+    return out + ([caps.Check("cloud-panes", True, f"{fine} in Rex")] if fine else [])
+
+
+def attach_argv(worker) -> list:
+    """Claude Code's own view of a running cloud session, live, that takes what is typed; quitting it leaves the session running."""
+    return [*_claude(), "--cloud", worker.get("cloud_session") or worker.get("session_url")]
+
+
+def pane_text(name, now=None) -> str:
+    """What its pane shows between looks at the session itself: its link, how to watch it here, and its status as `athena status
+    <name>` has it, report included."""
+    worker = ledger.get(name) or {}
+    head = f"{pane_label(name)}  cloud session on {worker.get('branch') or '-'}"
+    if worker.get("state") != "live":
+        return f"{head}\n\n{name} is {worker.get('state') or 'not on record'}: this window closes with it."
+    lines = [head, ""]
+    if worker.get("cloud_session") or worker.get("session_url"):
+        lines += [f"open it: {worker.get('session_url') or worker.get('cloud_session')}",
+                  "press Enter to watch it here, live, and type to it (`claude --cloud`, where your account can attach); quit "
+                  "that view to come back. While you watch, the session can ask to run tools on this Mac."]
+    else:
+        lines.append("its launch printed no session link: find it at claude.ai/code")
+    status = caps.get("status")
+    if status:
+        lines += ["", *status._detail(status.collect([name])[0])]
+    stamp = time.strftime("%H:%M:%S", time.localtime(time.time() if now is None else now))
+    return "\n".join(lines + ["", f"refreshed {stamp}, every {PANE_EVERY}s"])
+
+
+def _beating(name, every):
+    """Its beat, every `every` seconds while this process lives, a live view in front of it or not."""
+    def keep_beating():
+        while True:
+            try:
+                beat(name)
+            except OSError:
+                pass
+            time.sleep(every)
+    threading.Thread(target=keep_beating, daemon=True).start()
+
+
+def _enter_within(timeout) -> bool:
+    """Whether Enter was pressed in the pane within `timeout` seconds."""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    except (OSError, ValueError):  # no terminal to read
+        time.sleep(timeout)
+        return False
+    if not ready:
+        return False
+    line = sys.stdin.readline()
+    if not line:  # at its end: no key will come
+        time.sleep(timeout)
+    return bool(line)
+
+
+def _attach(argv, cwd):
+    """The live view, until it is quit. One that fails (an account that can't attach yet, say) leaves what it said on screen a while."""
+    try:
+        code = subprocess.run(argv, cwd=cwd).returncode
+    except OSError as exc:
+        print(f"`claude --cloud` did not run: {exc}")
+        code = None
+    if code != 0:
+        print(f"\nthe live view ended{f' (exit {code})' if code is not None else ''}; Enter comes back to the status")
+        _enter_within(ATTACH_SAID)
+
+
+def serve_pane(name, every=PANE_EVERY, out=None, enter_within=_enter_within, attach=_attach, rounds=None) -> int:
+    """Its pane, redrawn every `every` seconds until it is retired; Enter opens the live session, and quitting that comes back here."""
+    out = out or sys.stdout
+    while True:
+        text = pane_text(name)
+        out.write("\x1b[H\x1b[2J" + text + "\n")
+        out.flush()
+        try:
+            beat(name)
+        except OSError:
+            pass
+        worker = ledger.get(name) or {}
+        if worker.get("state") != "live":
+            return 0
+        if rounds is not None:
+            rounds -= 1
+            if rounds <= 0:
+                return 0
+        if enter_within(every) and (worker.get("cloud_session") or worker.get("session_url")):
+            out.write(f"\x1b[H\x1b[2Jopening {name}'s cloud session...\n")
+            out.flush()
+            attach(attach_argv(worker), worker.get("repo") or None)
+
+
+def _pane_configure(p):
+    p.add_argument("worker")
+    p.add_argument("--once", action="store_true", help="print it once and exit")
+
+
+def _pane_run(args):
+    worker = ledger.get(args.worker)
+    if not worker or not is_cloud(worker):
+        raise CloudError(f"no cloud worker named {args.worker}")
+    if args.once:
+        print(pane_text(args.worker))
+        return 0
+    _beating(args.worker, PANE_EVERY)
+    return serve_pane(args.worker)
 
 
 def commands():
-    return {}
+    return {"cloud-pane": caps.Command("a cloud worker's Rex window: its live session, then its status and link",
+                                       _pane_configure, _pane_run)}

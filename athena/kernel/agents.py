@@ -87,17 +87,22 @@ def start(backend, name, label, cwd, argv, env=None, repo=None, agent="claude") 
     run = ["/bin/sh", str(launcher(name, cwd, argv, env, agent, procs.margin("worker_processes")))]
     if not repo:
         return backend.create(label, cwd, run, block_label=name)
+    return repo_window(backend, repo, cwd, run, name, name)
+
+
+def repo_window(backend, repo, cwd, run, window_label, block_label) -> Place:
+    """A new window running `run` in the repo's session, which is made with its first window."""
     with store.locked("locks/repo-sessions.lock"):
         key = os.path.realpath(str(repo))
         known = store.read_dict(_repo_sessions())
         space = known.get(key)
         if space and space in {s["id"] for s in backend.spaces()}:
             try:
-                return backend.new_window(space, cwd, run, window_label=name, block_label=name)
+                return backend.new_window(space, cwd, run, window_label=window_label, block_label=block_label)
             except BackendError as exc:
                 if exc.code != "not_found":
                     raise
-        place = backend.create(repo_session_label(key), cwd, run, block_label=name, window_label=name)
+        place = backend.create(repo_session_label(key), cwd, run, block_label=block_label, window_label=window_label)
         store.write_json(_repo_sessions(), {**known, key: place.space})
         return place
 

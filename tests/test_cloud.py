@@ -1,5 +1,8 @@
 """Cloud workers (`athena spawn --cloud`): a Claude Code cloud session on the branch, pushed first, instead of a worktree and a
 window. Its report is the last commit on its branch, its messages go through `claude -p --cloud`, and its retire leaves the branch."""
+import argparse
+import contextlib
+import io
 import json
 import os
 import time
@@ -7,7 +10,7 @@ from unittest import mock
 
 from harness import Case, git, spawn_record
 
-from athena.caps import board, cloud, retire, spawn, status, watch
+from athena.caps import board, cloud, retire, sessions, spawn, status, watch
 from athena.caps.dash.state import fold_ledger
 from athena.cli import UserError
 from athena.kernel import caps, config, gitops, ledger, store
@@ -355,6 +358,207 @@ class Retire(Cloud):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("stays on origin", out.stdout)
         self.assertIn(URL, out.stdout)
+
+
+class Panes(Cloud):
+    """Its Rex window: `☁ <name>` in its repo's session, running `athena cloud-pane <name>`."""
+
+    def fake(self) -> dict:
+        return json.loads((self.tmp / "fake.json").read_text())
+
+    def pane_windows(self) -> list:
+        """[(space, window, label, argv)] of every window running a cloud pane."""
+        return [(space, block["window"], found["windows"].get(block["window"]), block["argv"])
+                for space, found in self.fake()["spaces"].items() for block in found["blocks"].values()
+                if "cloud-pane" in block["argv"]]
+
+    def test_spawn_makes_its_window_with_a_cloud_mark_in_its_repos_session(self):
+        out = self.launch()
+        [(space, window, label, argv)] = self.pane_windows()
+        self.assertEqual(label, f"\u2601 {NAME}")
+        self.assertEqual(argv[-2:], ["cloud-pane", NAME])
+        self.assertIn(f"ATHENA_STATE_DIR={store.state_dir()}", argv)
+        self.assertEqual(self.fake()["spaces"][space]["label"], self.repo_path.name, "the repo's own session")
+        pane = ledger.get(NAME)["cloud_pane"]
+        self.assertEqual((pane["space"], pane["window"]), (space, window))
+        self.assertEqual(out["cloud_pane"]["window"], window)
+        self.assertIsNone(ledger.get(NAME).get("space"), "the worker itself stays off the Rex record: it has no Claude here")
+
+    def test_a_local_worker_on_the_same_repo_shares_the_session(self):
+        self.launch()
+        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+        self.assertEqual(ledger.get("l")["space"], ledger.get(NAME)["cloud_pane"]["space"])
+
+    def test_the_cli_names_the_window(self):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
+            spawn._say_cloud(argparse.Namespace(name=NAME, json=False), self.launch())
+        self.assertIn(f'its Rex window: "\u2601 {NAME}" in {self.repo_path.name}\'s session', said.getvalue())
+
+    def test_a_window_that_cant_be_made_leaves_the_session_launched(self):
+        (self.tmp / "fake.json").write_text(json.dumps({"up": False, "n": 0, "spaces": {}, "typed": [], "pressed": []}))
+        out = self.launch()
+        self.assertEqual(out["session_url"], URL)
+        self.assertIn("doctor --fix", out["pane_warning"])
+        self.assertEqual(ledger.get(NAME)["state"], "live")
+
+    def test_the_pane_shows_the_session_link_and_its_status(self):
+        self.launch()
+        out = self.cli("cloud-pane", NAME, "--once")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        for words in (f"\u2601 {NAME}  cloud session on {BRANCH}", f"open it: {URL}", "press Enter to watch it here, live", "where your account can attach",
+                      "run tools on this Mac", f"{NAME}", "working", "[cloud]", f"cloud session {URL}", "every 15s"):
+            self.assertIn(words, out.stdout)
+
+    def test_the_pane_shows_the_report_once_it_lands(self):
+        self.launch()
+        self.push_commits(_report_message("BLOCKED", "make check -> fail", concerns=["needs a key"]))
+        cloud.look(NAME, ledger.get(NAME))
+        text = cloud.pane_text(NAME)
+        for words in ("BLOCKED", "verify: make check -> fail", "concern: needs a key"):
+            self.assertIn(words, text)
+
+    def test_the_pane_redraws_with_what_changed_and_beats(self):
+        self.launch()
+        target = store.path("workers", f"{NAME}.json")
+        shown = io.StringIO()
+
+        def meanwhile(timeout):
+            store.write_json(target, {**store.read_dict(target), "state": "idle-unreported", "summary": "stuck on a test"})
+            return False
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, enter_within=meanwhile, rounds=2), 0)
+        first, second = shown.getvalue().split("\x1b[H\x1b[2J")[1:]
+        self.assertIn("working", first)
+        self.assertNotIn("stuck on a test", first)
+        self.assertIn("idle-unreported", second)
+        self.assertIn("stuck on a test", second)
+        self.assertTrue(store.path("run", f"cloud-pane-{NAME}.beat").exists())
+
+    def test_enter_opens_the_live_session_and_quitting_it_comes_back(self):
+        self.launch()
+        attached, keys = [], iter([True, False])
+        cloud.serve_pane(NAME, every=0, out=io.StringIO(), enter_within=lambda timeout: next(keys),
+                         attach=lambda argv, cwd: attached.append((argv, cwd)), rounds=2)
+        self.assertEqual(attached, [([os.environ["ATHENA_CLAUDE"], "--cloud", "session_01AbCdEf"], str(self.repo_path))])
+
+    def test_the_pane_ends_once_the_worker_is_retired(self):
+        self.launch()
+        retire.retire(caps.CTX, NAME)
+        shown = io.StringIO()
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, enter_within=lambda t: self.fail("waited")), 0)
+        self.assertIn(f"{NAME} is retired", shown.getvalue())
+
+    def test_retire_closes_its_window(self):
+        self.launch()
+        space = ledger.get(NAME)["cloud_pane"]["space"]
+        out = retire.retire(caps.CTX, NAME)
+        self.assertNotIn("pane_left_open", out)
+        self.assertEqual(self.pane_windows(), [])
+        self.assertNotIn(space, self.fake()["spaces"], "its repo's session went with its last window")
+        self.assertIsNone(ledger.get(NAME)["cloud_pane"])
+        self.assertFalse(store.path("run", f"cloud-pane-{NAME}.beat").exists())
+
+    def test_retire_leaves_a_local_workers_window_in_the_shared_session(self):
+        self.launch()
+        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+        retire.retire(caps.CTX, NAME)
+        local = ledger.get("l")
+        self.assertEqual(self.pane_windows(), [])
+        self.assertIn(local["window"], self.fake()["spaces"][local["space"]]["windows"])
+
+    def test_retire_of_a_worker_whose_window_is_gone_still_retires_it(self):
+        self.launch()
+        caps.CTX.backend.close_window(cloud._place(ledger.get(NAME)["cloud_pane"]))
+        retire.retire(caps.CTX, NAME)
+        self.assertEqual(ledger.get(NAME)["state"], "retired")
+
+    def test_retire_with_rex_down_retires_it_and_says_the_window_was_left(self):
+        self.launch()
+        data = self.fake()
+        (self.tmp / "fake.json").write_text(json.dumps({**data, "up": False}))
+        out = retire.retire(caps.CTX, NAME)
+        self.assertEqual(ledger.get(NAME)["state"], "retired")
+        self.assertIn("server_down", out["pane_left_open"])
+
+    def test_closing_its_window_by_hand_never_retires_the_worker(self):
+        self.launch()
+        pane = ledger.get(NAME)["cloud_pane"]
+        self.assertIsNone(watch._worker_of(pane["space"], pane["window"]))
+
+    def test_doctor_makes_a_window_that_is_gone_again(self):
+        self.launch()
+        old = ledger.get(NAME)["cloud_pane"]
+        caps.CTX.backend.close_window(cloud._place(old))
+        [check] = [c for c in cloud.checks(caps.CTX) if c.name == f"cloud-pane:{NAME}"]
+        self.assertFalse(check.ok)
+        self.assertIn("its Rex window is gone", check.detail)
+        check.repair()
+        [(space, window, label, _)] = self.pane_windows()
+        self.assertEqual((label, ledger.get(NAME)["cloud_pane"]["window"]), (f"\u2601 {NAME}", window))
+        self.assertNotEqual(window, old["window"])
+        self.assertEqual([c.name for c in cloud.checks(caps.CTX)], ["cloud-panes"])
+
+    def test_doctors_own_pass_repairs_it(self):
+        self.launch()
+        caps.CTX.backend.close_window(cloud._place(ledger.get(NAME)["cloud_pane"]))
+        from athena.caps import doctor
+        health = doctor.run(caps.CTX, fix=True)
+        self.assertIn(f"repaired cloud-pane:{NAME}", health["actions"])
+        self.assertEqual(len(self.pane_windows()), 1)
+
+    def test_a_pane_a_rex_restart_dropped_comes_back_in_a_new_window(self):
+        self.launch()
+        old = ledger.get(NAME)["cloud_pane"]
+        now = time.time() + cloud.PANE_STALE + 5  # its block is still there, and nothing has beaten since it opened
+        cloud.tick(caps.CTX, now)
+        new = ledger.get(NAME)["cloud_pane"]
+        self.assertNotEqual(new["block"], old["block"])
+        [(space, window, _, _)] = self.pane_windows()
+        self.assertEqual((space, window), (old["space"], new["window"]), "the old window closed once the new one was on record")
+
+    def test_a_pane_that_beats_is_left_alone(self):
+        self.launch()
+        old = ledger.get(NAME)["cloud_pane"]
+        now = time.time() + cloud.PANE_STALE + 5
+        store.path("run", f"cloud-pane-{NAME}.beat").touch()
+        os.utime(store.path("run", f"cloud-pane-{NAME}.beat"), (now - 5, now - 5))
+        cloud.tick(caps.CTX, now)
+        self.assertEqual(ledger.get(NAME)["cloud_pane"]["block"], old["block"])
+
+    def test_a_sleep_is_not_a_stop(self):
+        self.launch()
+        old = ledger.get(NAME)["cloud_pane"]
+        now = time.time() + 600  # ten minutes on the wall clock since it beat, all but a minute of them asleep
+        with mock.patch.object(cloud, "_slept", return_value=1000.0):
+            cloud.beat(NAME)
+        os.utime(store.path("run", f"cloud-pane-{NAME}.beat"), (now - 600, now - 600))
+        with mock.patch.object(cloud, "_slept", return_value=1540.0):
+            self.assertIsNone(cloud.pane_trouble(caps.CTX.backend, NAME, ledger.get(NAME), now))
+            cloud.tick(caps.CTX, now)
+        self.assertEqual(ledger.get(NAME)["cloud_pane"]["block"], old["block"])
+        with mock.patch.object(cloud, "_slept", return_value=1000.0):  # awake the whole time: stopped
+            self.assertEqual(cloud.pane_trouble(caps.CTX.backend, NAME, ledger.get(NAME), now), cloud.STOPPED)
+
+    def test_a_repair_leaves_a_retiring_worker_alone(self):
+        self.launch()
+        caps.CTX.backend.close_window(cloud._place(ledger.get(NAME)["cloud_pane"]))
+        ledger.append("update", NAME, retiring=time.time())
+        cloud.open_pane(caps.CTX.backend, NAME, ledger.get(NAME), only_if_needed=True)
+        self.assertEqual(self.pane_windows(), [])
+
+    def test_retire_closes_the_window_a_repair_made_meanwhile(self):
+        self.launch()
+        stale = {**ledger.get(NAME), "name": NAME}  # what retire read before a repair replaced its window
+        cloud.open_pane(caps.CTX.backend, NAME, stale)
+        cloud.retire(NAME, stale, caps.CTX.backend)
+        self.assertEqual(self.pane_windows(), [])
+        self.assertIsNone(ledger.get(NAME)["cloud_pane"])
+
+    def test_its_repo_session_is_a_workers_not_an_orphan(self):
+        self.launch()
+        space = ledger.get(NAME)["cloud_pane"]["space"]
+        [row] = [r for r in sessions.classify(caps.CTX.backend.spaces(), ledger.workers(), None) if r["id"] == space]
+        self.assertEqual((row["kind"], row["owner"]), ("worker", NAME))
 
 
 class Marks(Cloud):

@@ -301,7 +301,7 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
     if start and not gitops.ok(repo, "rev-parse", "--verify", "--quiet", f"{start}^{{commit}}"):
         raise SpawnError(f"--start {start}: no such commit in {repo}")
     if cloud:
-        return _spawn_cloud(name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped)
+        return _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped)
     path = config.path("worktree_root") / repo.name / gitops.slug(branch)
     if path.exists():
         raise SpawnError(f"{path} already exists; retire the old worker first")
@@ -413,9 +413,10 @@ def _check_cloud(agent, ultracode, model, effort, goal, prompt):
         raise SpawnError("--cloud needs --goal (with --brief) or --prompt: a cloud session starts with its task")
 
 
-def _spawn_cloud(name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped) -> dict:
-    """The branch pushed, then `claude --cloud` with the brief and goal as its task. Nothing local stays: no worktree, no window.
-    It counts toward the cloud limit, not the local worker cap or this Mac's budget."""
+def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped) -> dict:
+    """The branch pushed, then `claude --cloud` with the brief and goal as its task. Nothing local stays but its Rex window, `☁ <name>`
+    in its repo's session, which shows the session: no worktree. It counts toward the cloud limit, not the local worker cap or this
+    Mac's budget."""
     cloud = caps.get("cloud")
     if not cloud:
         raise SpawnError("the cloud capability is off (rex.caps), so no cloud worker can be launched")
@@ -449,6 +450,10 @@ def _spawn_cloud(name, repo, branch, brief_path, goal, prompt, linear, title, fo
     ledger.append("update", name, session_url=made["session_url"], cloud_session=made["cloud_session"], start=record["start"],
                   prompt="sent", **({} if made["session_url"] else {"cloud_said": made["said"]}))
     cloud.started(name, made["session_url"])
+    try:  # the session stands whatever happens here: a window that can't be made now, the doctor makes later
+        record["cloud_pane"] = cloud.open_pane(ctx.backend, name, {**record, "name": name})
+    except (BackendError, OSError) as exc:
+        record["pane_warning"] = f"its Rex window was not made ({exc}); `athena doctor --fix` makes it"
     bus.emit("worker.spawned", name=name)
     return {"name": name, **record, "pending": False, "warning": cloud.WARNING,
             **({} if made["session_url"] else {"said": made["said"]})}
@@ -670,6 +675,11 @@ def _say_cloud(args, out):
         print(f"{args.name} was launched as a cloud session on {out['branch']}, but `claude --cloud` printed no session link, so "
               f"`athena send` can't reach it. Find it at claude.ai/code. It said: {out.get('said') or 'nothing'}")
     print(f"its report arrives as a commit on {out['branch']}; athena status {args.name} shows it")
+    if out.get("cloud_pane"):
+        print(f"its Rex window: \"{caps.get('cloud').pane_label(args.name)}\" in {Path(out['repo']).name}'s session; Enter there "
+              "watches the session live")
+    if out.get("pane_warning"):
+        print(f"warning: {out['pane_warning']}", file=sys.stderr)
     return 0
 
 
