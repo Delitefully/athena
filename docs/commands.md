@@ -99,7 +99,9 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   `athena cloud-pane <w> --once` prints the pane once. The window is only a view: closing it never retires the worker, and
   the worker's place in Rex is kept apart from a local worker's (`cloud_pane` in the ledger), so `send`, the watch's
   close-means-retire and revive's relaunch never take it for a Claude here. After a Rex restart, which keeps the window but
-  drops what it ran, the pane stops beating, and the watch opens it again in a new window within about two minutes. A
+  drops what it ran, the pane stops beating, and the watch opens it again in a new window within about two minutes
+  (time the Mac slept doesn't count, so a closed lid replaces nothing). A retire and a repair take the same lock, so neither
+  leaves a window behind. A
   window that is gone is the doctor's: `cloud-pane:<name>` fails, and its repair opens it again. If Rex is down at spawn,
   the session is launched all the same, and spawn says the doctor will make the window. `athena sessions` counts a repo
   session holding only cloud windows as a worker's, never an orphan to close.

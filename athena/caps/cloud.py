@@ -387,9 +387,9 @@ def retire(name, worker, backend=None) -> dict:
     bus.emit("worker.retired", name=name)
     out = {"name": name, "cloud": True, "session_url": worker.get("session_url"), "branch": worker.get("branch"), "kept": [],
            "removed": False}
-    if backend is not None and worker.get("cloud_pane"):
+    if backend is not None:
         try:
-            close_pane(backend, name, worker)
+            close_pane(backend, name)
         except BackendError as exc:  # retired all the same: its pane sees that and stops
             out["pane_left_open"] = str(exc)
     return out
@@ -417,19 +417,40 @@ def _place(pane) -> Place:
     return Place(pane.get("space"), pane.get("block"), pane.get("window"))
 
 
+def _slept():
+    """Seconds this Mac has slept since it booted, as the doctor reads them, or None."""
+    from athena.caps.doctor import slept
+    return slept()
+
+
+def beat(name):
+    """The pane's sign of life, with how long the Mac had slept then: a sleep stops the pane's clocks, and is no stop."""
+    store.write_json(_beat(name), {"slept": _slept()})
+
+
+def _awake_since(at, slept_then, now) -> float:
+    """Seconds since `at`, less what the Mac slept since. The wall clock's where either reading is missing, or it rebooted since."""
+    age, later = now - at, _slept()
+    if isinstance(slept_then, (int, float)) and isinstance(later, (int, float)) and later >= slept_then:
+        age -= later - slept_then
+    return max(0.0, age)
+
+
 def pane_trouble(backend, name, worker, now=None):
-    """Why its window needs making again, or None. Its pane beats while it runs; one that stopped beating while its block is still
-    there was dropped by a Rex restart, which keeps the block and starts a shell in it. Raises BackendError when Rex can't say."""
+    """Why its window needs making again, or None. Its pane beats while it runs; one that stopped beating for PANE_STALE awake
+    seconds while its block is still there was dropped by a Rex restart, which keeps the block and starts a shell in it. Raises
+    BackendError when Rex can't say."""
     pane = worker.get("cloud_pane") or {}
     if not pane.get("space") or not pane.get("block"):
         return "no Rex window on record"
     if not backend.has_block(_place(pane), strict=True):
         return "its Rex window is gone"
+    last = (float(pane.get("opened") or 0), pane.get("slept"))
     try:
-        beat = _beat(name).stat().st_mtime
+        last = max(last, (_beat(name).stat().st_mtime, store.read_dict(_beat(name)).get("slept")), key=lambda seen: seen[0])
     except OSError:
-        beat = 0
-    if (time.time() if now is None else now) - max(beat, float(pane.get("opened") or 0)) > PANE_STALE:
+        pass
+    if _awake_since(*last, time.time() if now is None else now) > PANE_STALE:
         return STOPPED
     return None
 
@@ -439,11 +460,13 @@ def open_pane(backend, name, worker, only_if_needed=False, now=None) -> dict:
     doctor's and the watch's way, under a lock they share, and only when it still needs making."""
     with store.locked(f"locks/cloud-pane-{name}.lock"):
         worker = {**worker, **(ledger.get(name) or {})}
-        if only_if_needed and (worker.get("state") != "live" or not pane_trouble(backend, name, worker, now)):
+        if only_if_needed and (worker.get("state") != "live" or ledger.is_retiring(worker)
+                               or not pane_trouble(backend, name, worker, now)):
             return worker.get("cloud_pane") or {}
         repo = worker["repo"]
         place = agents.repo_window(backend, repo, repo, pane_argv(name), pane_label(name), name)
-        pane = {"space": place.space, "window": place.window, "block": place.block, "opened": time.time()}
+        pane = {"space": place.space, "window": place.window, "block": place.block, "opened": time.time(),
+                "slept": _slept()}
         ledger.append("update", name, cloud_pane=pane)
         old = worker.get("cloud_pane") or {}
         if old.get("space"):
@@ -454,12 +477,14 @@ def open_pane(backend, name, worker, only_if_needed=False, now=None) -> dict:
         return pane
 
 
-def close_pane(backend, name, worker):
-    pane = worker.get("cloud_pane") or {}
-    if pane.get("space"):
-        agents.close(backend, pane)
-    ledger.append("update", name, cloud_pane=None)
-    _beat(name).unlink(missing_ok=True)
+def close_pane(backend, name):
+    """Under open_pane's lock, and whatever window is on record by then: a repair that ran meanwhile may have replaced it."""
+    with store.locked(f"locks/cloud-pane-{name}.lock"):
+        pane = (ledger.get(name) or {}).get("cloud_pane") or {}
+        if pane.get("space"):
+            agents.close(backend, pane)
+        ledger.append("update", name, cloud_pane=None)
+        _beat(name).unlink(missing_ok=True)
 
 
 def _revive_pane(ctx, worker, now):
@@ -522,14 +547,14 @@ def pane_text(name, now=None) -> str:
 
 def _beating(name, every):
     """Its beat, every `every` seconds while this process lives, a live view in front of it or not."""
-    def beat():
+    def keep_beating():
         while True:
             try:
-                _beat(name).touch()
+                beat(name)
             except OSError:
                 pass
             time.sleep(every)
-    threading.Thread(target=beat, daemon=True).start()
+    threading.Thread(target=keep_beating, daemon=True).start()
 
 
 def _enter_within(timeout) -> bool:
@@ -567,7 +592,7 @@ def serve_pane(name, every=PANE_EVERY, out=None, enter_within=_enter_within, att
         out.write("\x1b[H\x1b[2J" + text + "\n")
         out.flush()
         try:
-            _beat(name).touch()
+            beat(name)
         except OSError:
             pass
         worker = ledger.get(name) or {}

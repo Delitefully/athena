@@ -525,6 +525,35 @@ class Panes(Cloud):
         cloud.tick(caps.CTX, now)
         self.assertEqual(ledger.get(NAME)["cloud_pane"]["block"], old["block"])
 
+    def test_a_sleep_is_not_a_stop(self):
+        self.launch()
+        old = ledger.get(NAME)["cloud_pane"]
+        now = time.time() + 600  # ten minutes on the wall clock since it beat, all but a minute of them asleep
+        with mock.patch.object(cloud, "_slept", return_value=1000.0):
+            cloud.beat(NAME)
+        os.utime(store.path("run", f"cloud-pane-{NAME}.beat"), (now - 600, now - 600))
+        with mock.patch.object(cloud, "_slept", return_value=1540.0):
+            self.assertIsNone(cloud.pane_trouble(caps.CTX.backend, NAME, ledger.get(NAME), now))
+            cloud.tick(caps.CTX, now)
+        self.assertEqual(ledger.get(NAME)["cloud_pane"]["block"], old["block"])
+        with mock.patch.object(cloud, "_slept", return_value=1000.0):  # awake the whole time: stopped
+            self.assertEqual(cloud.pane_trouble(caps.CTX.backend, NAME, ledger.get(NAME), now), cloud.STOPPED)
+
+    def test_a_repair_leaves_a_retiring_worker_alone(self):
+        self.launch()
+        caps.CTX.backend.close_window(cloud._place(ledger.get(NAME)["cloud_pane"]))
+        ledger.append("update", NAME, retiring=time.time())
+        cloud.open_pane(caps.CTX.backend, NAME, ledger.get(NAME), only_if_needed=True)
+        self.assertEqual(self.pane_windows(), [])
+
+    def test_retire_closes_the_window_a_repair_made_meanwhile(self):
+        self.launch()
+        stale = {**ledger.get(NAME), "name": NAME}  # what retire read before a repair replaced its window
+        cloud.open_pane(caps.CTX.backend, NAME, stale)
+        cloud.retire(NAME, stale, caps.CTX.backend)
+        self.assertEqual(self.pane_windows(), [])
+        self.assertIsNone(ledger.get(NAME)["cloud_pane"])
+
     def test_its_repo_session_is_a_workers_not_an_orphan(self):
         self.launch()
         space = ledger.get(NAME)["cloud_pane"]["space"]
