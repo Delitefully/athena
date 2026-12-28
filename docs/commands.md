@@ -93,15 +93,23 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   "<text>" --cloud <session>`. A slash command, `athena keys` and `athena screen` are refused: there is no terminal here.
   HQ's SendMessage doesn't reach a cloud session. `athena amend <w> --no-pr` works; a new condition is sent with `athena send`.
 - **Its Rex window.** Spawn opens a window named `☁ <name>` in the repo's Rex session, beside its local workers', running
-  `athena cloud-pane <name>`. The pane shows the session's claude.ai link, how to watch it, and the worker's status as
-  `athena status <w>` has it, report included, redrawn every 15 s. Enter in the pane opens Claude Code's live view of the
-  session, `claude --cloud <session>`, which shows it working and takes what you type; quitting that view comes back to
-  the status, and the session runs on. Two things to know before pressing Enter:
+  `athena cloud-pane <name>`, a small TUI. It shows the worker's name, branch, state (as `athena status <w>` has it), its last
+  report in one line (status and summary, with verify and concerns below), and the session's claude.ai link, redrawn every 5 s.
+  Its keys, read one at a time:
+  - **Enter** opens the session's claude.ai/code link in the browser (macOS `open`). A worker whose launch printed no link
+    says so in the pane instead; find the session at claude.ai/code.
+  - **w** opens Claude Code's live view of the session here, `claude --cloud <session>`, which shows it working and takes
+    what you type; quitting that view comes back to the TUI, and the session runs on.
+  - **q** ends the pane. The watch and the doctor then leave its window be: neither brings it back, and the doctor no
+    longer counts it. Running `athena cloud-pane <w>` again, in that window or any terminal, shows it and hands it back to
+    their care.
+
+  Two things to know before pressing **w**:
   - While the live view is open, this Mac is attached to the session, and the session can ask to run tools here (commands,
     hooks, local files). It asks first. That ends the isolation described under **Warning** for as long as you watch, which
     is why the view opens only when asked, not by default. It is also a local `claude` process per window.
   - Attaching to an existing cloud session is not open to every account yet. Where it isn't, Claude Code says so in the
-    pane (`Attaching to an existing cloud session is not enabled for your account`), and Enter brings the status back.
+    pane (`Attaching to an existing cloud session is not enabled for your account`), and any key brings the TUI back.
     `claude --teleport` is no substitute: it pulls a local copy of the session that diverges from the cloud one.
 
   `athena cloud-pane <w> --once` prints the pane once. The window is only a view: closing it never retires the worker, and

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A cloud worker's Rex window is a small TUI.** `athena cloud-pane <w>` shows the worker's name, branch, state and last
+  report, redrawn every 5 s. Enter opens the session's claude.ai/code link in the browser (macOS `open`), `w` opens the live
+  view that Enter used to, and `q` ends the pane, which the watch and the doctor then leave closed. A worker with no session
+  link says so instead. See `docs/commands.md`.
 - **athena keeps a Slack thread's status reaction itself.** `athena thread link <worker|item> <channel> <ts>`, or `athena spawn
   --slack-thread <channel>:<ts>`, ties a thread to its work. Each watch loop computes its status by fixed rules from the ledger,
   the worker's report, its PR, the linked items and HQ's review, and swaps the root's reaction when it changed, so exactly one
