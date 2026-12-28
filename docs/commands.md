@@ -45,7 +45,7 @@ athena spawn --agent pi --repo <path> --branch <branch> --name <name> --brief <f
 Runs the worker as a Claude Code cloud session (Claude Code on the web) instead of a local worktree and Claude:
 
 ```
-athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr]
+athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr] [--environment <id>]
 ```
 
 - **Launch.** The mechanism is Claude Code's own `claude --cloud "<task>"`, which, as its docs say, clones the current
@@ -57,15 +57,20 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   at once and says so. One that keeps running after letting go of its terminal is killed 10 s later, with anything it
   started; the launch stands if it had printed its session link. Nothing stays on this Mac but its Rex window (below): no
   worktree, no branch, no settings file.
+- **Environment.** `--environment <id>` runs the session on that Claude Code cloud environment: spawn passes it to
+  `claude --cloud "<task>" --environment <id>` as written. Claude Code (2.1.x) takes only self-hosted environment ids
+  (`ccpool_…`) there and refuses any other id, a claude.ai environment's included, before it makes a session; that refusal
+  fails the launch. Without the flag, no `--environment` is passed and the session runs on the account's default
+  environment. It is refused without `--cloud`.
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
   in words, and how to work from there: commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
 - **Refusals.** An origin that isn't on GitHub. `--agent pi`, `--ultracode`, `--model` and `--effort`: `claude --cloud`
   documents no way to pass them, so they are refused rather than dropped. A goal or prompt is required. A `claude --cloud`
   that exits non-zero fails the launch, and a session that says the branch is not on GitHub is refused too.
-- **Ledger.** `cloud: true`, `session_url` and `cloud_session`, and `path` empty. `claude --cloud` prints `Created cloud
+- **Ledger.** `cloud: true`, `session_url` and `cloud_session`, `environment` when one was given, and `path` empty. `claude --cloud` prints `Created cloud
   session: <title>`, then `View: https://claude.ai/code/session_…`, and exits; spawn takes the first such link. Its output
-  is not documented, so when it prints none, the worker is still live and spawn says so: find the session at claude.ai/code. `athena status`, the board and the dashboard mark it `[cloud]`.
+  is not documented, so when it prints none, the worker is still live and spawn says so: find the session at claude.ai/code. `athena status`, the board and the dashboard mark it `[cloud]`; `athena status <w>` and the launch output name its environment, if it has one.
 - **Warning.** The launch says on stderr that a cloud worker can't reach local-only resources: local files, VPN-only hosts,
   local secrets, tools installed only here.
 - **Capacity.** It counts toward the cloud limit (`cloud_workers`, 40 by default), not toward the local worker cap

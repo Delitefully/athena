@@ -18,6 +18,7 @@ from athena.kernel import caps, config, gitops, ledger, store
 NAME = "c"
 BRANCH = "t/c"
 URL = "https://claude.ai/code/session_01AbCdEf"
+ENV = "ccpool_01AbCdEf"
 BRIEF = "GOAL: Fix the thing.\nSCOPE: one file\nACCEPTANCE:\n- The thing is fixed\nVERIFY: make check\nFORBIDDEN: merging\n"
 GOAL = "C is done when the thing is fixed, make check passes, and a report is filed."
 
@@ -210,6 +211,40 @@ class Launch(Cloud):
         said_err = "".join(c.args[0] for c in err.write.call_args_list)
         self.assertIn("VPN-only hosts", said_err)
         self.assertIn(URL, said_out)
+
+    def test_an_environment_goes_to_claude_cloud_and_on_record(self):
+        out = self.launch(environment=ENV)
+        args = [line[4:] for line in self.said().splitlines() if line.startswith("arg ")]
+        self.assertEqual(args[0], "--cloud")
+        self.assertEqual(args[2:], ["--environment", ENV], "the task first, then the environment it runs on")
+        self.assertEqual((out["environment"], ledger.get(NAME)["environment"]), (ENV, ENV))
+
+    def test_without_an_environment_none_is_passed_or_recorded(self):
+        self.launch()
+        self.assertNotIn("arg --environment", self.said())
+        self.assertNotIn("environment", ledger.get(NAME))
+
+    def test_an_environment_without_cloud_is_refused_before_anything_is_made(self):
+        with self.assertRaisesRegex(UserError, "--environment needs --cloud"):
+            spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1, environment=ENV)
+        self.assertIsNone(ledger.get("l"))
+        out = self.cli("spawn", "--repo", str(self.repo_path), "--branch", "t/l", "--name", "l", "--prompt", "hi",
+                       "--environment", ENV)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("--environment needs --cloud", out.stderr)
+        self.assertIsNone(ledger.get("l"))
+
+    def test_spawn_help_lists_the_environment_flag(self):
+        out = self.cli("spawn", "--help")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("--environment", out.stdout)
+
+    def test_the_cli_names_the_environment_it_runs_on(self):
+        args = mock.Mock(json=False)
+        args.name = NAME
+        with mock.patch("sys.stdout") as out, mock.patch("sys.stderr"):
+            spawn._say_cloud(args, self.launch(environment=ENV))
+        self.assertIn(f"on environment {ENV}", "".join(c.args[0] for c in out.write.call_args_list))
 
     def test_local_workers_are_launched_as_before(self):
         spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
@@ -570,6 +605,14 @@ class Marks(Cloud):
         self.assertIn("[cloud]", board.render([r], {}))
         worker = next(w for w in fold_ledger(ledger.events()) if w.name == NAME)
         self.assertTrue(worker.cloud)
+
+    def test_status_of_a_worker_shows_its_environment(self):
+        self.launch(environment=ENV)
+        out = self.cli("status", NAME)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(f"cloud session {URL}  environment {ENV}", out.stdout)
+        self.launch(name="d", branch="t/d")
+        self.assertNotIn("environment", "\n".join(status._detail(status.collect(["d"])[0])))
 
     def test_a_local_row_reads_as_it_did(self):
         spawn_record("l", self.tmp / "nowhere", self.repo_path)
