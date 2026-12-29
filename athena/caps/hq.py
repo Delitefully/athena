@@ -550,18 +550,30 @@ def _window_file():
     return store.path("run", "hq-window.json")
 
 
+def _number(text):
+    """The number above 0 that `text` starts with, as JavaScript's parseFloat reads it, and what follows it. None and "": no such number."""
+    found = re.match(r"\s*\+?((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)", text)
+    size = float(found[1]) if found else 0
+    return (size, text[found.end():].strip()) if 0 < size < float("inf") else (None, "")
+
+
 def _tokens(value):
-    """`200000`, `200k` or `1M` as Claude Code reads CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k at least. None: a value it ignores."""
-    found = re.fullmatch(r"(\d{1,9}(?:\.\d{1,9})?)([km]?)", str(value or "").strip().lower())
-    size = float(found[1]) * {"": 1, "k": 1_000, "m": 1_000_000}[found[2]] if found else 0
-    return max(100_000, int(size)) if size else None
+    """CLAUDE_CODE_AUTO_COMPACT_WINDOW as Claude Code 2.1.358 reads it: the number it starts with (`300000`, `300,000`, `3e5`), times a k
+    or M that ends it, 100k at least and COMPACT_WINDOW at most. Any other ending counts for nothing: Claude Code reads a few odd ones
+    (`300ktok`) as more, so this errs low. None: no such number, which it ignores."""
+    size, unit = _number(re.sub(r"(?<=\d)[,_ ](?=\d{3}(?!\d))", "", str(value or "").lower()))
+    return max(100_000, int(min(COMPACT_WINDOW, size * {"k": 1_000, "m": 1_000_000}.get(unit, 1)))) if size else None
 
 
 def _managed_window(model):
     """The window managed settings give `model`, as Claude Code merges their files: a model's own beats the overall one. None: none."""
     overall = own = None
     spelled = r"([-@]\d{8})?(-v\d+(:\d+)?)?(\[1m\])?$"  # dated, Bedrock's, Vertex's and [1m] name the same model
-    for path in (MANAGED / "managed-settings.json", *sorted((MANAGED / "managed-settings.d").glob("[!.]*.json"))):
+    try:
+        more = sorted((MANAGED / "managed-settings.d").glob("[!.]*.json"))
+    except OSError:  # a folder this user can't enter
+        more = []
+    for path in (MANAGED / "managed-settings.json", *more):
         data = store.read_dict(path)
         overall = data.get("autoCompactWindow", overall)
         models = data.get("modelSettings")
@@ -579,8 +591,8 @@ def compacts_at() -> int:
     context = seen.get("context")
     window = min(COMPACT_WINDOW, _tokens(seen.get("window")) or _managed_window(seen.get("model")) or COMPACT_WINDOW,
                  context if type(context) is int and context > 0 else COMPACT_WINDOW)
-    percent = str(seen.get("percent") or "")
-    share = (window - 20_000) * int(percent) // 100 if percent.isdecimal() and 0 < int(percent) <= 100 else window
+    percent, _ = _number(str(seen.get("percent") or "").lower())
+    share = int((window - 20_000) * percent / 100) if percent and percent <= 100 else window
     return min(window - 33_000, share)
 
 
