@@ -93,14 +93,22 @@ def alive() -> bool:
     return bool(agents.stat_of(name()))
 
 
+# HQ's autoCompactWindow. Claude Code's own `auto` is 400k on a 1M model, so it compacted HQ at 367k, before the default
+# hq_rotate_tokens. In --settings it beats the user's overall and per-model windows, so it is the largest any model has (Claude Code
+# caps it at the model's): nobody's higher one is lowered. The environment variable and managed settings still beat it.
+COMPACT_WINDOW = 1_000_000
+MANAGED = Path("/Library/Application Support/ClaudeCode")  # an organization's Claude Code settings, where they are files
+
+
 def _settings() -> Path:
     env = {"ATHENA_ROLE": "hq", "ATHENA_HQ": name(), "ATHENA_STATE_DIR": str(store.state_dir()), "FORCE_HYPERLINK": "1"}
     if os.environ.get("ATHENA_CONFIG"):
         env["ATHENA_CONFIG"] = os.environ["ATHENA_CONFIG"]
     hooks = caps.get("hooks")
     # idleCompaction off: HQ sits idle for hours and rotates instead (skill §1a). autoCompactEnabled stays the user's, the backstop
-    # near the limit, and workers keep the user's idle compaction.
+    # near the limit: COMPACT_WINDOW puts it there. Workers keep the user's compaction.
     settings = {"env": env, "remoteControlAtStartup": not lab.active(), "crossSessionInbound": "accept", "idleCompaction": False,
+                "autoCompactWindow": COMPACT_WINDOW,
                 "enabledPlugins": {"athena@athena": False},
                 "hooks": hooks.settings_block() if hooks else {}}
     profiles = caps.get("profiles")
@@ -521,7 +529,7 @@ def context_tokens(session):
 
 def context_percent(session, window=None):
     """HQ's context as a percent of a window: only `hq rotate --if-context-over <pct>` measures that. A transcript doesn't name its
-    window and Claude Code doesn't compact at 200k, so the window is config's, `rex.hq_context_window` (1M unless set), or
+    window, so the window is config's, `rex.hq_context_window` (1M unless set), or
     ATHENA_HQ_CONTEXT_WINDOW. Never one derived from the model."""
     used = context_tokens(session)
     if used is None:
@@ -530,12 +538,76 @@ def context_percent(session, window=None):
     return round(100 * used / size)
 
 
-def rotate_tokens() -> int:
-    """config hq_rotate_tokens: the context, in tokens, from which athena asks HQ to rotate. Not a positive number: the default."""
+def note_window(event, env):
+    """What HQ's Stop hook sees of a window athena can't raise: its model and that model's context (from Claude Code 2.1.345), and the
+    environment variables that beat settings. Written each turn, as /model changes it."""
+    size = event.get("context_window")
+    store.write_json(_window_file(), {"model": event.get("model"), "context": size.get("context_window_size") if isinstance(size, dict) else None,
+                                      "window": env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "percent": env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")})
+
+
+def _window_file():
+    return store.path("run", "hq-window.json")
+
+
+def _number(text):
+    """The number above 0 that `text` starts with, as JavaScript's parseFloat reads it, and what follows it. None and "": no such number."""
+    found = re.match(r"\s*\+?((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)", text)
+    size = float(found[1]) if found else 0
+    return (size, text[found.end():].strip()) if 0 < size < float("inf") else (None, "")
+
+
+def _tokens(value):
+    """CLAUDE_CODE_AUTO_COMPACT_WINDOW as Claude Code 2.1.358 reads it: the number it starts with (`300000`, `300,000`, `3e5`), times a k
+    or M that ends it, 100k at least and COMPACT_WINDOW at most. Any other ending counts for nothing: Claude Code reads a few odd ones
+    (`300ktok`) as more, so this errs low. None: no such number, which it ignores."""
+    size, unit = _number(re.sub(r"(?<=\d)[,_ ](?=\d{3}(?!\d))", "", str(value or "").lower()))
+    return max(100_000, int(min(COMPACT_WINDOW, size * {"k": 1_000, "m": 1_000_000}.get(unit, 1)))) if size else None
+
+
+def _managed_window(model):
+    """The window managed settings give `model`, as Claude Code merges their files: a model's own beats the overall one. None: none."""
+    overall = own = None
+    spelled = r"([-@]\d{8})?(-v\d+(:\d+)?)?(\[1m\])?$"  # dated, Bedrock's, Vertex's and [1m] name the same model
+    try:
+        more = sorted((MANAGED / "managed-settings.d").glob("[!.]*.json"))
+    except OSError:  # a folder this user can't enter
+        more = []
+    for path in (MANAGED / "managed-settings.json", *more):
+        data = store.read_dict(path)
+        overall = data.get("autoCompactWindow", overall)
+        models = data.get("modelSettings")
+        for key, entry in models.items() if isinstance(models, dict) else ():
+            if isinstance(entry, dict) and re.search(rf"(^|[./]){re.escape(key)}{spelled}", str(model or "")):
+                own = entry.get("autoCompactWindow", own)
+    window = overall if own is None else own
+    return 400_000 if window == "auto" else window if type(window) is int and window >= 100_000 else None
+
+
+def compacts_at() -> int:
+    """The context at which Claude Code compacts HQ: 33k below its window, or at CLAUDE_AUTOCOMPACT_PCT_OVERRIDE percent of the window
+    less 20k (both as seen on 2.1.358). Until HQ's first turn ends its window is the last HQ's, or COMPACT_WINDOW with none before."""
+    seen = store.read_dict(_window_file())
+    context = seen.get("context")
+    window = min(COMPACT_WINDOW, _tokens(seen.get("window")) or _managed_window(seen.get("model")) or COMPACT_WINDOW,
+                 context if type(context) is int and context > 0 else COMPACT_WINDOW)
+    percent, _ = _number(str(seen.get("percent") or "").lower())
+    share = int((window - 20_000) * percent / 100) if percent and percent <= 100 else window
+    return min(window - 33_000, share)
+
+
+def _wanted_line() -> int:
     value = config.get("hq_rotate_tokens")
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         return config.DEFAULTS["hq_rotate_tokens"]
     return int(value)
+
+
+def rotate_tokens() -> int:
+    """The context, in tokens, from which athena asks HQ to rotate: config hq_rotate_tokens (not a positive number: the default), or
+    less where Claude Code would compact HQ first, with 50k, or a quarter of a small window, left to rotate in."""
+    limit = compacts_at()
+    return min(_wanted_line(), limit - min(50_000, limit // 4))
 
 
 def rotate_due(tokens) -> bool:
@@ -544,8 +616,15 @@ def rotate_due(tokens) -> bool:
 
 
 def against_line(tokens) -> str:
-    """HQ's context as status and doctor show it: `171k of 400k (rotates at hq_rotate_tokens)`."""
-    return f"{_k(tokens)} (rotates at hq_rotate_tokens)"
+    """HQ's context as status and doctor show it: `171k of 400k (rotates at hq_rotate_tokens)`, or why the line is lower."""
+    return f"{_k(tokens)} (rotates {_line_reason()})"
+
+
+def _line_reason() -> str:
+    wanted = _wanted_line()
+    if rotate_tokens() == wanted:
+        return "at hq_rotate_tokens"
+    return f"before Claude Code compacts at {compacts_at() // 1000}k, not at hq_rotate_tokens, {wanted // 1000}k"
 
 
 def _k(tokens) -> str:
@@ -791,7 +870,7 @@ def _configure(p):
     p.add_argument("--threads", metavar="FILE|-", help="rotate: the in-flight threads for the handoff (default: threads.md in the state dir)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--if-context-over", type=int, nargs="?", const=LINE, metavar="PCT",
-                   help="rotate: only once HQ's context holds config hq_rotate_tokens (400k by default); given PCT, only when it is "
+                   help="rotate: only once HQ's context holds config hq_rotate_tokens (400k by default), or less where Claude Code compacts sooner; given PCT, only when it is "
                         "at least PCT%% of rex.hq_context_window")
     p.add_argument("--now", action="store_true", help="internal: do it in this process")
     p.add_argument("--unattended", action="store_true", help="rotate: never stop HQ's background work, skip instead")
@@ -828,7 +907,7 @@ def _run(args):
         extra += ["--unattended"] if args.unattended else []
         if args.if_context_over is not None:  # the child checks the context first, and writes the handoff only if it rotates
             log = _detach("hq", "rotate", "--now", *extra)
-            what = f"{rotate_tokens() // 1000}k tokens (hq_rotate_tokens)" if over is LINE else f"{over}% of its window"
+            what = f"{rotate_tokens() // 1000}k tokens (rotates {_line_reason()})" if over is LINE else f"{over}% of its window"
             print(f"rotating HQ once it is idle if its context holds {what}; log at {log}")
             return 0
         handoff = store.path("handoff.md")

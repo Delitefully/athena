@@ -363,7 +363,7 @@ def _log_error(text):
 
 def _hq_event(event, env):
     """SessionStart keeps HQ's inbox with the pid of the Claude it belongs to (kernel/inbox.py): each start writes its own, so a
-    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last."""
+    rotated, revived or restarted HQ's comes with it, and one with no messaging forgets the last. Stop keeps the size of its window."""
     kind = event.get("hook_event_name")
     if kind == "SessionStart" and event.get("session_id"):
         started = {"source": event.get("source"), "session_id": event["session_id"], "ts": time.time()}
@@ -374,6 +374,10 @@ def _hq_event(event, env):
         items = caps.get("items")
         if items:
             items.log_request(event.get("prompt"), event.get("session_id"))
+    elif kind == "Stop":
+        hq = caps.get("hq")
+        if hq:
+            hq.note_window(event, env)
 
 
 def main_hook(raw: str, env) -> str:

@@ -160,8 +160,8 @@ Files: `athena/caps/hq.py`, `prompts/hq.md`, `plugin/`.
    writes, else `hq.json`). The arguments are:
    - `--append-system-prompt-file prompts/hq.md`: the rules that never change;
    - `--plugin-dir plugin/`: the `athena` skill, which holds HQ's procedures;
-   - `--settings settings/hq-rex.json`: HQ's hooks, its permission profile, `ATHENA_ROLE=hq`, and
-     `"idleCompaction": false`;
+   - `--settings settings/hq-rex.json`: HQ's hooks, its permission profile, `ATHENA_ROLE=hq`,
+     `"idleCompaction": false` and `"autoCompactWindow": 1000000`;
    - `--model <hq_model>` when config `hq_model` is set (`hq open --model` wins over it); with `""`, the default, HQ
      runs on the user's Claude Code default.
 5. Writes `hq.json` (backend, space, window, block, cwd, the Claude arguments, the conversation), keeping the last copy
@@ -534,16 +534,24 @@ The two public modules:
 Files: `athena/caps/hq.py`, `plugin/skills/athena/SKILL.md` §1a.
 
 A long HQ conversation is not compacted: it is ended and a fresh HQ starts from a handoff. HQ's `--settings` set
-`"idleCompaction": false`, so Claude Code never compacts HQ while it sits idle. `autoCompactEnabled` is left to the user,
-as a backstop near the limit. Workers' settings leave compaction alone.
+`"idleCompaction": false`, so Claude Code never compacts HQ while it sits idle, and `"autoCompactWindow": 1000000`, so its
+auto-compaction starts at about 967k: Claude Code's own window is 400k on a 1M model, which compacts at about 367k, before the
+rotation line. `autoCompactEnabled` is left to the user, as a backstop near the limit. Workers' settings leave compaction alone.
 
 **When.** HQ rotates once its context holds config `hq_rotate_tokens` (400k unless set), counted from the last usage in
 HQ's transcript. `athena status` and `athena doctor` show it as `hq context 171k of 400k (rotates at hq_rotate_tokens)`,
 and doctor asks HQ to rotate once it is past the line, at most every two hours, as a message to HQ's inbox (typed only
 when that can't be reached, and then only while HQ is idle with an empty input box). HQ also rotates daily, by the skill. Nothing rotates HQ by force: HQ runs the command.
 
+The line comes down by itself where Claude Code would compact HQ first: 50k, or a quarter on a small window, before compaction
+starts. athena can't raise the window of a model with a 200k context, nor one set by `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or managed settings, and
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` compacts at a share of it. HQ's Stop hook writes its model, context and both variables to
+`run/hq-window.json` each turn, managed settings are read from their files, and
+status and doctor then say `hq context 100k of 125k (rotates before Claude Code compacts at 167k, not at hq_rotate_tokens, 400k)`.
+See [docs/configuration.md](docs/configuration.md#when-hq-rotates).
+
 - `athena hq rotate` rotates now.
-- `athena hq rotate --if-context-over` rotates only past `hq_rotate_tokens`, and says why not otherwise.
+- `athena hq rotate --if-context-over` rotates only past that line, and says why not otherwise.
 - `athena hq rotate --if-context-over <pct>` measures a percent of `rex.hq_context_window` (1M unless set;
   `ATHENA_HQ_CONTEXT_WINDOW` overrides) instead.
 

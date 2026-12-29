@@ -9,12 +9,19 @@ from unittest import mock
 
 from harness import Case
 
-from athena.caps import hq, retire, sessions, spawn, status
-from athena.kernel import agents, caps, ledger, store
+from athena.caps import hooks, hq, retire, sessions, spawn, status
+from athena.kernel import agents, caps, config, ledger, store
 from athena.kernel.backend import Place
 
 
 class Rotation(Case):
+    def setUp(self):
+        super().setUp()
+        self.managed = self.tmp / "managed"
+        patched = mock.patch.object(hq, "MANAGED", self.managed)
+        patched.start()
+        self.addCleanup(patched.stop)
+
     def _context(self, tokens):
         folder = Path(self.home, ".claude", "projects", "x")
         folder.mkdir(parents=True, exist_ok=True)
@@ -47,6 +54,107 @@ class Rotation(Case):
         for bad in (0, -5, "lots", True):
             self.write_config(hq_rotate_tokens=bad)
             self.assertEqual(hq.rotate_tokens(), 400000, bad)
+
+    def _turn_ends(self, size=None, model="claude-opus-5-5", **env):
+        event = {"hook_event_name": "Stop", "session_id": "conv", "model": model}
+        if size is not None:
+            event["context_window"] = {"context_window_size": size}
+        hooks.main_hook(json.dumps(event), {"ATHENA_ROLE": "hq", **env})
+
+    def test_the_line_stays_where_a_1m_model_compacts_well_after_it(self):
+        self.assertEqual(hq.rotate_tokens(), 400_000, "before HQ's first turn ends")
+        self._turn_ends(1_000_000)
+        self.assertEqual(hq.rotate_tokens(), 400_000)
+        self._turn_ends()
+        self.assertEqual(hq.rotate_tokens(), 400_000, "a Claude Code that says no size")
+        self.write_config(hq_rotate_tokens=990_000)
+        self.assertEqual(hq.rotate_tokens(), 917_000, "a line past where a 1M window compacts")
+
+    def test_the_line_comes_below_a_window_athena_cannot_raise(self):
+        """Compaction as observed on claude 2.1.358: 33k below the window, or at the percent of the window less 20k."""
+        for compacts, size, env in ((167_000, 200_000, {}),
+                                    (267_000, 1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}),
+                                    (267_000, 1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300k"}),
+                                    (167_000, 200_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1M"}),
+                                    (67_000, 1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200"}),
+                                    (294_000, 1_000_000, {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"})):
+            self._turn_ends(size, **env)
+            self.assertEqual(hq.compacts_at(), compacts, (size, env))
+            self.assertLessEqual(hq.rotate_tokens(), compacts * 3 // 4 if compacts < 200_000 else compacts - 50_000, (size, env))
+            self.assertGreaterEqual(hq.rotate_tokens(), compacts // 2, "not from HQ's first turns on")
+
+    def test_a_window_athena_cannot_read_changes_nothing(self):
+        for size, env in (("big", {}), (True, {}), (0, {}), (1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "lots"}), (1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "9" * 400}),
+                          (1_000_000, {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "0"}), (1_000_000, {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "x"})):
+            self._turn_ends(size, **env)
+            self.assertEqual(hq.rotate_tokens(), 400_000, (size, env))
+
+    def test_the_line_comes_below_a_managed_window(self):
+        """Managed settings beat --settings, and in them a model's own window beats the overall one."""
+        def manage(name, data):
+            path = self.managed / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data if isinstance(data, str) else json.dumps(data))
+        per_model = lambda model, window: {"modelSettings": {model: {"autoCompactWindow": window}}}
+        self._turn_ends(1_000_000)
+        manage("managed-settings.json", {"autoCompactWindow": 500_000})
+        self.assertEqual(hq.compacts_at(), 467_000)
+        self.assertEqual(hq.rotate_tokens(), 400_000, "still room enough")
+        manage("managed-settings.json", {"autoCompactWindow": 500_000, **per_model("claude-opus-5-5", 400_000)})
+        self.assertEqual((hq.compacts_at(), hq.rotate_tokens()), (367_000, 317_000))
+        self.assertIn("(rotates before Claude Code compacts at 367k", hq.against_line(100_000))
+        manage("managed-settings.d/20-more.json", per_model("claude-opus-5-5", "auto"))
+        manage("managed-settings.d/30-other.json", per_model("claude-opus-5", 200_000))
+        self.assertEqual(hq.compacts_at(), 367_000, "auto is 400k, and another model's entry is not this one's")
+        for spelling in ("claude-opus-5", "claude-opus-5-20260101[1m]", "us.anthropic.claude-opus-5-20260101-v1:0", "claude-opus-5@20260101",
+                         "us.anthropic.claude-opus-5-v1[1m]"):
+            self._turn_ends(1_000_000, model=spelling)
+            self.assertEqual(hq.compacts_at(), 167_000, spelling)
+        self._turn_ends(1_000_000, CLAUDE_CODE_AUTO_COMPACT_WINDOW="1M")
+        self.assertEqual(hq.rotate_tokens(), 400_000, "the variable beats managed settings")
+        self._turn_ends(1_000_000)
+        for odd in ("{", "[]", {"modelSettings": [], "autoCompactWindow": "x"}, {"modelSettings": {"claude-opus-5-5": 3}}):
+            (self.managed / "managed-settings.d" / "20-more.json").unlink(missing_ok=True)
+            manage("managed-settings.json", odd)
+            self.assertEqual(hq.rotate_tokens(), 400_000, odd)
+
+    def test_a_window_is_read_as_claude_code_reads_it(self):
+        """Each as seen on claude 2.1.358: the number the value starts with, k or M after it, and 100k at least."""
+        for value, window in (("300,000", 300_000), ("300_000", 300_000), ("300 000", 300_000), ("3e5", 300_000), (" +300000 ", 300_000),
+                              ("300 k", 300_000), (".3M", 300_000), ("300000abc", 300_000), ("1,000,000", 1_000_000), ("300kb", 100_000),
+                              ("3,00,000", 100_000), ("-300000", 1_000_000), ("0x493E0", 1_000_000), ("1e400", 1_000_000),
+                              ("1e308M", 1_000_000)):
+            self._turn_ends(1_000_000, CLAUDE_CODE_AUTO_COMPACT_WINDOW=value)
+            self.assertEqual(hq.compacts_at(), window - 33_000, value)
+        for value, compacts in (("30%", 294_000), ("30.5", 298_900), ("3e1", 294_000), ("30,5", 294_000), ("101", 967_000), ("-5", 967_000)):
+            self._turn_ends(1_000_000, CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=value)
+            self.assertEqual(hq.compacts_at(), compacts, value)
+
+    def test_a_managed_folder_that_cannot_be_read_is_no_managed_window(self):
+        self.managed.mkdir()
+        self.managed.chmod(0)
+        self.addCleanup(self.managed.chmod, 0o700)
+        self._turn_ends(1_000_000)
+        self.assertEqual(hq.rotate_tokens(), 400_000)
+
+    def test_a_lower_configured_line_is_kept_under_a_small_window(self):
+        self.write_config(hq_rotate_tokens=90_000)
+        self._turn_ends(200_000)
+        self.assertEqual(hq.rotate_tokens(), 90_000)
+        self.assertIn("(rotates at hq_rotate_tokens)", hq.against_line(50_000))
+
+    def test_a_lowered_line_is_asked_at_and_says_why(self):
+        self._turn_ends(200_000)
+        self.assertFalse(self._asked(120_000))
+        self.assertTrue(self._asked(130_000))
+        self._context(130_000)
+        with mock.patch.object(agents, "state", return_value={"state": "idle"}):
+            self.assertIn("130k of 125k (rotates before Claude Code compacts at 167k, not at hq_rotate_tokens, 400k)", self._check().detail)
+
+    def test_a_worker_turn_says_nothing_about_hq(self):
+        event = {"hook_event_name": "Stop", "session_id": "w", "context_window": {"context_window_size": 200_000}}
+        hooks.main_hook(json.dumps(event), {"ATHENA_WORKER": "w1"})
+        self.assertEqual(hq.rotate_tokens(), 400_000)
 
     def test_doctor_and_status_show_tokens_against_the_line(self):
         self._context(171_000)
@@ -101,6 +209,28 @@ class HqSettings(Case):
         self.assertNotIn("idleCompaction", worker)
         self.assertNotIn("autoCompactEnabled", worker)
 
+    def _hq_settings(self):
+        args = hq.claude_args()
+        return json.loads(Path(args[args.index("--settings") + 1]).read_text())
+
+    def test_hq_starts_compacting_clearly_after_the_rotation_line(self):
+        """Claude Code compacts 33k below the window, and `auto` is 400k: at 367k, before the default line (seen on 2.1.358)."""
+        window = self._hq_settings()["autoCompactWindow"]
+        self.assertGreaterEqual(window - 33_000, config.DEFAULTS["hq_rotate_tokens"] + 200_000)
+        self.assertNotIn("autoCompactWindow", json.loads(spawn.settings_for("w", self.tmp / "brief.md").read_text()), "a worker's is the user's")
+
+    def test_a_users_higher_window_is_never_lowered(self):
+        """HQ's --settings beat the user's overall and per-model windows, so HQ's is the largest a model has: Claude Code caps it there."""
+        mine = Path(self.home, ".claude", "settings.json")
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        for theirs in ({"autoCompactWindow": 800_000}, {"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 1_000_000}}}):
+            mine.write_text(json.dumps({**theirs, "autoCompactEnabled": False}))
+            settings = self._hq_settings()
+            self.assertEqual(settings["autoCompactWindow"], 1_000_000)
+            self.assertNotIn("modelSettings", settings)
+            self.assertNotIn("autoCompactEnabled", settings, "still the user's")
+            self.assertEqual(json.loads(mine.read_text()), {**theirs, "autoCompactEnabled": False}, "their file is not touched")
+
     def test_hq_passes_no_model_unless_hq_model_says(self):
         self.assertNotIn("--model", hq.claude_args())
         self.write_config(hq_model="")
@@ -125,6 +255,8 @@ class RotationDocs(Case):
             self.assertNotIn("from 60%", text, doc)
         self.assertTrue(hq.against_line(171_000).endswith(example))
         self.assertIn("idleCompaction", (root / "ARCHITECTURE.md").read_text())
+        for doc in ("plugin/skills/athena/SKILL.md", "ARCHITECTURE.md", "docs/configuration.md"):
+            self.assertIn("autoCompactWindow", (root / doc).read_text(), doc)
 
 
 class RepoSessions(Case):
