@@ -92,6 +92,29 @@ The rules, first match wins (`athena/caps/threads/rules.py`, one function each):
 PR; draft PRs never reach 3, 6 or 7. Green is a passing rollup, or no checks on a repo that runs no CI. Unresolved threads
 are those not outdated; when GitHub can't say, `approval` waits. No rule matching leaves the root's reactions as they are.
 
+## When HQ rotates
+
+`hq_rotate_tokens` (top level, 400000 by default) is the context, in tokens, from which athena asks HQ to rotate. HQ should rotate
+before Claude Code compacts it, so athena starts HQ with `"autoCompactWindow": 1000000` in the `--settings` file it writes. Claude
+Code caps that at the model's own context and compacts about 33k below the window: at 967k on a 1M model, instead of the 367k of its
+default 400k window. Your own `~/.claude/settings.json` is not touched, and workers keep your window.
+
+Which window HQ gets, highest first (Claude Code 2.1.358):
+
+| Set by | In HQ |
+|---|---|
+| The model's context, 200k on some models | Caps every other row. The rotation line comes down. |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, in the shell or a settings file's `env` | Wins over athena's. The rotation line comes down. |
+| Managed settings | Win over athena's. athena can't see them: if yours set a window, set `hq_rotate_tokens` at least 80k below it. |
+| athena's `--settings` | 1M |
+| `/autocompact` or `autoCompactWindow` in your own settings, per model or overall | Not used in HQ, higher or lower. |
+
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` compacts at a percent of the window, and the line comes down for it too. A lowered line is 50k, or a
+quarter on a small window, before compaction starts: 125k on a 200k model. `athena status` and `athena doctor` then say
+`(rotates before Claude Code compacts at 167k, not at hq_rotate_tokens, 400k)`. athena learns of these when HQ's first turn ends.
+
+`autoCompactEnabled` stays yours: with it on, compaction is the backstop for an HQ that did not rotate.
+
 ## Worker caps
 
 How many workers `athena spawn` lets live at once, under `rex` in `config.json`. Local workers and cloud workers

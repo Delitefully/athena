@@ -23,7 +23,7 @@ DEFAULTS = {
     "hq_skip_permissions": False,
     # HQ's own Claude (never a worker's) starts with `--model <hq_model>`; "" or None: no --model (the user's default).
     "hq_model": "",
-    # athena asks HQ to rotate once its context holds this many tokens. Claude Code doesn't compact at 200k: no window is assumed.
+    # athena asks HQ to rotate once its context holds this many tokens, or sooner where Claude Code would compact it first (caps/hq.py).
     "hq_rotate_tokens": 400000,
 }
 ENV = {"projects_dir": "ATHENA_HQ_CWD", "worktree_root": "ATHENA_WORKTREE_ROOT", "model": "ATHENA_MODEL",

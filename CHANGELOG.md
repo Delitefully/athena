@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **HQ rotates before Claude Code compacts it.** Claude Code's auto-compact window is now 400k by default on 1M models, which compacts at
+  about 367k, before athena asks HQ to rotate at `hq_rotate_tokens` (400k). HQ now starts with a 1M window, so compaction is the backstop
+  near the limit again; your own settings and your workers' are not touched. Where athena can't raise the window (a model with a 200k
+  context, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), it asks HQ to rotate sooner, and status and doctor say why. It takes effect the next
+  time HQ starts or rotates. See `docs/configuration.md`.
 - **A cloud worker's Rex window is a small TUI.** `athena cloud-pane <w>` shows the worker's name, branch, state and last
   report, redrawn every 5 s. Enter opens the session's claude.ai/code link in the browser (macOS `open`), `w` opens the live
   view that Enter used to, and `q` ends the pane, which the watch and the doctor then leave closed. A worker with no session
