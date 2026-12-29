@@ -106,8 +106,10 @@ class Rotation(Case):
         manage("managed-settings.d/20-more.json", per_model("claude-opus-5-5", "auto"))
         manage("managed-settings.d/30-other.json", per_model("claude-opus-5", 200_000))
         self.assertEqual(hq.compacts_at(), 367_000, "auto is 400k, and another model's entry is not this one's")
-        self._turn_ends(1_000_000, model="us.anthropic.claude-opus-5-20260101[1m]")
-        self.assertEqual(hq.compacts_at(), 167_000, "a dated, prefixed [1m] spelling is the same model")
+        for spelling in ("claude-opus-5", "claude-opus-5-20260101[1m]", "us.anthropic.claude-opus-5-20260101-v1:0", "claude-opus-5@20260101",
+                         "us.anthropic.claude-opus-5-v1[1m]"):
+            self._turn_ends(1_000_000, model=spelling)
+            self.assertEqual(hq.compacts_at(), 167_000, spelling)
         self._turn_ends(1_000_000, CLAUDE_CODE_AUTO_COMPACT_WINDOW="1M")
         self.assertEqual(hq.rotate_tokens(), 400_000, "the variable beats managed settings")
         self._turn_ends(1_000_000)

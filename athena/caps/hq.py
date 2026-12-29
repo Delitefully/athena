@@ -560,12 +560,13 @@ def _tokens(value):
 def _managed_window(model):
     """The window managed settings give `model`, as Claude Code merges their files: a model's own beats the overall one. None: none."""
     overall = own = None
+    spelled = r"([-@]\d{8})?(-v\d+(:\d+)?)?(\[1m\])?$"  # dated, Bedrock's, Vertex's and [1m] name the same model
     for path in (MANAGED / "managed-settings.json", *sorted((MANAGED / "managed-settings.d").glob("[!.]*.json"))):
         data = store.read_dict(path)
         overall = data.get("autoCompactWindow", overall)
         models = data.get("modelSettings")
         for key, entry in models.items() if isinstance(models, dict) else ():
-            if isinstance(entry, dict) and re.search(rf"(^|[./]){re.escape(key)}(-\d{{8}})?(\[1m\])?$", str(model or "")):
+            if isinstance(entry, dict) and re.search(rf"(^|[./]){re.escape(key)}{spelled}", str(model or "")):
                 own = entry.get("autoCompactWindow", own)
     window = overall if own is None else own
     return 400_000 if window == "auto" else window if type(window) is int and window >= 100_000 else None

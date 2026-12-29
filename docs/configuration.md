@@ -112,7 +112,7 @@ Which window HQ gets, highest first (Claude Code 2.1.358):
 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` compacts at a percent of the window, and the line comes down for it too. A lowered line is 50k, or a
 quarter on a small window, before compaction starts: 125k on a 200k model. `athena status` and `athena doctor` then say
 `(rotates before Claude Code compacts at 167k, not at hq_rotate_tokens, 400k)`. athena learns HQ's model, its context and the variables
-when HQ's first turn ends, and the context only from Claude Code 2.1.345 on.
+when HQ's first turn ends, and the model and context only from Claude Code 2.1.345 on.
 
 `autoCompactEnabled` stays yours: with it on, compaction is the backstop for an HQ that did not rotate.
 
