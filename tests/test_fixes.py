@@ -15,6 +15,13 @@ from athena.kernel.backend import Place
 
 
 class Rotation(Case):
+    def setUp(self):
+        super().setUp()
+        self.managed = self.tmp / "managed"
+        patched = mock.patch.object(hq, "MANAGED", self.managed)
+        patched.start()
+        self.addCleanup(patched.stop)
+
     def _context(self, tokens):
         folder = Path(self.home, ".claude", "projects", "x")
         folder.mkdir(parents=True, exist_ok=True)
@@ -48,8 +55,8 @@ class Rotation(Case):
             self.write_config(hq_rotate_tokens=bad)
             self.assertEqual(hq.rotate_tokens(), 400000, bad)
 
-    def _turn_ends(self, size=None, **env):
-        event = {"hook_event_name": "Stop", "session_id": "conv"}
+    def _turn_ends(self, size=None, model="claude-opus-5-5", **env):
+        event = {"hook_event_name": "Stop", "session_id": "conv", "model": model}
         if size is not None:
             event["context_window"] = {"context_window_size": size}
         hooks.main_hook(json.dumps(event), {"ATHENA_ROLE": "hq", **env})
@@ -77,10 +84,37 @@ class Rotation(Case):
             self.assertGreaterEqual(hq.rotate_tokens(), compacts // 2, "not from HQ's first turns on")
 
     def test_a_window_athena_cannot_read_changes_nothing(self):
-        for size, env in (("big", {}), (True, {}), (0, {}), (1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "lots"}),
+        for size, env in (("big", {}), (True, {}), (0, {}), (1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "lots"}), (1_000_000, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "9" * 400}),
                           (1_000_000, {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "0"}), (1_000_000, {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "x"})):
             self._turn_ends(size, **env)
             self.assertEqual(hq.rotate_tokens(), 400_000, (size, env))
+
+    def test_the_line_comes_below_a_managed_window(self):
+        """Managed settings beat --settings, and in them a model's own window beats the overall one."""
+        def manage(name, data):
+            path = self.managed / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data if isinstance(data, str) else json.dumps(data))
+        per_model = lambda model, window: {"modelSettings": {model: {"autoCompactWindow": window}}}
+        self._turn_ends(1_000_000)
+        manage("managed-settings.json", {"autoCompactWindow": 500_000})
+        self.assertEqual(hq.compacts_at(), 467_000)
+        self.assertEqual(hq.rotate_tokens(), 400_000, "still room enough")
+        manage("managed-settings.json", {"autoCompactWindow": 500_000, **per_model("claude-opus-5-5", 400_000)})
+        self.assertEqual((hq.compacts_at(), hq.rotate_tokens()), (367_000, 317_000))
+        self.assertIn("(rotates before Claude Code compacts at 367k", hq.against_line(100_000))
+        manage("managed-settings.d/20-more.json", per_model("claude-opus-5-5", "auto"))
+        manage("managed-settings.d/30-other.json", per_model("claude-opus-5", 200_000))
+        self.assertEqual(hq.compacts_at(), 367_000, "auto is 400k, and another model's entry is not this one's")
+        self._turn_ends(1_000_000, model="us.anthropic.claude-opus-5-20260101[1m]")
+        self.assertEqual(hq.compacts_at(), 167_000, "a dated, prefixed [1m] spelling is the same model")
+        self._turn_ends(1_000_000, CLAUDE_CODE_AUTO_COMPACT_WINDOW="1M")
+        self.assertEqual(hq.rotate_tokens(), 400_000, "the variable beats managed settings")
+        self._turn_ends(1_000_000)
+        for odd in ("{", "[]", {"modelSettings": [], "autoCompactWindow": "x"}, {"modelSettings": {"claude-opus-5-5": 3}}):
+            (self.managed / "managed-settings.d" / "20-more.json").unlink(missing_ok=True)
+            manage("managed-settings.json", odd)
+            self.assertEqual(hq.rotate_tokens(), 400_000, odd)
 
     def test_a_lower_configured_line_is_kept_under_a_small_window(self):
         self.write_config(hq_rotate_tokens=90_000)

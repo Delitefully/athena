@@ -160,7 +160,7 @@ Files: `athena/caps/hq.py`, `prompts/hq.md`, `plugin/`.
    writes, else `hq.json`). The arguments are:
    - `--append-system-prompt-file prompts/hq.md`: the rules that never change;
    - `--plugin-dir plugin/`: the `athena` skill, which holds HQ's procedures;
-   - `--settings settings/hq-rex.json`: HQ's hooks, its permission profile, `ATHENA_ROLE=hq`, and
+   - `--settings settings/hq-rex.json`: HQ's hooks, its permission profile, `ATHENA_ROLE=hq`,
      `"idleCompaction": false` and `"autoCompactWindow": 1000000`;
    - `--model <hq_model>` when config `hq_model` is set (`hq open --model` wins over it); with `""`, the default, HQ
      runs on the user's Claude Code default.
@@ -544,8 +544,9 @@ and doctor asks HQ to rotate once it is past the line, at most every two hours, 
 when that can't be reached, and then only while HQ is idle with an empty input box). HQ also rotates daily, by the skill. Nothing rotates HQ by force: HQ runs the command.
 
 The line comes down by itself where Claude Code would compact HQ first: 50k, or a quarter on a small window, before compaction
-starts. athena can't raise the window of a model with a 200k context, nor one set by `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, and
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` compacts at a share of it. HQ's Stop hook writes all three to `run/hq-window.json` each turn, and
+starts. athena can't raise the window of a model with a 200k context, nor one set by `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or managed settings, and
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` compacts at a share of it. HQ's Stop hook writes its model, context and both variables to
+`run/hq-window.json` each turn, managed settings are read from their files, and
 status and doctor then say `hq context 100k of 125k (rotates before Claude Code compacts at 167k, not at hq_rotate_tokens, 400k)`.
 See [docs/configuration.md](docs/configuration.md#when-hq-rotates).
 

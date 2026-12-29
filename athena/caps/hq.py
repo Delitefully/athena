@@ -97,6 +97,7 @@ def alive() -> bool:
 # hq_rotate_tokens. In --settings it beats the user's overall and per-model windows, so it is the largest any model has (Claude Code
 # caps it at the model's): nobody's higher one is lowered. The environment variable and managed settings still beat it.
 COMPACT_WINDOW = 1_000_000
+MANAGED = Path("/Library/Application Support/ClaudeCode")  # an organization's Claude Code settings, where they are files
 
 
 def _settings() -> Path:
@@ -528,7 +529,7 @@ def context_tokens(session):
 
 def context_percent(session, window=None):
     """HQ's context as a percent of a window: only `hq rotate --if-context-over <pct>` measures that. A transcript doesn't name its
-    window and Claude Code doesn't compact at 200k, so the window is config's, `rex.hq_context_window` (1M unless set), or
+    window, so the window is config's, `rex.hq_context_window` (1M unless set), or
     ATHENA_HQ_CONTEXT_WINDOW. Never one derived from the model."""
     used = context_tokens(session)
     if used is None:
@@ -538,10 +539,10 @@ def context_percent(session, window=None):
 
 
 def note_window(event, env):
-    """What HQ's Stop hook sees of a window athena can't raise: its model's context, and the environment variables that beat
-    settings. Written each turn, as /model changes it."""
+    """What HQ's Stop hook sees of a window athena can't raise: its model and that model's context (from Claude Code 2.1.345), and the
+    environment variables that beat settings. Written each turn, as /model changes it."""
     size = event.get("context_window")
-    store.write_json(_window_file(), {"context": size.get("context_window_size") if isinstance(size, dict) else None,
+    store.write_json(_window_file(), {"model": event.get("model"), "context": size.get("context_window_size") if isinstance(size, dict) else None,
                                       "window": env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "percent": env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")})
 
 
@@ -551,17 +552,31 @@ def _window_file():
 
 def _tokens(value):
     """`200000`, `200k` or `1M` as Claude Code reads CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k at least. None: a value it ignores."""
-    found = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", str(value or "").strip().lower())
+    found = re.fullmatch(r"(\d{1,9}(?:\.\d{1,9})?)([km]?)", str(value or "").strip().lower())
     size = float(found[1]) * {"": 1, "k": 1_000, "m": 1_000_000}[found[2]] if found else 0
     return max(100_000, int(size)) if size else None
 
 
+def _managed_window(model):
+    """The window managed settings give `model`, as Claude Code merges their files: a model's own beats the overall one. None: none."""
+    overall = own = None
+    for path in (MANAGED / "managed-settings.json", *sorted((MANAGED / "managed-settings.d").glob("[!.]*.json"))):
+        data = store.read_dict(path)
+        overall = data.get("autoCompactWindow", overall)
+        models = data.get("modelSettings")
+        for key, entry in models.items() if isinstance(models, dict) else ():
+            if isinstance(entry, dict) and re.search(rf"(^|[./]){re.escape(key)}(-\d{{8}})?(\[1m\])?$", str(model or "")):
+                own = entry.get("autoCompactWindow", own)
+    window = overall if own is None else own
+    return 400_000 if window == "auto" else window if type(window) is int and window >= 100_000 else None
+
+
 def compacts_at() -> int:
     """The context at which Claude Code compacts HQ: 33k below its window, or at CLAUDE_AUTOCOMPACT_PCT_OVERRIDE percent of the window
-    less 20k (both as seen on 2.1.358). Before HQ's first turn ends its window is taken to be COMPACT_WINDOW."""
+    less 20k (both as seen on 2.1.358). Until HQ's first turn ends its window is the last HQ's, or COMPACT_WINDOW with none before."""
     seen = store.read_dict(_window_file())
     context = seen.get("context")
-    window = min(COMPACT_WINDOW, _tokens(seen.get("window")) or COMPACT_WINDOW,
+    window = min(COMPACT_WINDOW, _tokens(seen.get("window")) or _managed_window(seen.get("model")) or COMPACT_WINDOW,
                  context if type(context) is int and context > 0 else COMPACT_WINDOW)
     percent = str(seen.get("percent") or "")
     share = (window - 20_000) * int(percent) // 100 if percent.isdecimal() and 0 < int(percent) <= 100 else window
@@ -842,7 +857,7 @@ def _configure(p):
     p.add_argument("--threads", metavar="FILE|-", help="rotate: the in-flight threads for the handoff (default: threads.md in the state dir)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--if-context-over", type=int, nargs="?", const=LINE, metavar="PCT",
-                   help="rotate: only once HQ's context holds config hq_rotate_tokens (400k by default); given PCT, only when it is "
+                   help="rotate: only once HQ's context holds config hq_rotate_tokens (400k by default), or less where Claude Code compacts sooner; given PCT, only when it is "
                         "at least PCT%% of rex.hq_context_window")
     p.add_argument("--now", action="store_true", help="internal: do it in this process")
     p.add_argument("--unattended", action="store_true", help="rotate: never stop HQ's background work, skip instead")

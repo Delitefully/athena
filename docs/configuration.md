@@ -105,13 +105,14 @@ Which window HQ gets, highest first (Claude Code 2.1.358):
 |---|---|
 | The model's context, 200k on some models | Caps every other row. The rotation line comes down. |
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, in the shell or a settings file's `env` | Wins over athena's. The rotation line comes down. |
-| Managed settings | Win over athena's. athena can't see them: if yours set a window, set `hq_rotate_tokens` at least 80k below it. |
+| Managed settings | Win over athena's. The rotation line comes down for a window in `/Library/Application Support/ClaudeCode/` (`managed-settings.json`, `managed-settings.d/`). athena doesn't read one set by MDM or from Anthropic's servers: set `hq_rotate_tokens` at least 85k below it. |
 | athena's `--settings` | 1M |
 | `/autocompact` or `autoCompactWindow` in your own settings, per model or overall | Not used in HQ, higher or lower. |
 
 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` compacts at a percent of the window, and the line comes down for it too. A lowered line is 50k, or a
 quarter on a small window, before compaction starts: 125k on a 200k model. `athena status` and `athena doctor` then say
-`(rotates before Claude Code compacts at 167k, not at hq_rotate_tokens, 400k)`. athena learns of these when HQ's first turn ends.
+`(rotates before Claude Code compacts at 167k, not at hq_rotate_tokens, 400k)`. athena learns HQ's model, its context and the variables
+when HQ's first turn ends, and the context only from Claude Code 2.1.345 on.
 
 `autoCompactEnabled` stays yours: with it on, compaction is the backstop for an HQ that did not rotate.
 
