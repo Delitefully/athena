@@ -1,66 +1,71 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
-- **HQ rotates before Claude Code compacts it.** Claude Code's auto-compact window is now 400k by default on 1M models, which compacts at
-  about 367k, before athena asks HQ to rotate at `hq_rotate_tokens` (400k). HQ now starts with a 1M window, so compaction is the backstop
-  near the limit again; your own settings and your workers' are not touched. Where athena can't raise the window (a model with a 200k
-  context, or one set by `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or managed settings), it asks HQ to rotate sooner, and status and doctor say why. It takes effect the next
-  time HQ starts or rotates. See `docs/configuration.md`.
-- **A cloud worker's Rex window is a small TUI.** `athena cloud-pane <w>` shows the worker's name, branch, state and last
-  report, redrawn every 5 s. Enter opens the session's claude.ai/code link in the browser (macOS `open`), `w` opens the live
-  view that Enter used to, and `q` ends the pane, which the watch and the doctor then leave closed. A worker with no session
-  link says so instead. See `docs/commands.md`.
-- **athena keeps a Slack thread's status reaction itself.** `athena thread link <worker|item> <channel> <ts>`, or `athena spawn
-  --slack-thread <channel>:<ts>`, ties a thread to its work. Each watch loop computes its status by fixed rules from the ledger,
-  the worker's report, its PR, the linked items and HQ's review, and swaps the root's reaction when it changed, so exactly one
-  mapped reaction remains. `athena thread list` shows each link's status, and `athena thread sync --dry-run` the planned swaps
-  without writing to Slack. `athena report --waiting` and `athena item --waiting` say work waits on a resource. The token needs
-  the `reactions:read` and `reactions:write` scopes. See `docs/commands.md` and `docs/configuration.md`.
-
-- **`athena hq rotate` works when HQ's Claude is gone.** It used to wait for a dead HQ to be idle, and skipped every time as "busy or
-  someone is typing", so `athena hq` kept bringing the old conversation back. Now it starts a fresh HQ from the handoff at once. A live
-  HQ that is busy or has text in its box is still left alone, and so is one whose state can't be read. A skipped rotation says the
-  real reason in `logs/hq-restart.log`, and two rotations at once start one HQ.
-- **`athena hq` and `athena hq rotate` notice an HQ that runs in the background.** Claude won't resume a conversation that one of its
-  background sessions holds, so `athena hq` used to open a window that ended at once, then time out. Now it starts nothing and prints
-  the `claude attach` and `claude stop` commands for that session. `rotate` waits for it to finish its turn, stops it only when it is
-  known to be idle, and never stops any other session. See `docs/commands.md`.
-
-- **Cloud workers have a limit of their own.** `athena spawn --cloud` no longer counts toward the local worker cap
-  (`max_workers`, `hard_cap`): cloud workers count toward `rex.cloud_workers` (40 by default) alone, so local workers at
-  their cap no longer hold up a cloud one, and cloud workers take no local slot. `athena status` shows the local and cloud
-  counts apart, each against its limit. See `docs/configuration.md`.
-
-- **A worker's command can no longer take the Mac down.** Everything `athena heavy` runs, and each worker's session, now has a limit on
-  processes that macOS itself keeps, detached copies included. A new job looks every 2 seconds and freezes what a worker started when it
-  multiplies or takes the Mac's last memory; HQ is told, and decides with `athena runaway release` or `kill`. After a crash, a worker that
-  had a command running waits for HQ (`athena revive --release`) instead of carrying on, and `athena crash` says when, why and what ran.
-  `sudo scripts/memory-helper/install.sh` adds an optional root helper that keeps a record of what takes the memory. Run `athena services
-  install` once after updating, for the new job. See `docs/commands.md` and `docs/configuration.md`.
+After updating, run `athena services install` once: it adds the job that stops runaway processes.
 
 - **A worker can run in the cloud.** `athena spawn --cloud` pushes the branch and starts the worker as a Claude Code cloud
-  session there (`claude --cloud`), with the brief and goal as its task, instead of a worktree and a Rex window. It reports with
-  an empty commit on its branch that the watch reads, `athena send` reaches it through `claude -p --cloud`, and `athena retire`
-  records it retired and leaves the branch; its session is archived by hand. It counts toward its own cloud limit, not the local
-  worker cap or this Mac's budget. Local workers are unchanged. See `docs/commands.md`.
-
-- **A finished worker woken by a message no longer wakes HQ again.** `athena report --unchanged` files its last DONE again as it
-  was, so the turn can end, the full report stays, and the watch's line for it is quiet. It is refused when there is no earlier
-  DONE or the worktree's HEAD has moved. A DONE with new concerns still wakes HQ. See `docs/commands.md`.
-- **A repo can make its worktrees with a command of its own.** `rex.repos.<repo>.worktree_command` runs in place of athena's `git
-  worktree add`, for one that is faster. athena checks what it made, and makes the worktree itself, as before, whenever the command
-  fails, takes over 120 s or leaves something else. `athena spawn --start <ref>` starts a new branch at an exact commit. `worktree_pre_remove` runs before a retire removes the worktree. Doctor says when
-  one is missing or not executable. Nothing changes without them. See `docs/configuration.md`.
+  session there (`claude --cloud`), with the brief and goal as its task, instead of a local worktree and Claude. The session
+  starts in auto permission mode, as no one is there to answer a prompt. It reports with an empty commit on its branch that
+  the watch reads, `athena send` reaches it through `claude -p --cloud`, and `athena retire` records it retired and leaves the
+  branch; its session is archived by hand. Local workers are unchanged. See `docs/commands.md`.
+- **A cloud worker can use an environment you choose.** `athena spawn --cloud --environment <id>` runs its session on that
+  self-hosted Claude Code environment. Only `ccpool_…` ids work: Claude Code refuses any other, and athena refuses an empty or
+  misshapen one before it makes anything. See `docs/commands.md`.
+- **A cloud worker has a window in Rex.** `☁ <name>` opens beside the repo's local workers and runs `athena cloud-pane <w>`, a
+  small TUI with the worker's name, branch, state and last report, redrawn every 5 s. Enter opens the session's claude.ai/code
+  link in the browser, `w` opens Claude Code's live view of the session, where your account allows it, and `q` ends the pane,
+  which the watch and the doctor then leave closed. Closing the window never retires the worker. See `docs/commands.md`.
+- **Cloud workers have a limit of their own.** They count toward `rex.cloud_workers` (40 by default), not toward the local
+  worker cap (`max_workers`, `hard_cap`) or this Mac's budget, so neither kind holds up the other. `athena status` shows the
+  local and cloud counts apart, each against its limit. See `docs/configuration.md`.
+- **A worker's command can no longer take the Mac down.** Everything `athena heavy` runs, and each worker's session, now has a
+  limit on processes that macOS itself keeps, detached copies included. A new job looks every 2 seconds and freezes what a
+  worker started when it multiplies or takes the Mac's last memory; HQ is told, and decides with `athena runaway release` or
+  `kill`. After a crash, a worker that had a command running waits for HQ (`athena revive --release`) instead of carrying on,
+  and `athena crash` says when, why and what ran. `sudo scripts/memory-helper/install.sh` adds an optional root helper that
+  keeps a record of what takes the memory. See `docs/commands.md` and `docs/configuration.md`.
+- **HQ rotates before Claude Code compacts it.** Claude Code's auto-compact window is now 400k by default on 1M models, which
+  compacts at about 367k, before athena asks HQ to rotate at `hq_rotate_tokens` (400k). HQ now starts with a 1M window, so
+  compaction is the backstop near the limit again; your own settings and your workers' are not touched. Where athena can't
+  raise the window (a model with a 200k context, or one set by `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or managed settings), it asks
+  HQ to rotate sooner, and status and doctor say why. It takes effect the next time HQ starts or rotates. See
+  `docs/configuration.md`.
+- **`athena hq rotate` works when HQ's Claude is gone.** It used to wait for a dead HQ to be idle, and skipped every time as
+  "busy or someone is typing", so `athena hq` kept bringing the old conversation back. Now it starts a fresh HQ from the
+  handoff at once. A live HQ that is busy or has text in its box is still left alone, and so is one whose state can't be read.
+  A skipped rotation says the real reason in `logs/hq-restart.log`, and two rotations at once start one HQ.
+- **`athena hq` and `athena hq rotate` notice an HQ that runs in the background.** Claude won't resume a conversation that one
+  of its background sessions holds, so `athena hq` used to open a window that ended at once, then time out. Now it starts
+  nothing and prints the `claude attach` and `claude stop` commands for that session. `rotate` waits for it to finish its
+  turn, stops it only when it is known to be idle, and never stops any other session. See `docs/commands.md`.
+- **athena keeps a Slack thread's status reaction itself.** `athena thread link <worker|item> <channel> <ts>`, or `athena spawn
+  --slack-thread <channel>:<ts>`, ties a thread to its work. Each watch loop computes its status by fixed rules from the
+  ledger, the worker's report, its PR, the linked items and HQ's review, and swaps the root's reaction when it changed, so
+  exactly one mapped reaction remains. `athena thread list` shows each link's status, and `athena thread sync --dry-run` the
+  planned swaps without writing to Slack. `athena report --waiting` and `athena item --waiting` say work waits on a resource.
+  The token needs the `reactions:read` and `reactions:write` scopes. See `docs/commands.md` and `docs/configuration.md`.
+- **A finished worker woken by a message no longer wakes HQ again.** `athena report --unchanged` files its last DONE again as
+  it was, so the turn can end, the full report stays, and the watch's line for it is quiet. It is refused when there is no
+  earlier DONE or the worktree's HEAD has moved. A DONE with new concerns still wakes HQ. See `docs/commands.md`.
+- **A PR's conflict wakes HQ once.** Each push to main makes GitHub work out a PR's conflicts again, and one nobody had touched
+  rang HQ again every time. Now it rings once, and again only when the PR has a new head or was mergeable in between. A PR
+  already in conflict when the watch first sees it is told too.
+- **Work that needs no PR can finish as DONE.** `athena spawn --no-pr` records it in the ledger, and `athena amend <w> --no-pr`
+  sets it on a live worker. Such a worker's DONE needs no PR (VERIFY must still pass at its HEAD), and its row shows as
+  `finished, not retired yet` under Done. The gate no longer looks for "no PR" in the brief, so a worker already running on
+  such a brief needs the `amend` once. `athena brief check` and `athena spawn` refuse a brief that forbids a PR without the
+  flag.
 - **`athena heavy` can run several commands at once.** `rex.heavy_slots` in `config.json` says how many; the default is still 1.
   Commands run in the order they came, a waiter that died holds up nobody, and commands that start together can't all take the
   same free memory. With more than one slot, each command's `GOMAXPROCS` is capped at its share of the cores. `athena heavy
   --status` shows who holds a slot and who waits. An `athena heavy` of an older version that is still running or waiting takes
   one of the slots. See `docs/commands.md`.
-- **Work that needs no PR can finish as DONE.** `athena spawn --no-pr` records it in the ledger, and `athena amend <w> --no-pr`
-  sets it on a live worker. Such a worker's DONE needs no PR (VERIFY must still pass at its HEAD), and its row shows as
-  `finished, not retired yet` under Done. The gate no longer looks for "no PR" in the brief, so a worker already running on such
-  a brief needs the `amend` once. `athena brief check` and `athena spawn` refuse a brief that forbids a PR without the flag.
+- **A repo can make its worktrees with a command of its own.** `rex.repos.<repo>.worktree_command` runs in place of athena's
+  `git worktree add`, for one that is faster. athena checks what it made, and makes the worktree itself, as before, whenever
+  the command fails, takes over 120 s or leaves something else. `athena spawn --start <ref>` starts a new branch at an exact
+  commit. `worktree_pre_remove` runs before a retire removes the worktree. Doctor says when one is missing or not executable.
+  Nothing changes without them. See `docs/configuration.md`.
 
 ## 1.0.3
 
