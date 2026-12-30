@@ -6,7 +6,7 @@
 **A chief of staff that runs your Claude Code workers.**
 
 > [!NOTE]
-> athena currently supports only macOS, Rex (in closed beta) and Claude Code.
+> athena currently supports only macOS, Rex and Claude Code.
 
 **[Install](#install)** · [Getting started](#getting-started) · [Features](#features) · [Requirements](#requirements) · [Read more](#read-more)
 
