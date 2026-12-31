@@ -536,6 +536,45 @@ def leave(name, worker) -> str:
     return "left the tailnet" if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself"
 
 
+# The worker's terminal, from here: what a local worker's pane gives athena
+
+
+KEYS = {"enter": "Enter", "return": "Enter", "esc": "Escape", "escape": "Escape", "tab": "Tab", "shift+tab": "BTab", "space": "Space",
+        "backspace": "BSpace", "delete": "DC", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "home": "Home",
+        "end": "End", "pageup": "PPage", "pagedown": "NPage"}
+
+
+def tmux_keys(names) -> list:
+    """`athena keys`' names (enter, esc, shift+tab, ctrl+u ...) as tmux names them; a single character is itself."""
+    out = []
+    for name in names:
+        low = str(name).lower()
+        if low in KEYS:
+            out.append(KEYS[low])
+        elif low.startswith("ctrl+") and len(low) == 6:
+            out.append(f"C-{low[-1]}")
+        elif low.startswith(("alt+", "meta+")) and len(low.split("+", 1)[1]) == 1:
+            out.append(f"M-{low[-1]}")
+        else:
+            out.append(str(name))
+    return out
+
+
+def screen(worker) -> str:
+    """What the worker's terminal shows now, as `athena screen` prints a local worker's."""
+    code, said = run_on(worker, ["tmux", "-u", "capture-pane", "-p", "-t", TMUX_SESSION])
+    if code != 0:
+        raise LinkError(f"its terminal can't be read now: {said.strip()[-200:] or 'no answer from its runner'}")
+    return said
+
+
+def press(worker, names):
+    """Keys pressed in the worker's terminal, as `athena keys` presses them in a local worker's."""
+    code, said = run_on(worker, ["tmux", "-u", "send-keys", "-t", TMUX_SESSION, *tmux_keys(names)])
+    if code != 0:
+        raise LinkError(f"no key reached its terminal: {said.strip()[-200:] or 'no answer from its runner'}")
+
+
 def follow(name, stop=None):
     """Reads the worker's outbox as it grows, for as long as this process lives: one SSH channel that the runner writes to. When it
     ends, the place is kept, and the next one reads on from there."""

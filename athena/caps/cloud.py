@@ -918,24 +918,53 @@ def _pane_run(args):
         return serve_pane(args.worker)
 
 
+class LinkedView:
+    """What a linked worker's window shows while its terminal is not there: the session's events, as the cloud pane's own live
+    view draws them, under a line that says why. The events are read only while this is on screen."""
+    def __init__(self, name, feed=None):
+        self.name, self.feed, self.reading = name, feed, False
+
+    def __call__(self, said) -> str:
+        worker = ledger.get(self.name) or {}
+        if worker.get("state") != "live" or not worker.get("cloud_session"):
+            return pane_text(self.name, said=said, every=_link().RETRY)
+        if self.feed is None:
+            self.feed = _cloudlive.Feed(worker["cloud_session"])
+        if not self.reading:
+            self.feed.start()
+            self.reading = True
+        size = shutil.get_terminal_size((100, 40))
+        return "\n".join(live_view(self.name, worker, _record(self.name, worker), self.feed, size[0], size[1], said))
+
+    def pause(self):
+        """The terminal is back, or the window is closing: the reader's own `claude` stops."""
+        if self.reading:
+            self.feed.stop(wait=0)
+            self.reading = False
+
+
 def _serve_linked(name, keys) -> int:
-    """A linked worker's window: its live terminal over the tailnet, and the status view whenever that is not there."""
+    """A linked worker's window: its live terminal over the tailnet, and the session's events whenever that is not there."""
     link = _link()
+    view = LinkedView(name)
     threading.Thread(target=link.follow, args=(name,), daemon=True).start()  # its messages to HQ, as they are posted
 
     def attach():
         worker = {**(ledger.get(name) or {}), "name": name}
         argv = link.ssh_argv(link.node_of(worker), ["tmux", "-u", "attach", "-t", link.TMUX_SESSION], tty=True)
+        view.pause()
         keys.__exit__()  # the terminal as it was, for ssh to make its own; then a key at a time again
         try:
             return subprocess.run(argv).returncode
         finally:
             keys.__enter__()
 
-    code = link.serve_pane(name, attach=attach, ensure=lambda: link.ensure(name), key_within=_key_within, out=sys.stdout,
-                           view=lambda said: pane_text(name, said=said, every=link.RETRY),
-                           live=lambda: (ledger.get(name) or {}).get("state") == "live",
-                           opener=lambda: open_link(link_of(ledger.get(name) or {})) if link_of(ledger.get(name) or {}) else NO_LINK)
+    try:
+        code = link.serve_pane(name, attach=attach, ensure=lambda: link.ensure(name), key_within=_key_within, out=sys.stdout,
+                               view=view, live=lambda: (ledger.get(name) or {}).get("state") == "live",
+                               opener=lambda: open_link(link_of(ledger.get(name) or {})) if link_of(ledger.get(name) or {}) else NO_LINK)
+    finally:
+        view.pause()
     if (ledger.get(name) or {}).get("state") == "live":  # ended with q, not by a retire: the watch leaves the window be
         try:
             store.write_json(_quit_marker(name), {"at": time.time()})

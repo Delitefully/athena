@@ -1,9 +1,23 @@
 """A linked cloud worker (`athena spawn --cloud --environment <the link environment>`): how its launch, its messages, its status
 and its retire differ from a cloud worker without the tailnet link. Claude and the runner are stood in for."""
+import argparse
+import io
 import json
 from unittest import mock
 
 from test_cloud import BRANCH, GOAL, NAME, URL, Cloud
+from test_cloud import FakeFeed as _FakeFeed
+
+from athena.cli import UserError
+
+
+class FakeFeed(_FakeFeed):
+    def __init__(self):
+        super().__init__()
+        self.stops = 0
+
+    def stop(self, wait=5):
+        self.stops += 1
 
 from athena.caps import cloud, cloudlink, retire, status
 from athena.kernel import caps, gitops, ledger, store
@@ -182,3 +196,81 @@ class Retire(Linked):
         self.assertEqual(out["link"], "left the tailnet")
         self.assertEqual(ledger.get(NAME)["state"], "retired")
         self.assertFalse(cloudlink.link_for(NAME).path.exists(), "its link's record goes with it")
+
+
+class Terminal(Linked):
+    """What a local worker has because its terminal is here, a linked one has over the link: screen, keys, a slash command."""
+    def setUp(self):
+        super().setUp()
+        self.launch(environment=HOSTED)
+        self.asked = []
+
+    def runner(self, screen="THE SCREEN\n"):
+        def run_on(worker, command, input=None, timeout=None, node=None):
+            self.asked.append((list(command), input))
+            if "deliver" in command:
+                return 0, json.dumps({"ack": json.loads(input)["seq"], "dup": False, "pasted": True})
+            return 0, screen if "capture-pane" in command else ""
+        return mock.patch.object(cloudlink, "run_on", run_on)
+
+    def test_keys_are_named_as_tmux_names_them(self):
+        self.assertEqual(cloudlink.tmux_keys(["esc", "shift+tab", "ctrl+u", "enter", "down", "x"]),
+                         ["Escape", "BTab", "C-u", "Enter", "Down", "x"])
+
+    def test_screen_prints_the_runners_terminal(self):
+        from athena.caps import send
+        out = io.StringIO()
+        with self.runner(), mock.patch("sys.stdout", out):
+            self.assertEqual(send._screen(argparse.Namespace(name=NAME)), 0)
+        self.assertEqual(out.getvalue(), "THE SCREEN\n")
+        self.assertEqual(self.asked[0][0][:3], ["tmux", "-u", "capture-pane"])
+
+    def test_keys_are_pressed_in_the_runners_terminal(self):
+        from athena.caps import send
+        with self.runner():
+            self.assertEqual(send._keys(argparse.Namespace(name=NAME, keys=["esc", "shift+tab"])), 0)
+        self.assertEqual(self.asked[0][0], ["tmux", "-u", "send-keys", "-t", "athena", "Escape", "BTab"])
+
+    def test_a_slash_command_is_typed_and_confirmed_as_for_a_local_worker(self):
+        from athena.caps import send
+        with self.runner(), mock.patch("sys.stdout", io.StringIO()), mock.patch("time.sleep"):
+            self.assertEqual(send._nudge(argparse.Namespace(name=NAME, text=["/compact"])), 0)
+        self.assertEqual(json.loads(self.asked[0][1])["text"], "/compact")
+        self.assertEqual(self.asked[-1][0], ["tmux", "-u", "send-keys", "-t", "athena", "Enter"], "one more Enter: the first picks the menu's suggestion")
+
+    def test_a_cloud_worker_without_the_link_still_has_no_terminal(self):
+        from athena.caps import send
+        self.launch(name="plain", branch="t/plain")
+        with self.assertRaisesRegex(UserError, "has no terminal here"):
+            send._screen(argparse.Namespace(name="plain"))
+
+
+class Fallback(Linked):
+    """With the stream stopped the window shows the session's events (the cloud pane's own live view), and says why."""
+    def setUp(self):
+        super().setUp()
+        self.launch(environment=HOSTED)
+
+    def test_a_stopped_stream_shows_the_sessions_events_and_says_so(self):
+        feed = FakeFeed()
+        view = cloud.LinkedView(NAME, feed=feed)
+        text = view("stream stopped (ssh exit 255): reconnecting every 3s")
+        self.assertIn("stream stopped (ssh exit 255)", text)
+        self.assertIn("make check", text, "the session's events, as the cloud pane draws them")
+        self.assertNotIn("refreshed", text, "not the status card")
+        self.assertEqual(feed.started, 1)
+
+    def test_the_events_are_not_read_while_the_terminal_is_live(self):
+        feed = FakeFeed()
+        view = cloud.LinkedView(NAME, feed=feed)
+        view("stream stopped")
+        view.pause()
+        self.assertEqual(feed.stops, 1)
+        view("stream stopped again")
+        self.assertEqual(feed.started, 2)
+
+    def test_a_retired_worker_gets_its_card(self):
+        view = cloud.LinkedView(NAME, feed=FakeFeed())
+        with mock.patch.object(cloudlink, "leave", return_value="left"), mock.patch.object(cloudlink, "run_on", return_value=(255, "")):
+            retire.retire(caps.CTX, NAME)
+        self.assertIn(f"{NAME} is retired", view(None))
