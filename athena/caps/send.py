@@ -10,13 +10,19 @@ def _cloud():
     return caps.get("cloud")
 
 
+def _linked(worker):
+    """The link capability, for a cloud worker whose terminal is reachable over it; else None."""
+    link = caps.get("cloudlink")
+    return link if link and link.linked(worker) else None
+
+
 def record_of(name, action=None) -> dict:
     """A live worker on this backend. A cloud worker passes only where `action` is None (a message); else it is refused, saying so."""
     worker = ledger.get(name)
     if not worker or worker.get("state") != "live":
         raise UserError(f"no live worker named {name}")
     if worker.get("cloud"):
-        if action and _cloud():
+        if action and _cloud() and not _linked(worker):  # a linked one has a terminal, on its runner
             raise _cloud().refused(action, name)
         return {**worker, "name": name}
     if not ledger.managed(worker):
@@ -55,12 +61,17 @@ def broadcast(backend, text) -> dict:
     return out
 
 
+def all_sent(outcomes) -> bool:
+    """Whether every worker got it: "sent", or "sent" with how (a linked cloud worker's message can go more than one way)."""
+    return all(str(outcome) == "sent" or str(outcome).startswith("sent ") for outcome in outcomes.values())
+
+
 def _run(args):
     if args.all:
         outcomes = broadcast(caps.CTX.backend, args.text or args.name)
         for name, outcome in sorted(outcomes.items()):
             print(f"{name:<16} {outcome}")
-        return 0 if all(o == "sent" for o in outcomes.values()) else 3
+        return 0 if all_sent(outcomes) else 3
     if args.text is None:
         raise UserError("athena send <worker> <text>, or send --all <text>")
     record = record_of(args.name)
@@ -93,7 +104,11 @@ def _keys_cfg(p):
 
 
 def _keys(args):
-    caps.CTX.backend.press(agents.place_of(record_of(args.name, "athena keys")), *args.keys)
+    record = record_of(args.name, "athena keys")
+    if _linked(record):
+        _linked(record).press(record, args.keys)
+        return 0
+    caps.CTX.backend.press(agents.place_of(record), *args.keys)
     return 0
 
 
@@ -102,7 +117,11 @@ def _screen_cfg(p):
 
 
 def _screen(args):
-    print(caps.CTX.backend.screen(agents.place_of(record_of(args.name, "athena screen"))), end="")
+    record = record_of(args.name, "athena screen")
+    if _linked(record):
+        print(_linked(record).screen(record), end="")
+        return 0
+    print(caps.CTX.backend.screen(agents.place_of(record)), end="")
     return 0
 
 
@@ -122,9 +141,17 @@ def _nudge(args):
                         f"Rex session, then: athena resume {args.name}")
     text = " ".join(args.text)
     if record.get("cloud"):
-        if text.startswith("/"):
+        link = _linked(record)
+        if text.startswith("/") and not link:
             raise UserError(f"{args.name} is a cloud worker: a slash command can't be typed into its session from here")
-        return _send_cloud(record, text)
+        if not link:
+            return _send_cloud(record, text)
+        said = _cloud().send(record, text)
+        print(said)
+        if said == "sent" and re.fullmatch(r"/\S+", text):  # in its terminal now: as below, the first Enter only picks the
+            time.sleep(0.5)                                  # command menu's suggestion. One that is queued gets none yet
+            link.press(record, ["enter"])
+        return 0
     try:
         agents.send(caps.CTX.backend, record, text)
     except agents.Refused as exc:

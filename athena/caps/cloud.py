@@ -82,15 +82,17 @@ def session_of(text):
     return (f"https://claude.ai/code/{found.group(1)}", found.group(1)) if found else (None, None)
 
 
-def task_text(name, branch, base, slug, brief_text, condition=None, prompt=None, no_pr=False) -> str:
-    """The cloud session's first message: the brief itself (its file is on this Mac), the goal, and how to report from there."""
+def task_text(name, branch, base, slug, brief_text, condition=None, prompt=None, no_pr=False, linked=False) -> str:
+    """The cloud session's first message: the brief itself (its file is on this Mac), the goal, and how to report from there.
+    For a linked worker it is the first message of the Claude in the runner's terminal instead, which has `athena report`."""
     report = ('ATHENA-REPORT {"status":"DONE|DONE_WITH_CONCERNS|IN_PROGRESS|BLOCKED|NEEDS_CONTEXT","verify":"<command> -> pass|fail",'
               '"decisions":[],"concerns":[],"outside":[],"summary":"<a sentence or two>"}')
     pr = ("This work needs no PR: open none, and file DONE without one." if no_pr else
           f"Open a draft PR from {branch} into {base} with GitHub's REST API, as `gh pr` uses GraphQL, which this environment's "
           f"GitHub proxy refuses: `gh api repos/{slug}/pulls -f head={branch} -f base={base} -f title=\"...\" -f body=\"...\" "
           f"-F draft=true`.")
-    parts = [f"You are athena worker {name}, running as a Claude Code cloud session.",
+    parts = [f"You are athena worker {name}, running " + ("in a terminal on a Claude Code cloud runner." if linked else
+                                                             "as a Claude Code cloud session."),
              f"Work only on the branch {branch}: commit there and push with `git push origin HEAD:{branch}`. Never push another branch.",
              _cloudwork.rule(name), pr]
     if brief_text:
@@ -100,6 +102,15 @@ def task_text(name, branch, base, slug, brief_text, condition=None, prompt=None,
         parts.append(f"Your goal: {text[len('/goal '):] if text.startswith('/goal ') else text}")
     elif prompt:
         parts.append(prompt.strip())
+    if linked:
+        parts.append("File your report in this terminal, as the last thing you run: `athena report --status DONE|DONE_WITH_CONCERNS|"
+                     "IN_PROGRESS|NEEDS_CONTEXT|BLOCKED --verify \"<command> -> pass|fail\" [--decision \"...\"]... [--concern "
+                     "\"...\"]... --summary \"<a sentence or two>\"`. It reaches your chief of staff at once. A DONE needs VERIFY "
+                     "passing at your last pushed commit" + ("" if no_pr else " and your open draft PR") + ". A question that stops "
+                     "you goes the same way, now: `athena msg \"NEED: <the question, with your recommended answer>\"`, then a "
+                     "BLOCKED report. Merging, approvals, undrafting and checks you cannot fix are out of scope. Messages from your "
+                     "chief of staff are typed into this terminal.")
+        return "\n\n".join(parts)
     parts.append("athena can't run here, so your report is a commit. When you are done, or blocked, make it the last commit on "
                  f"{branch} and push it: `git commit --allow-empty -m \"athena report: <STATUS>\" -m '{report}'`. One line, valid "
                  "JSON. A DONE needs VERIFY passing at your last commit" + ("" if no_pr else " and your open draft PR") + ". A "
@@ -196,7 +207,33 @@ def launch_argv(text, environment=None) -> list:
     if one was named. Without `--permission-mode`, the session would start in the mode Claude Code picks for it (Accept edits),
     where it stalls on a prompt no one is there to answer."""
     return [*_claude(), "--cloud", text, "--permission-mode", PERMISSION_MODE,
-            *(["--environment", environment] if environment else [])]
+            *(["--environment", environment] if environment and not launch_settings(environment) else [])]
+
+
+def launch_settings(environment):
+    """What picks an Anthropic-hosted environment (env_…) for a launch: `claude --cloud --environment` refuses those ids, and takes
+    the folder's `remote.defaultEnvironmentId` instead. None for a self-hosted id, which goes by the flag, and for no environment."""
+    if environment and str(environment).startswith("env_"):
+        return {"remote": {"defaultEnvironmentId": environment}}
+    return None
+
+
+def _write_launch_settings(place, environment):
+    """The throwaway folder's own settings.local.json, with what the repository's holds kept beside the pick."""
+    settings = launch_settings(environment)
+    if not settings:
+        return
+    target = os.path.join(place, ".claude", "settings.local.json")
+    try:
+        with open(target) as f:
+            held = json.load(f)
+    except (OSError, ValueError):
+        held = {}
+    held = held if isinstance(held, dict) else {}
+    held["remote"] = {**(held.get("remote") if isinstance(held.get("remote"), dict) else {}), **settings["remote"]}
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w") as f:
+        json.dump(held, f)
 
 
 def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None) -> dict:
@@ -222,6 +259,7 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None) -> dict
                 trust.ensure(repo)
             except trust.TrustError:
                 pass
+        _write_launch_settings(place, environment)
         try:
             code, said, why = _on_terminal(launch_argv(text, environment), place, timeout)
         except OSError as exc:
@@ -259,7 +297,25 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None) -> dict
     return {"session_url": url, "cloud_session": session, "said": said[-400:]}
 
 
+def _link():
+    return caps.get("cloudlink")
+
+
 def send(worker, text, timeout=SEND_TIMEOUT) -> str:
+    """A message to the worker. A linked one gets it in its terminal over the tailnet, at once, or queued and sent the session's
+    way meanwhile when the link is down; any other cloud worker gets it the session's way."""
+    link = _link()
+    if link and link.linked(worker):
+        out = link.Link(worker["name"], worker, fallback=lambda words: send_session(worker, words, timeout)).send(text)
+        if out["path"] == "tailnet":  # every way that got it there starts with "sent": a broadcast counts on that
+            return "sent" if out["pasted"] else "sent (held on the runner until its Claude is at its prompt)"
+        if out["path"] == "fallback":
+            return f"sent by `claude -p --cloud`: the link is down, and #{out['seq']} stays queued for it"
+        raise CloudError(f"not sent, and #{out['seq']} stays queued for the link: {out['path']}")
+    return send_session(worker, text, timeout)
+
+
+def send_session(worker, text, timeout=SEND_TIMEOUT) -> str:
     """A follow-up into the worker's cloud session: `claude -p "<text>" --cloud <session>`, Claude Code's documented way."""
     target = worker.get("cloud_session") or worker.get("session_url")
     if not target:
@@ -360,6 +416,19 @@ def look(name, worker, now=None) -> dict:
         return prev
     needs_pr = not worker.get("no_pr") and bool(gitops.github_slug(repo))
     seen, pr_url = read_report(repo, branch), None
+    if prev.get("link_report") and not seen["report"] and not seen["last_report"]:  # its report came over the link, not as a commit
+        data = {**prev, "cloud_tip": tip}
+        head = (prev.get("report") or {}).get("head")
+        if not head and prev.get("report"):  # the branch couldn't be read as the report arrived: this is the commit it stands at
+            data["report"] = {**prev["report"], "head": tip}
+            data["last_report"] = {**(prev.get("last_report") or prev["report"]), "head": tip}
+        elif tip != head:  # the branch moved on since: it works again, as after a report commit
+            data.update(state="working", report=None, link_report=None, ts=now or time.time())
+        with store.locked(f"locks/{name}.hook.lock"):
+            store.write_json(target, data)
+        if data["state"] != prev.get("state"):
+            bus.emit("worker.state", name=name, before=prev.get("state"), state=data["state"])
+        return data
     if seen["report"]:  # GitHub is asked only once a report stands, for its PR
         pr_url = _open_pr(worker)
         seen = read_report(repo, branch, needs_pr, pr_url)
@@ -389,6 +458,11 @@ def tick(ctx, now):
             continue
         _looked[name] = now
         _revive_pane(ctx, worker, now)
+        if _link() and _link().linked(worker):  # a backstop for a window that was closed: its reader lives in the pane
+            try:
+                _link().tick(worker)
+            except Exception:
+                pass
         try:
             look(name, worker, now)
         except gitops.GitError as exc:  # one branch that won't fetch doesn't keep the others from being read
@@ -428,6 +502,12 @@ def retire(name, worker, backend=None) -> dict:
     bus.emit("worker.retired", name=name)
     out = {"name": name, "cloud": True, "session_url": worker.get("session_url"), "branch": worker.get("branch"), "kept": [],
            "removed": False, "archive": left_running(worker, told), **({"stop_failed": stopped} if stopped else {})}
+    if _link() and _link().linked(worker):
+        try:
+            out["link"] = _link().leave(name, {**worker, "name": name})
+        except Exception as exc:  # retired all the same: an ephemeral node drops off the tailnet by itself
+            out["link"] = f"not told to leave ({exc})"
+        _link().forget(name)
     if backend is not None:
         try:
             close_pane(backend, name)
@@ -613,6 +693,8 @@ def pane_view(name, worker, record=None, now=None, said=None, every=None) -> lis
         lines.append(f"  concern  {entry}")
     if (record.get("pr") or {}).get("number"):
         lines.append(f"  pr       #{record['pr']['number']}")
+    if _link() and _link().linked(worker):
+        lines.append(f"  link     {_link().words_for(name, worker)}")
     lines.append(f"  session  {link_of(worker) or NO_LINK}")
     lines += ["", KEYS]
     if said:
@@ -834,8 +916,65 @@ def _pane_run(args):
     _quit_marker(args.worker).unlink(missing_ok=True)
     _beating(args.worker, PANE_EVERY)
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))  # its window closed: the reader's `claude` and temp folder go with it
-    with _Keys():
+    with _Keys() as keys:
+        if _link() and _link().linked(worker):
+            return _serve_linked(args.worker, keys)
         return serve_pane(args.worker)
+
+
+class LinkedView:
+    """What a linked worker's window shows while its terminal is not there: the session's events, as the cloud pane's own live
+    view draws them, under a line that says why. The events are read only while this is on screen."""
+    def __init__(self, name, feed=None):
+        self.name, self.feed, self.reading = name, feed, False
+
+    def __call__(self, said) -> str:
+        worker = ledger.get(self.name) or {}
+        if worker.get("state") != "live" or not worker.get("cloud_session"):
+            return pane_text(self.name, said=said, every=_link().RETRY)
+        if self.feed is None:
+            self.feed = _cloudlive.Feed(worker["cloud_session"])
+        if not self.reading:
+            self.feed.start()
+            self.reading = True
+        size = shutil.get_terminal_size((100, 40))
+        return "\n".join(live_view(self.name, worker, _record(self.name, worker), self.feed, size[0], size[1], said))
+
+    def pause(self):
+        """The terminal is back, or the window is closing: the reader's own `claude` stops."""
+        if self.reading:
+            self.feed.stop(wait=0)
+            self.reading = False
+
+
+def _serve_linked(name, keys) -> int:
+    """A linked worker's window: its live terminal over the tailnet, and the session's events whenever that is not there."""
+    link = _link()
+    view = LinkedView(name)
+    threading.Thread(target=link.follow, args=(name,), daemon=True).start()  # its messages to HQ, as they are posted
+
+    def attach():
+        worker = {**(ledger.get(name) or {}), "name": name}
+        argv = link.ssh_argv(link.node_of(worker), ["tmux", "-u", "attach", "-t", link.TMUX_SESSION], tty=True)
+        view.pause()
+        keys.__exit__()  # the terminal as it was, for ssh to make its own; then a key at a time again
+        try:
+            return subprocess.run(argv).returncode
+        finally:
+            keys.__enter__()
+
+    try:
+        code = link.serve_pane(name, attach=attach, ensure=lambda: link.ensure(name), key_within=_key_within, out=sys.stdout,
+                               view=view, live=lambda: (ledger.get(name) or {}).get("state") == "live",
+                               opener=lambda: open_link(link_of(ledger.get(name) or {})) if link_of(ledger.get(name) or {}) else NO_LINK)
+    finally:
+        view.pause()
+    if (ledger.get(name) or {}).get("state") == "live":  # ended with q, not by a retire: the watch leaves the window be
+        try:
+            store.write_json(_quit_marker(name), {"at": time.time()})
+        except OSError:
+            pass
+    return code
 
 
 def commands():
