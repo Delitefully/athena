@@ -250,12 +250,16 @@ class Agent:
             self.sleep(0.5)
         return False
 
-    def ensure(self, cwd=None, task_file=None, label=None, branch=None) -> dict:
+    def ensure(self, cwd=None, task_file=None, label=None, branch=None, git_name=None, git_email=None) -> dict:
         """The terminal, running. Started on the task the first time, resumed after that; what waited is pasted in. A terminal
-        that is already there is not touched: no key is pressed in it."""
+        that is already there is not touched: no key is pressed in it. What is committed in the checkout, a report among it, is
+        under the human's name, `git_name` and `git_email`: a VM's git is set up as Claude, which a repository may refuse."""
         self.ident()  # made before the lock below is taken: it takes the lock itself the first time
         with self._locked():
             state = self._read("terminal.json", {})
+            for key, value in (("name", git_name), ("email", git_email)):
+                if value:
+                    self.run(["git", "-C", cwd or state.get("cwd") or _repo_dir(), "config", f"user.{key}", value])
             if self.has_terminal():
                 if branch and state.get("branch") != branch:
                     self._write("terminal.json", {**state, "branch": branch})
@@ -358,6 +362,8 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("--task-file")
     p.add_argument("--label")
     p.add_argument("--branch")
+    p.add_argument("--git-name")
+    p.add_argument("--git-email")
     sub.add_parser("release")
     sub.add_parser("status")
     args = parser.parse_args(argv)
@@ -388,7 +394,7 @@ def main(argv=None, agent=None) -> int:
         out = agent.deliver(args.seq, sys.stdin.read().strip("\n"))
         print("already there: nothing pasted" if out["dup"] else "passed on" if out["pasted"] else "kept until its turn at the prompt")
     elif args.verb == "ensure":
-        print(json.dumps(agent.ensure(args.cwd, args.task_file, args.label, args.branch)))
+        print(json.dumps(agent.ensure(args.cwd, args.task_file, args.label, args.branch, args.git_name, args.git_email)))
     elif args.verb == "release":
         agent.release()
         print("released")

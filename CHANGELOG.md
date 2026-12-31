@@ -7,10 +7,14 @@
 - **A cloud worker can move to this Mac.** `athena handover <w>` has it push everything and stop, makes its worktree and window as
   spawn does, and goes on there under the same name, with its brief, goal, ticket, reviews, reports, items and work files. Its
   conversation comes along with `claude --teleport`, or a new one starts from a summary. See `docs/commands.md`.
-- **A cloud worker's work items stay in its checkout.** What belongs in no PR goes in `.athena/`, out of the diff and saved to a
-  side branch, `athena-work/<name>`. A hook in its VM refuses writes elsewhere, and a check catches what a shell wrote: a DONE with
-  files outside is not accepted, and a handover waits until they are moved in or confirmed temporary. As that branch is as
-  public as its repository, `spawn --cloud` and `handover` refuse a public one unless given `--allow-public-workdir`.
+- **A cloud worker's work items stay in its checkout.** What belongs in no PR goes in `.athena/`, out of the diff. A hook in
+  its VM refuses writes elsewhere, and a check catches what a shell wrote: a DONE with files outside is not accepted, and a
+  handover waits until they are moved in or confirmed temporary.
+- **A cloud worker has one branch, its own.** athena pushes none beside it, and no note of a worker's goes to GitHub: at a handover
+  its `.athena/` comes through the cloud session itself.
+- **Commits are under your name, never athena's.** A cloud worker's commits, its reports and athena's own backups use the repo's
+  athena identity, else its git user, so a repository that requires an author's email takes them. With neither, a cloud spawn is
+  refused.
 - **A cloud worker's window shows it working.** It opens on the session's conversation, live, under a short header, on every
   account; `c` shows the status card, `w` the live view. `w` no longer tries to attach, which Claude Code doesn't support. The tab
   has no Python icon any more.

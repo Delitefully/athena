@@ -2,30 +2,38 @@
 """A cloud worker's work folder, `.athena/` in its checkout. This file runs in the worker's cloud VM, never on the Mac.
 
 A cloud worker keeps every work item inside its checkout. What belongs in no PR (notes, reports, scratch scripts, screenshots,
-drafts) goes in `.athena/`, which ignores itself, so it never enters the PR's diff. athena puts this file and `worker.json` on
-the worker's own side branch, `athena-work/<name>`; the worker fetches them from there and runs:
+drafts) goes in `.athena/`, which ignores itself, so it never enters the PR's diff. The worker fetches this file from a ref of
+athena's that is no branch, and runs:
 
-    setup     makes the folder, and a PreToolUse hook in the VM's own ~/.claude/settings.json that refuses Claude's file tools
-              outside the checkout. `--late` for a worker that has been working without it
+    setup     makes the folder, a PreToolUse hook in the VM's own ~/.claude/settings.json that refuses Claude's file tools outside
+              the checkout, and the name and email the checkout commits under: the human's, as a cloud VM's git is set up as
+              Claude. `--late` for a worker that has been working without it
     outside   lists the files written outside the checkout since the start. A shell command gets past the hook, not past this
-    save      pushes `.athena/` to the side branch, for the Mac to fetch, and lists the same
-    handover  `save`, once everything is committed and pushed, with a record of it that `athena handover` waits for
+    handover  once everything is committed and pushed, prints `.athena/`, packed, with a record of it: `athena handover` reads it
+              from the session's events, as the VM can write to nothing on GitHub but a branch. In parts, as an event holds so much
+    part      prints one more part
     guard     the hook
 
 Temporary files and caches may live elsewhere: the temp folders, the tools' own cache folders and the system's (/usr, /etc, /var,
 /opt and the like, where installs go) are not looked at.
 """
+import base64
 import fnmatch
+import hashlib
+import io
 import json
+import lzma
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 WORK = os.path.join(ROOT, ".athena")
-OWN = ("workdir.py", "worker.json", "started", "handover.json", ".gitignore")  # athena's, not the worker's
+OWN = ("workdir.py", "worker.json", "started", "packed.json", "handover.json", ".gitignore")  # athena's, not the worker's
 SYSTEM = ("proc", "sys", "dev", "run", "tmp", "var", "usr", "etc", "opt", "nix", "boot", "bin", "sbin", "lib", "lib32", "lib64",
           "libx32", "snap", "container_info.json")
 # In the home folder: what the tools and the cloud itself keep there.
@@ -42,6 +50,9 @@ SECRETS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_
            "*.keychain*")
 MANY = 20  # this many files under one folder read as the folder
 SHOWN = 50
+PART = 14000  # characters in one part: a session's event shows about 15,000
+PARTS = 6  # what a handover may take: each part goes through the worker's own conversation, about 10,000 tokens of it
+RAW = 32 << 20  # and before it is packed, half of what athena unpacks
 
 
 def sh(*argv, env=None, check=True, stdin=""):
@@ -115,12 +126,23 @@ def install_guard():
         os.replace(target + ".athena", target)
 
 
-def setup(late=False):
+def option(argv, name):
+    return argv[argv.index(name) + 1] if name in argv[:-1] else None
+
+
+def setup(late=False, name=None, branch=None, git_name=None, git_email=None):
     if os.environ.get("CLAUDE_CODE_REMOTE") != "true":
         raise SystemExit("this is for a cloud session, and this isn't one: nothing was changed")
     os.makedirs(WORK, exist_ok=True)
     with open(os.path.join(WORK, ".gitignore"), "w") as f:
         f.write("*\n")
+    if name:
+        with open(os.path.join(WORK, "worker.json"), "w") as f:
+            json.dump({"name": name, "branch": branch}, f)
+    if git_name and git_email:
+        sh("git", "config", "user.name", git_name)
+        sh("git", "config", "user.email", git_email)
+        print("This checkout commits as %s <%s>." % (git_name, git_email))
     started = os.path.join(WORK, "started")
     if not os.path.exists(started):
         since = time.time()
@@ -205,7 +227,8 @@ def say_outside(found):
 
 
 def held():
-    """What `.athena/` holds: (files to save, [files left out as their names read as secrets], [what can't be saved at all])."""
+    """What `.athena/` holds of the worker's: (files to hand over, [files left out as their names read as secrets], [what can't be
+    handed over at all])."""
     files, secret, cant = [], [], []
     for folder, dirs, names in os.walk(WORK):
         at = os.path.relpath(folder, ROOT)
@@ -217,38 +240,63 @@ def held():
             path = os.path.join(at, name)
             if os.path.islink(os.path.join(folder, name)):
                 cant.append("%s is a link" % path)
-            elif name in names:
+            elif name in names and not (folder == WORK and name in OWN):
                 (secret if any(fnmatch.fnmatchcase(name.lower(), shape) for shape in SECRETS) else files).append(path)
     return files, secret, cant
 
 
-def save(record=None):
-    """Pushes `.athena/` as a commit of its own on the side branch, made in an index of its own, with each file's bytes as they are:
-    no filter of the repository's, Git LFS among them, turns one into something else."""
-    at = worker()
-    files, secret, cant = held()
-    if record is not None:
-        with open(os.path.join(WORK, "handover.json"), "w") as f:
-            json.dump(record(secret, cant), f, indent=1)
-        files = sorted(set(files) | {".athena/handover.json"})
-    blobs = sh("git", "hash-object", "-w", "--no-filters", "--stdin-paths", stdin="".join(p + "\n" for p in files)).split("\n")
-    entries = "".join("%s %s\t%s\0" % ("100755" if os.access(os.path.join(ROOT, p), os.X_OK) else "100644", blob, p)
-                      for p, blob in zip(files, blobs))
-    side = "refs/heads/" + at["side"]
-    with tempfile.TemporaryDirectory(prefix="athena-index-") as place:
-        env = {"GIT_INDEX_FILE": os.path.join(place, "index")}
-        sh("git", "update-index", "-z", "--index-info", env=env, stdin=entries)
-        tree = sh("git", "write-tree", env=env)
-    parent = sh("git", "ls-remote", "origin", side).split("\t")[0]
-    if parent:
-        sh("git", "fetch", "-q", "origin", side)
-    commit = sh("git", "commit-tree", tree, *(["-p", parent] if parent else []), "-m", "athena: %s's work files [skip ci]" % at["name"])
-    sh("git", "push", "-q", "origin", "%s:%s" % (commit, side))
-    print("Saved %d files of .athena/ to %s." % (len([f for f in files if os.path.basename(f) not in OWN]), at["side"]))
-    for path in secret:
-        print("Not saved, as its name reads as a secret: %s" % path)
-    for why in cant:
-        print("Not saved: %s" % why)
+def fitting(files):
+    """(files that fit in a handover, the small before the large, [those that don't])."""
+    sized, fit, large, cost, raw = [], [], [], 0, 0
+    for path in files:
+        size = os.path.getsize(os.path.join(ROOT, path))
+        packed = size
+        if size <= RAW:
+            with open(os.path.join(ROOT, path), "rb") as f:
+                packed = len(zlib.compress(f.read()))
+        sized.append((packed + 100, size, path))  # 100: its name and header
+    for packed, size, path in sorted(sized):
+        if cost + packed > PARTS * PART * 3 // 4 or raw + size > RAW:
+            large.append(path)
+        else:
+            fit.append(path)
+            cost, raw = cost + packed, raw + size
+    return sorted(fit), sorted(large)
+
+
+def pack(record, files):
+    """The record and the files, each with its bytes as they are, as text."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:xz") as tar:
+        def add(name, data, mode):
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode = len(data), mode
+            tar.addfile(entry, io.BytesIO(data))
+        add("record.json", json.dumps(record).encode(), 0o644)
+        for path in files:
+            with open(os.path.join(ROOT, path), "rb") as f:
+                add(path, f.read(), 0o755 if os.access(os.path.join(ROOT, path), os.X_OK) else 0o644)
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def part(at):
+    """One part of what `handover` packed, first on its output: an event that is cut loses its end. True for the last."""
+    with open(os.path.join(WORK, "packed.json")) as f:
+        held = json.load(f)
+    data, of = held["data"], -(-len(held["data"]) // PART)
+    if not 1 <= at <= of:
+        raise SystemExit("there are parts 1 to %d" % of)
+    print("ATHENA-HANDOVER %s %s %d/%d %s" % (held["nonce"], hashlib.sha256(data.encode()).hexdigest()[:16], at, of,
+                                             data[(at - 1) * PART:at * PART]))
+    return at == of
+
+
+def next_part(at):
+    print("Not over yet: run `python3 .athena/workdir.py part %d` now, as a command of its own, and don't repeat what it prints. athena "
+          "reads your work files from there." % (at + 1))
+
+
+HANDED = "Handed over. Stop here: commit and push nothing more, on any branch."
 
 
 def unsaved(branch):
@@ -283,26 +331,31 @@ def ignored():
 
 
 def handover(nonce, final=False):
-    at = worker()
-    problems, found, (left, built) = unsaved(at["branch"]), outside(), ignored()
-
-    def record(secret, cant):
-        problems.extend("%s, which can't be saved: put its files there as files" % why for why in cant)
-        left.extend(secret)
-        clean = not problems and not found and not left
-        return {"nonce": nonce, "ok": clean, "final": final and not problems, "at": time.time(), "head": sh("git", "rev-parse", "HEAD"),
-                "problems": problems, "outside": found, "left": left, "built": built}
-    save(record)
+    problems, found, (left, built), (files, secret, cant) = unsaved(worker()["branch"]), outside(), ignored(), held()
+    problems += ["%s, which can't be handed over: put its files there as files" % why for why in cant]
+    left += secret
+    files, large = fitting(files)
+    clean = not (problems or found or left or large)
+    over = clean or (final and not problems)
+    lists = {"problems": problems, "outside": found, "left": left, "large": large, "built": built}
+    record = {"nonce": nonce, "ok": clean, "final": final and not problems, "at": time.time(), "head": sh("git", "rev-parse", "HEAD"),
+              **(lists if over else {key: value[:SHOWN] for key, value in lists.items()})}  # what isn't over goes in one part
+    with open(os.path.join(WORK, "packed.json"), "w") as f:
+        json.dump({"nonce": nonce, "data": pack(record, files if over else [])}, f)
+    last = part(1)
     for problem in problems:
         print("Before the handover: " + problem)
     say_outside(found)
     if left:
         print("In the work folder, but the Mac would not get them (git ignores them, or their names read as secrets):\n" + listed(left))
         print("Move each work item into %s/, under a plain name. Delete what can be made again." % WORK)
-    if problems or ((found or left) and not final):
+    if large:
+        print("In %s/, but too large to hand over (all of it may be about %d KB packed):\n%s\nMake them smaller, or delete what can be "
+              "made again." % (WORK, PARTS * PART * 3 // 4000, listed(large)))
+    if not over:
         print("Then run this again. If all that is still listed is temporary, add --rest-is-temporary.")
         return 1
-    print("Handed over. Stop here: commit and push nothing more, on any branch.")
+    print(HANDED) if last else next_part(1)
     return 0
 
 
@@ -311,16 +364,15 @@ def main(argv):
     if verb == "guard":
         return guard()
     if verb == "setup":
-        setup("--late" in argv)
+        setup("--late" in argv, *(option(argv, name) for name in ("--name", "--branch", "--git-name", "--git-email")))
     elif verb == "outside":
-        say_outside(outside())
-    elif verb == "save":
-        save()
         say_outside(outside())
     elif verb == "handover" and len(argv) > 1:
         return handover(argv[1], "--rest-is-temporary" in argv)
+    elif verb == "part" and len(argv) > 1 and argv[1].isdigit():
+        print(HANDED) if part(int(argv[1])) else next_part(int(argv[1]))
     else:
-        raise SystemExit("workdir.py setup [--late] | outside | save | handover <id> [--rest-is-temporary]")
+        raise SystemExit("workdir.py setup [--late] | outside | handover <id> [--rest-is-temporary] | part <n>")
     return 0
 
 

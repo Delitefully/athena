@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 from athena.kernel import canary, caps, config, lab, store, world  # noqa: E402
 
 BIN = ROOT / "bin" / "athena"
+HUMAN = {"name": "Ada Human", "email": "ada@example.com"}  # whose repository `Case.repo` is, by its own git config
 GIT_ID = ["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "protocol.file.allow=always"]
 canary.install()
 
@@ -190,6 +191,8 @@ class Case(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(root / "origin.git")], check=True)
         subprocess.run(["git", "init", "-q", "-b", "main", str(root / "main")], check=True)
         git(root / "main", "commit", "-q", "--allow-empty", "-m", "one")
+        for key, value in HUMAN.items():
+            git(root / "main", "config", f"user.{key}", value)
         git(root / "main", "remote", "add", "origin", str(root / "origin.git"))
         git(root / "main", "push", "-q", "-u", "origin", "main")
         return root / "main"

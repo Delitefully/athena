@@ -45,7 +45,7 @@ athena spawn --agent pi --repo <path> --branch <branch> --name <name> --brief <f
 Runs the worker as a Claude Code cloud session (Claude Code on the web) instead of a local worktree and Claude:
 
 ```
-athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr] [--environment <id>] [--allow-public-workdir]
+athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr] [--environment <id>]
 ```
 
 - **Launch.** The mechanism is Claude Code's own `claude --cloud "<task>"`, which, as its docs say, clones the current
@@ -70,7 +70,7 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
   in words, and how to work from there: keep every work item in its work folder (below), commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
-- **Refusals.** An origin that isn't on GitHub. A public repository, unless `--allow-public-workdir` (see **Its work folder**). `--agent pi`, `--ultracode`, `--model` and `--effort`: `claude --cloud`
+- **Refusals.** An origin that isn't on GitHub. A repo with nobody to commit as (see **Whose commits**). `--agent pi`, `--ultracode`, `--model` and `--effort`: `claude --cloud`
   documents no way to pass them, so they are refused rather than dropped. A goal or prompt is required. A `claude --cloud`
   that exits non-zero fails the launch, and a session that says the branch is not on GitHub is refused too.
 - **Ledger.** `cloud: true`, `session_url` and `cloud_session`, `environment` when one was given, and `path` empty. `claude --cloud` prints `Created cloud
@@ -97,23 +97,25 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
 - **Its work folder.** Every work item of a cloud worker (notes, reports, scripts, screenshots, drafts) stays inside its
   checkout. What belongs in no PR goes in `.athena/` there, which ignores itself, so it never enters the PR's diff. Only
   temporary files (`/tmp`) and tool caches may be elsewhere. The first message says so and has the worker run
-  `.athena/workdir.py setup` (`cloud/workdir.py` in athena), which spawn puts on the worker's own side branch,
-  `athena-work/<name>`:
+  `.athena/workdir.py setup` (`cloud/workdir.py` in athena):
   - **A guard.** Claude Code reads no settings of athena's in a cloud session: `--settings` given with `--cloud` is dropped,
     and of a repo's settings only its committed `.claude/settings.json` is read. So `setup` adds a `PreToolUse` hook to the
     VM's own `~/.claude/settings.json`, which refuses Write, Edit and NotebookEdit outside the checkout, temp and caches. It
     works at once.
-  - **A check.** A shell command gets past that hook, so `workdir.py save` and `handover` also list the files changed outside
+  - **A check.** A shell command gets past that hook, so `workdir.py outside` and `handover` also list the files changed outside
     since the start, another repository or a folder with many as one entry. The system's folders, where installs go (`/usr`,
     `/etc`, `/var`, `/opt`), are not looked at. The report carries what is left in `"outside"`: a DONE with any is not accepted, and in another report
     each is a concern. `athena handover` refuses until they are moved in or confirmed temporary.
-  - **The side branch.** `workdir.py save` pushes `.athena/` to `athena-work/<name>`, with nothing else on it, so no CI runs.
-    It is a branch and not another kind of ref because the cloud's GitHub proxy refuses a push to any other. Files whose names
-    read as secrets, links and repositories inside it are left out and named. athena never deletes the branch.
-  - **Never on a public repo.** The side branch is as public as its repository, so spawn asks GitHub first (`gh repo view`) and
-    refuses `--cloud` on a public one, or on one it can't tell about, before it pushes or starts anything. `athena handover`
-    asks again. `--allow-public-workdir` goes past it, on either, for work whose notes may be public; the ledger keeps the
-    choice as `public_workdir`, so a later handover doesn't ask. Private and internal repositories need nothing.
+  - **No branch of athena's.** The worker's `--branch` is the only branch it has. Spawn puts that one file on origin as
+    `refs/athena/workdir/<its hash>`: a ref outside `refs/heads` that points at the file itself, so there is no branch, commit or
+    CI run, and nothing of the work is in it. Every worker of the repo uses the same one, and athena never deletes it.
+  - **Its notes stay in its VM** until a handover, and never go to GitHub, so a public repository is as good as a private one.
+    They come to this Mac through the session itself ([`athena handover`](#athena-handover-worker)). A cloud session archived or
+    reclaimed before that takes them with it: what must last belongs in the report or the PR.
+- **Whose commits.** Everything athena commits for a worker, and what a cloud worker commits, is under the human's name: the
+  repo's `rex.repos.<repo>.identity`, else the `user.name` and `user.email` git resolves in the repo. `setup` sets it in the VM's
+  checkout, whose git is otherwise Claude's, and so does a linked worker's agent. With neither, `spawn --cloud` and `handover`
+  refuse before anything is made. A repository's rule about the author's email then holds for report commits too.
 - **Its Rex window.** Spawn opens a window named `☁ <name>` in the repo's Rex session, beside its local workers', running
   `athena cloud-pane <name>`. It opens on the session live: a short header (state, branch, last report, keys), then the
   conversation as Claude Code draws one, its newest at the bottom. Its keys, read one at a time:
@@ -153,18 +155,20 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
 Continues a live cloud worker as an ordinary local worker, on the same branch, under the same name:
 
 ```
-athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] [--goal "<condition>"] [--model <m>] [--effort <e>] [--allow-public-workdir]
+athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] [--goal "<condition>"] [--model <m>] [--effort <e>]
 ```
 
-1. **Asks it to push,** unless the repository is public (see [its work folder](#athena-spawn---cloud)). `claude -p --cloud` tells the cloud worker to commit and push everything (a WIP commit is fine), move
+1. **Asks it to push.** `claude -p --cloud` tells the cloud worker to commit and push everything (a WIP commit is fine), move
    its work items into `.athena/`, and stop. The message carries the setup too, so a worker launched before there was a work
    folder can be handed over.
 2. **Waits for the push,** up to `--push-timeout` seconds (900). The worker runs `workdir.py handover <id>`, which checks that
-   nothing is uncommitted, unpushed or stashed, and puts a record of that on its side branch. The wait ends when the record is
-   there and origin's branch is at the commit it names. If it never comes, the command says what it saw (the branch still where
+   nothing is uncommitted, unpushed or stashed, and prints a record of that with `.athena/`, packed and checksummed. athena reads
+   both from the session's events, as the VM's GitHub proxy lets it write to nothing but a branch. What is more than one event
+   shows comes in parts, one command each. The wait ends when all of it is there and origin's branch is at the commit it names. If it never comes, the command says what it saw (the branch still where
    it was, what is not committed, a push after the record) and gives the session's link.
-3. **Refuses while a file would be lost:** one outside its work folder, or one inside it that git ignores or whose name reads
-   as a secret. The worker moves it into `.athena/`, or you confirm what is temporary with `--temporary <path>`, once per path
+3. **Refuses while a file would be lost:** one outside its work folder, one inside it that git ignores or whose name reads
+   as a secret, or one in `.athena/` that is too large to come: all of it may be about 63 KB packed (some 250 KB of notes), as it
+   passes through the worker's own conversation. The worker moves it into `.athena/`, or you confirm what is temporary with `--temporary <path>`, once per path
    the refusal names. Caches are skipped, and ignored build output (`dist`, `build`, `target`) is only named.
 4. **Makes the local side** with `athena spawn`'s own steps: the worktree at `<worktree_root>/<repo>/<slug>`, the repo's setup,
    settings, hooks, report gate, folder trust and Rex window. `.athena/` is put back in the worktree, ignored there too. The

@@ -63,6 +63,19 @@ def ok(cwd, *args, timeout=60) -> bool:
         raise GitError(f"git {' '.join(args)}: no answer ({type(exc).__name__})")
 
 
+def identity(repo, cwd=None) -> dict:
+    """Whose name athena commits under in `repo`, {name, email}: the repo's own athena identity (rex.repos), else the git user of the
+    checkout (`cwd`, or the repo itself), its own or the global one, as git resolves it. Never a made-up one: with neither, it refuses."""
+    profile = config.repo_profile(repo).get("identity") or {}
+    found = {key: str(profile.get(key) or "").strip() for key in ("name", "email")}
+    if not all(found.values()):
+        found = {key: git(cwd or repo, "config", "--get", f"user.{key}", check=False).strip() for key in ("name", "email")}
+    if not all(found.values()):
+        raise GitError(f"athena can't tell whose name to commit under in {repo}: give it one with `git config user.name` and `git config "
+                       f"user.email`, or with rex.repos.{Path(str(repo)).name}.identity in athena's config")
+    return found
+
+
 def main_checkout(cwd) -> str:
     """The real path of the checkout a worktree belongs to: where Claude keeps a folder's trust."""
     common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -635,10 +648,10 @@ def backup_wip(worktree, repo, name) -> str:
         git(worktree, "add", "-A", env=env, timeout=300)
         refuse_nested_repos(worktree, head, env)
         tree = git(worktree, "write-tree", env=env)
-        identity = {"GIT_AUTHOR_NAME": "athena", "GIT_AUTHOR_EMAIL": "athena@localhost",
-                    "GIT_COMMITTER_NAME": "athena", "GIT_COMMITTER_EMAIL": "athena@localhost"}
+        who = identity(repo, worktree)
+        env = {f"GIT_{role}_{key.upper()}": value for role in ("AUTHOR", "COMMITTER") for key, value in who.items()}
         commit = git(worktree, "commit-tree", tree, *(["-p", head] if head else []), "-m", f"athena wip of {name}",
-                     env=identity)
+                     env=env)
     return _keep(repo, name, commit, "-wip")
 
 
