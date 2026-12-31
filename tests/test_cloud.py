@@ -7,12 +7,14 @@ import json
 import os
 import re
 import shlex
+import sys
+import textwrap
 import time
 from unittest import mock
 
 from harness import Case, git, spawn_record
 
-from athena.caps import board, cloud, retire, sessions, spawn, status, watch
+from athena.caps import _cloudevents, _cloudwork, board, cloud, install, retire, sessions, spawn, status, watch
 from athena.caps.dash.state import fold_ledger
 from athena.cli import UserError
 from athena.kernel import caps, config, gitops, ledger, store
@@ -723,3 +725,96 @@ class Marks(Cloud):
         out = self.cli("config", "show")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertRegex(out.stdout, r"cloud_workers\D+40")
+
+
+class EventsReader(Case):
+    """`_cloudevents.Reader` against a stand-in for `claude -p` that answers as cloud/events-mod does: the page in a file, `ok` as the result."""
+    def setUp(self):
+        super().setUp()
+        self.asked = self.tmp / "asked"
+        fake = self.stubs / "fake-claude"
+        fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f"""\
+            import json, sys
+            log = open({str(self.asked)!r}, "a")
+            log.write(json.dumps(sys.argv[1:]) + "\\n")
+            for line in sys.stdin:
+                request = json.loads(json.loads(line)["message"]["content"])
+                log.write(json.dumps(request["ask"]) + "\\n")
+                log.flush()
+                print("not json")
+                print(json.dumps({{"type": "system", "subtype": "init"}}))
+                if request["ask"]["session_id"] == "gone":
+                    said = "error: Session not found"
+                else:
+                    open(request["out"], "w").write("[Claude 2026-12-31 09:30 UTC]\\n  hi\\n\\n[no more pages \\u00b7 first a \\u00b7 last b]")
+                    said = "ok"
+                print(json.dumps({{"type": "result", "result": "Prompt dropped by a hook: " + said}}), flush=True)
+            """))
+        fake.chmod(0o755)
+        os.environ["ATHENA_CLAUDE"] = str(fake)
+        config.reset()
+
+    def log(self) -> list:
+        return [json.loads(line) for line in self.asked.read_text().splitlines()]
+
+    def test_one_claude_answers_read_after_read_and_ends_with_the_reader(self):
+        with _cloudevents.Reader("s1") as reader:
+            page = reader.page()
+            self.assertEqual(([e["text"] for e in page["events"]], page["last"]), (["hi"], "b"))
+            reader.page(after="b", limit=5)
+            proc, place = reader.proc, reader.place
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(os.path.exists(place))
+        argv, first, second = self.log()
+        self.assertEqual((argv[0], argv[argv.index("--plugin-dir") + 1]), ("-p", str(_cloudevents.MOD)))
+        self.assertEqual((first, second), ({"session_id": "s1", "limit": 100}, {"session_id": "s1", "limit": 5, "after_id": "b"}))
+
+    def test_a_refusal_is_said_and_leaves_no_claude_running(self):
+        reader = _cloudevents.Reader("gone")
+        with self.assertRaisesRegex(_cloudevents.EventsError, "^Session not found$"):
+            reader.page()
+        self.assertIsNone(reader.proc)
+
+    def test_a_claude_that_ends_without_an_answer_is_said(self):
+        os.environ["ATHENA_CLAUDE"] = "true"
+        config.reset()
+        with self.assertRaisesRegex(_cloudevents.EventsError, "ended without an answer|Broken pipe"):
+            _cloudevents.newest("s1")
+
+    def test_the_mod_and_the_helper_ship_with_a_release(self):
+        self.assertIn("cloud", install.releases.SHIP)
+        manifest = json.loads((_cloudevents.MOD / "hooks" / "hooks.json").read_text())
+        for module in manifest["modules"]:
+            self.assertTrue((_cloudevents.MOD / "hooks" / module).is_file(), module)
+        self.assertTrue(_cloudwork.HELPER.is_file())
+
+
+class WorkFolder(Cloud):
+    def test_spawn_puts_the_helper_on_a_side_branch_and_says_the_rule(self):
+        self.launch()
+        files = gitops.git(self.origin, "ls-tree", "-r", "--name-only", f"athena-work/{NAME}").splitlines()
+        self.assertEqual(files, [".athena/workdir.py", ".athena/worker.json"])
+        log = self.said()
+        for words in ("Keep every work item", f"git fetch -q origin athena-work/{NAME}", "workdir.py setup", "workdir.py save", '"outside":[]'):
+            self.assertIn(words, log)
+
+    def test_a_later_worker_of_the_name_keeps_what_is_on_the_side_branch(self):
+        self.launch()
+        first = gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}")
+        _cloudwork.publish(self.repo_path, NAME, BRANCH)
+        self.assertEqual(gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}"), first, "nothing new: no commit")
+        _cloudwork.publish(self.repo_path, NAME, "t/other")
+        self.assertEqual(gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}^"), first)
+
+    def test_a_done_with_files_outside_the_folder_is_not_accepted(self):
+        self.launch(no_pr=True)
+        self.push_commits(_report_message(outside=["/root/notes.md"]))
+        seen = cloud.look(NAME, ledger.get(NAME))
+        self.assertEqual((seen["state"], seen["report"]), ("idle-unreported", None))
+        self.assertIn("/root/notes.md", seen["summary"])
+
+    def test_a_blocked_one_lists_them_as_a_concern(self):
+        self.launch(no_pr=True)
+        self.push_commits(_report_message("BLOCKED", outside=["/root/notes.md"]))
+        seen = cloud.look(NAME, ledger.get(NAME))
+        self.assertEqual(seen["report"]["concerns"], ["written outside its work folder: /root/notes.md"])

@@ -53,7 +53,7 @@ def _wrapped(first, rest, text, width) -> list:
     """`text` under a first-line mark and an indent. Styles are no cells, so only plain text is measured."""
     out = []
     for line in text.split("\n"):
-        out += textwrap.wrap(line, max(10, width - len(rest)), drop_whitespace=False, replace_whitespace=False) or [""]
+        out += textwrap.wrap(line, max(10, width - len(rest)), replace_whitespace=False) or [""]
     return [(first if at == 0 else rest) + line for at, line in enumerate(out)]
 
 

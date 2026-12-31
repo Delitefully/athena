@@ -401,20 +401,21 @@ def tick(ctx, now):
 STOP = ("Your chief of staff has retired you. Stop now: commit and push nothing more, on any branch, and start nothing new.")
 
 
-def left_running(worker) -> str:
+def left_running(worker, told=True) -> str:
     """What to do about a session athena is done with. Claude Code documents archiving only in the menu at claude.ai/code: no command,
     flag or API does it, so this says where."""
-    return ("Claude Code has no documented command to archive a cloud session, so it is still there, told to stop: archive it at "
-            f"{link_of(worker) or 'claude.ai/code'} (its menu, Archive)")
+    return (f"Claude Code has no documented command to archive a cloud session, so it is still there{', told to stop' if told else ''}: archive "
+            f"it at {link_of(worker) or 'claude.ai/code'} (its menu, Archive)")
 
 
 def retire(name, worker, backend=None) -> dict:
     """Its session told to stop, so it pushes nothing more; recorded retired, then its Rex window closed. Its branches are never touched."""
     ledger.append("update", name, retiring=time.time())
-    stopped = None
+    told, stopped = False, None
     if store.read_dict(store.path("workers", f"{name}.json")).get("state") == "working":  # one that reported has stopped by itself
         try:
             send(worker, STOP)
+            told = True
         except CloudError as exc:
             stopped = str(exc)
     try:
@@ -426,7 +427,7 @@ def retire(name, worker, backend=None) -> dict:
         raise
     bus.emit("worker.retired", name=name)
     out = {"name": name, "cloud": True, "session_url": worker.get("session_url"), "branch": worker.get("branch"), "kept": [],
-           "removed": False, "archive": left_running(worker), **({"stop_failed": stopped} if stopped else {})}
+           "removed": False, "archive": left_running(worker, told), **({"stop_failed": stopped} if stopped else {})}
     if backend is not None:
         try:
             close_pane(backend, name)
@@ -627,8 +628,11 @@ def live_view(name, worker, record, feed, width, height, said=None) -> list:
     bold, dim, off = _cloudlive.BOLD, _cloudlive.DIM, _cloudlive.OFF
     plain, wide = _cloudlive.plain, max(20, width - 1)
     label = pane_label(name)
+    report = _report_line(record)
+    if record.get("report") and record.get("summary") and record["summary"] not in report:
+        report += f"  {' '.join(record['summary'].split())}"
     head = [f"{bold}{label}{off}" + plain(f"  {state}  {worker.get('branch') or '-'}")[:max(0, wide - len(label))],
-            plain(f"report  {_report_line(record)}")[:wide],
+            plain(f"report  {report}")[:wide],
             f"{dim}{plain(said or LIVE_KEYS)[:wide]}{off}",
             f"{dim}{'─' * wide}{off}"]
     if feed.trouble and not feed.loaded:
@@ -733,14 +737,14 @@ class _Keys:
         if self.fd is not None:
             import tty
             tty.setcbreak(self.fd)
-            sys.stdout.write("\x1b[?25l")  # no cursor
+            sys.stdout.write("\x1b[?1049h\x1b[?25l")  # a screen of its own, so no redraw is left in the scrollback; no cursor
             sys.stdout.flush()
         return self
 
     def __exit__(self, *exc):
         if self.fd is not None:
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
-            sys.stdout.write("\x1b[?25h")
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
 
 
