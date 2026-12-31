@@ -49,7 +49,7 @@ WAIT = 5  # how often the status view is redrawn while detached
 SENDER = "athena-cloud"
 SSH_TIMEOUT = 25
 WAKE_AFTER = 90  # seconds a runner may be off the tailnet before its session is woken: a join after a launch takes under a minute
-WAKE_EVERY = 300  # and how long until it is woken again, if it stays away
+WAKE_BACKOFF = (300, 600, 1200)  # how long until it is woken again if it stays away, each time; after the last, no more
 UP_RETRY = 300  # how often the watch's own look tries to bring athena's node up while it is down
 WAKE = ("athena wake: this machine was paused, or is off its owner's tailnet. Do your steps again now, in order: run "
         "`athena-join`, then `athena-hold` again and again for as long as it prints `holding`.")
@@ -370,18 +370,31 @@ class Link:
 
     def missing(self, why, now=None):
         """The runner is not on the tailnet. For a moment that is a launch or a wake under way; past WAKE_AFTER its VM was
-        paused (its keeper stopped holding), so its session is woken, which a message does, and HQ is told: once, and again
-        every WAKE_EVERY while it stays away."""
+        paused (its keeper stopped holding), so its session is woken, which a message does, and HQ is told. If it stays away it
+        is woken again after each wait in WAKE_BACKOFF, longer every time; after the last, waking stops, with one line to HQ
+        that says so and why: a join that keeps failing, or a session that is gone, is a person's to look at, not a paid turn
+        every few minutes for ever."""
         now = time.time() if now is None else now
         with self._state() as state:
             since = state.get("missing_since") or now
             state["missing_since"] = since
-            due = now - since >= WAKE_AFTER and now - (state.get("woke") or 0) >= WAKE_EVERY
-            if due:
-                state["woke"] = now
-        if not due:
-            return
+            wakes, last = int(state.get("wakes") or 0), state.get("woke") or 0
+            most = len(WAKE_BACKOFF) + 1  # wakes in all: one at the threshold, one after each wait
+            act = None
+            if state.get("gave_up") or now - since < WAKE_AFTER:
+                pass
+            elif wakes == 0 or (wakes < most and now - last >= WAKE_BACKOFF[wakes - 1]):
+                act = "wake"
+                state.update(woke=now, wakes=wakes + 1)
+            elif wakes >= most and now - last >= WAKE_BACKOFF[-1]:
+                act = "stop"
+                state["gave_up"] = True
         away = f"cloud worker {self.name}'s runner has been off the tailnet for {int(now - since)}s"
+        if act == "stop":
+            self.to_hq(f"{away}, and {wakes} wakes did not bring it back: athena stopped waking it ({plain(why)[:160]}). Look at "
+                       f"its session; `athena send` still reaches it that way")
+        if act != "wake":
+            return
         try:
             if not self.fallback:
                 raise LinkError("it has no session to wake it through")
@@ -392,8 +405,7 @@ class Link:
 
     def found(self):
         with self._state() as state:
-            state["missing_since"] = None
-            state["woke"] = None
+            state.update(missing_since=None, woke=None, wakes=0, gave_up=None)
 
     def forget(self):
         """The record gone: a worker retired, or a name about to be used again. A new worker starts from nothing."""
@@ -566,7 +578,8 @@ def record_report(name, worker, report, summary):
             "decisions": [plain(entry) for entry in report.get("decisions") or []],
             "concerns": [plain(entry) for entry in report.get("concerns") or []]}
     same = ("status", "verify", "decisions", "concerns")
-    had = store.read_dict(store.path("workers", f"{name}.json")).get("report") or {}
+    known = store.read_dict(store.path("workers", f"{name}.json"))
+    had = known.get("report") or {}
     if had and all(had.get(key) == full[key] for key in same):
         return False
     repo, branch = worker.get("repo"), worker.get("branch")
@@ -578,6 +591,7 @@ def record_report(name, worker, report, summary):
                 full[key] = read()
         except Exception:
             pass
+    full["head"] = full["head"] or str(known.get("cloud_tip") or "")  # the branch couldn't be read now: the last tip seen
     why = hooks.refusal("", full, None) if hooks else None  # the gate's own rules, as a report commit is held to them
     if not why and full["status"] in ("DONE", "DONE_WITH_CONCERNS") and not worker.get("no_pr") and repo and gitops.github_slug(repo) \
             and not full["pr"]:
@@ -600,6 +614,11 @@ def record_report(name, worker, report, summary):
 # Bringing the runner's side up
 
 
+def _digest() -> str:
+    """Which agent this athena has: what is on a runner is compared with it, and copied again when it differs."""
+    return hashlib.sha256(AGENT_SOURCE.read_text().encode()).hexdigest()[:16]
+
+
 def task_file(name) -> Path:
     return store.path("run", f"cloud-task-{name}.txt")
 
@@ -616,19 +635,32 @@ def ensure(name, worker=None, link=None) -> dict:
             link.missing(str(exc))
         raise
     link.found()
-    source = AGENT_SOURCE.read_text()
-    digest = hashlib.sha256(source.encode()).hexdigest()[:16]
-    state = link.read()
-    if state.get("agent") != (digest, node["ip"]) and state.get("agent") != [digest, node["ip"]]:
+    source, digest = AGENT_SOURCE.read_text(), _digest()
+
+    def copy_agent():
         code, said = run_on(worker, ["sh", "-c", f"mkdir -p {AGENT_DIR} && cat > {AGENT} && chmod 755 {AGENT} && ln -sf {AGENT} "
                                      "/usr/local/bin/athena"], input=source, node=node)
         if code != 0:
             link._mark(False, said)
             raise LinkError(f"the agent could not be copied to the runner: {said.strip()[-200:]}")
-        with link._state() as held:
-            held["agent"] = [digest, node["ip"]]
+
+    if link.read().get("agent") != [digest, node["ip"]]:
+        copy_agent()
+    # Which runner this is, before anything is taken as already there: a VM that was reclaimed and rebuilt has neither the
+    # agent nor the task, whatever this side remembers, and may have the old one's address.
+    code, said = link.remote(["status"], timeout=30)
+    if code != 0:
+        copy_agent()
+        code, said = link.remote(["status"], timeout=30)
+    answer = _last_json(said) if code == 0 else None
+    if not answer:
+        link._mark(False, said)
+        raise LinkError(f"the runner's agent does not answer: {said.strip()[-200:]}")
+    link.runner_is(answer.get("runner"))  # a new runner: this side's numbers and what it had copied start over
+    with link._state() as held:
+        held["agent"] = [digest, node["ip"]]
     task = task_file(name)
-    if task.exists() and not state.get("task_sent"):
+    if task.exists() and not link.read().get("task_sent"):
         code, said = run_on(worker, ["sh", "-c", f"cat > {AGENT_DIR}/task.txt"], input=task.read_text(), node=node)
         if code != 0:
             raise LinkError(f"the task could not be copied to the runner: {said.strip()[-200:]}")

@@ -144,11 +144,14 @@ def _nudge(args):
         link = _linked(record)
         if text.startswith("/") and not link:
             raise UserError(f"{args.name} is a cloud worker: a slash command can't be typed into its session from here")
-        code = _send_cloud(record, text)
-        if link and re.fullmatch(r"/\S+", text):  # as below: the first Enter only picks the command menu's suggestion
-            time.sleep(0.5)
+        if not link:
+            return _send_cloud(record, text)
+        said = _cloud().send(record, text)
+        print(said)
+        if said == "sent" and re.fullmatch(r"/\S+", text):  # in its terminal now: as below, the first Enter only picks the
+            time.sleep(0.5)                                  # command menu's suggestion. One that is queued gets none yet
             link.press(record, ["enter"])
-        return code
+        return 0
     try:
         agents.send(caps.CTX.backend, record, text)
     except agents.Refused as exc:

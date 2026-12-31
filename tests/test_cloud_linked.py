@@ -189,6 +189,19 @@ class Messages(Linked):
             self.push_commits(["-m", "more work"])
             self.assertEqual(cloud.look(NAME, self.worker)["state"], "working")
 
+    def test_a_report_takes_the_last_tip_this_side_saw_when_the_branch_cannot_be_read(self):
+        real = gitops.git
+        cloud.look(NAME, self.worker)
+        tip = gitops.git(self.origin, "rev-parse", f"refs/heads/{BRANCH}")
+
+        def git(repo, *argv, **kw):
+            if argv and argv[0] == "ls-remote":
+                raise gitops.GitError("offline")
+            return real(repo, *argv, **kw)
+        with mock.patch.object(cloud, "_open_pr", return_value=URL), mock.patch.object(gitops, "git", git):
+            cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it")
+        self.assertEqual(store.read_dict(store.path("workers", f"{NAME}.json"))["report"]["head"], tip)
+
     def test_the_same_report_twice_is_recorded_once(self):
         with mock.patch.object(cloud, "_open_pr", return_value=URL):
             self.assertIsNot(cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it"), False)
@@ -267,6 +280,15 @@ class Terminal(Linked):
         self.assertEqual(json.loads(self.asked[0][1])["text"], "/compact")
         self.assertEqual(self.asked[-1][0], ["tmux", "-u", "send-keys", "-t", "athena", "Enter"], "one more Enter: the first picks the menu's suggestion")
 
+    def test_a_slash_command_with_the_link_down_is_queued_without_an_error(self):
+        """Seen in review: the message was queued and sent the session's way, then the Enter that follows failed loudly."""
+        from athena.caps import send
+        out = io.StringIO()
+        with mock.patch.object(cloudlink, "run_on", return_value=(255, "connection timed out")), mock.patch("sys.stdout", out), \
+                mock.patch("time.sleep"):
+            self.assertEqual(send._nudge(argparse.Namespace(name=NAME, text=["/compact"])), 0)
+        self.assertIn("queued", out.getvalue())
+
     def test_a_cloud_worker_without_the_link_still_has_no_terminal(self):
         from athena.caps import send
         self.launch(name="plain", branch="t/plain")
@@ -303,6 +325,71 @@ class Fallback(Linked):
         with mock.patch.object(cloudlink, "leave", return_value="left"), mock.patch.object(cloudlink, "run_on", return_value=(255, "")):
             retire.retire(caps.CTX, NAME)
         self.assertIn(f"{NAME} is retired", view(None))
+
+
+class RebuiltRunner(Linked):
+    """The whole of `ensure` against a VM that was reclaimed and rebuilt: nothing of the old one is on it."""
+    def setUp(self):
+        super().setUp()
+        self.launch(environment=HOSTED)
+        self.worker = {**ledger.get(NAME), "name": NAME}
+        self.link = cloudlink.link_for(NAME, self.worker)
+        self.told = []
+        self.link.to_hq = self.told.append
+        with self.link._state() as state:  # as it stood with the old VM: its agent and task there, its id known
+            state.update(runner="aaaaaaaaaaaa", task_sent=1.0, agent=[cloudlink._digest(), "100.64.0.7"], in_cursor=5, out_seq=3)
+        self.asked, self.files = [], set()
+
+    def run_on(self, worker, command, input=None, timeout=None, node=None):
+        """The new VM: it holds only what is copied to it, and its agent answers with an id of its own."""
+        line = " ".join(command)
+        self.asked.append(line)
+        if "cat > /var/lib/athena/agent.py" in line:
+            self.files.add("agent")
+            return 0, ""
+        if "cat > /var/lib/athena/task.txt" in line:
+            self.files.add("task")
+            return 0, ""
+        if "agent.py" in line and "agent" not in self.files:
+            return 2, "python3: can't open file '/var/lib/athena/agent.py': [Errno 2] No such file or directory"
+        if line.endswith("agent.py status"):
+            return 0, json.dumps({"runner": "bbbbbbbbbbbb", "terminal": False})
+        if "agent.py ensure" in line:
+            self.asked.append("TASK THERE" if "task" in self.files else "TASK MISSING")
+            return 0, json.dumps({"terminal": "started", "ready": True, "pasted": 0, "runner": "bbbbbbbbbbbb"})
+        return 0, ""
+
+    def ensure(self, ip="100.64.0.9"):
+        node = {"name": "athena-01abcdef", "ip": ip, "online": True, "host_keys": []}
+        with mock.patch.object(cloudlink, "node_of", return_value=node), mock.patch.object(cloudlink, "run_on", self.run_on):
+            return cloudlink.ensure(NAME, self.worker, self.link)
+
+    def test_the_task_is_copied_again_before_the_workers_claude_is_started_on_it(self):
+        out = self.ensure()
+        self.assertEqual(out["terminal"], "started")
+        self.assertIn("TASK THERE", self.asked)
+        self.assertNotIn("TASK MISSING", self.asked)
+        started = next(line for line in self.asked if "agent.py ensure" in line)
+        self.assertIn("--task-file /var/lib/athena/task.txt", started)
+
+    def test_hq_is_told_once_and_both_sides_start_over(self):
+        self.ensure()
+        self.ensure()
+        self.assertEqual(len([line for line in self.told if "rebuilt" in line]), 1, self.told)
+        state = self.link.read()
+        self.assertEqual((state["runner"], state["in_cursor"], state["out_seq"]), ("bbbbbbbbbbbb", 0, 0))
+
+    def test_a_rebuilt_vm_that_kept_its_address_is_still_seen(self):
+        """The id is what says it, not the address: a new VM may get the old one's."""
+        self.ensure(ip="100.64.0.7")
+        self.assertIn("TASK THERE", self.asked)
+        self.assertEqual(self.files, {"agent", "task"})
+
+    def test_the_same_runner_again_copies_nothing(self):
+        self.ensure()
+        self.asked.clear()
+        self.ensure()
+        self.assertFalse([line for line in self.asked if "cat > " in line], self.asked)
 
 
 class Handover(Linked):

@@ -226,8 +226,9 @@ without the link:
   VM does pause, the next message wakes it: the keeper joins the tailnet again as a new node, the window finds the newest
   node of that name, and the agent resumes the worker's Claude by the id it started it under (`claude --resume <id>`), so its
   own conversation goes on, not the keeper's. Nobody has to send that message: a runner that stays off the tailnet for 90
-  seconds is woken through its session by the window (or, with the window closed, by the watch), HQ is told, and it is woken
-  again every five minutes while it stays away.
+  seconds is woken through its session by the window (or, with the window closed, by the watch), and HQ is told. If it stays
+  away it is woken again after 5, then 10, then 20 minutes; after that athena stops waking it and tells HQ once that it
+  stopped and why (a join that keeps failing, or a session that is gone, is a person's to look at).
 - **A rebuilt VM.** A paused VM can be reclaimed, and comes back with none of its files. Each runner has an id of its own; when
   it changes, both sides' message numbers start over, the agent and the task are copied again, the worker's Claude starts
   again from its task and its branch, and HQ is told. What was only on the old VM is gone.

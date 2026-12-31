@@ -352,10 +352,40 @@ class Wake(LinkCase):
         self.assertIn("w1", self.to_hq[0])
         self.assertIn("woke", self.to_hq[0])
 
-    def test_it_is_woken_again_if_it_stays_away(self):
-        for at in (0, cloudlink.WAKE_AFTER, cloudlink.WAKE_AFTER + cloudlink.WAKE_EVERY):
+    def test_it_is_woken_again_if_it_stays_away_each_time_after_a_longer_wait(self):
+        first, (a, b, c) = cloudlink.WAKE_AFTER, cloudlink.WAKE_BACKOFF
+        for at in (0, first, first + a - 1, first + a, first + a + b - 1, first + a + b, first + a + b + c):
             self.link.missing("gone", now=1000 + at)
-        self.assertEqual(len(self.fallbacks), 2)
+        self.assertEqual(len(self.fallbacks), 4, "at the threshold, then after each wait in turn: no sooner")
+        self.assertLess(a, b)
+        self.assertLess(b, c)
+
+    def test_after_the_last_wait_it_stops_waking_and_says_so_once(self):
+        """Seen in review: a join that keeps failing (an expired key, a session that is gone) was a paid turn and a line to HQ
+        every five minutes, for ever."""
+        first, waits = cloudlink.WAKE_AFTER, cloudlink.WAKE_BACKOFF
+        at, times = first, [0, first]
+        for wait in waits:
+            at += wait
+            times.append(at)
+        times += [at + waits[-1], at + 10 * waits[-1], at + 100 * waits[-1]]
+        for when in times:
+            self.link.missing("no token came back", now=1000 + when)
+        self.assertEqual(len(self.fallbacks), len(waits) + 1, "no wake after the last one")
+        stopped = [line for line in self.to_hq if "stopped waking" in line]
+        self.assertEqual(len(stopped), 1, self.to_hq)
+        self.assertIn("no token came back", stopped[0])
+        self.assertEqual(len(self.to_hq), len(waits) + 2, "one line a wake, one for stopping, none after")
+
+    def test_a_runner_that_came_back_is_woken_afresh_the_next_time(self):
+        first, waits = cloudlink.WAKE_AFTER, cloudlink.WAKE_BACKOFF
+        for when in (0, first, first + sum(waits) + waits[-1]):
+            self.link.missing("gone", now=1000 + when)
+        self.link.found()
+        self.fallbacks.clear()
+        self.link.missing("gone", now=90000)
+        self.link.missing("gone", now=90000 + first)
+        self.assertEqual(len(self.fallbacks), 1)
 
     def test_once_it_is_back_the_count_starts_over(self):
         self.link.missing("gone", now=1000)
