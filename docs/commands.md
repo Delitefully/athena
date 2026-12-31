@@ -202,12 +202,18 @@ without the link:
   own screen, typed into as on a laptop (Esc, shift+tab, slash commands, permission prompts). tmux's status line names the
   worker. **ctrl-b d** detaches to the status view described above, where any key goes back in, **Enter** opens the session in
   the browser and **q** quits.
-- **When the stream stops, the window says so.** It shows `stream stopped (ssh exit N): reconnecting every 3s` over the status
-  view, and attaches again as soon as the runner answers. tmux repaints the screen as it is then, so nothing is shown twice.
+- **When the stream stops, the window says so.** It shows `stream stopped (ssh exit N): reconnecting every 3s` over the
+  session's events (the cloud pane's own live view, read only while the terminal is not there), and attaches again as soon as
+  the runner answers. tmux repaints the screen as it is then, so nothing is shown twice. The events are the session's, which
+  for a linked worker is the keeper: they show whether the VM is awake and what the keeper last did, not the worker's turns.
 - **`athena send <w> "<text>"` is pasted into that terminal at once**, over the same SSH connection (kept open and shared). Each
   message has a number and is acknowledged. With the link down it stays queued, goes the session's way meanwhile (`claude -p
   --cloud`, where the keeper passes it on with `athena relay <n>`), and is sent again when the link is back; the runner pastes
-  a number once, however it arrived. `athena keys` and `athena screen` are still refused.
+  a number once and in order, however it arrived, and never into a dialog or into the shell left when Claude exits: what can't
+  go in yet waits on the runner and goes in when the prompt is back (`sent (held on the runner …)`).
+- **`athena screen <w>`, `athena keys <w> <key>...` and a slash command with `athena nudge`** work as for a local worker: the
+  screen is the runner's terminal, the keys are pressed there (`esc`, `shift+tab`, `ctrl+u`, `enter` …), and a bare slash command
+  gets its second Enter. A cloud worker without the link still has no terminal, and says so.
 - **The worker reports with `athena report`, and asks with `athena msg "<text>"`, on the runner.** Both append to a numbered
   outbox there. The worker's window reads it over an open SSH channel and tells HQ's inbox as each entry arrives; it keeps the
   number of the last entry it took, so a dropped connection loses nothing and repeats nothing. With the window closed, the
@@ -218,14 +224,23 @@ without the link:
 - **Idle, sleep and wake.** Anthropic pauses a VM about five minutes after its session goes idle, and everything running in it
   stops; its files stay. The keeper holds a command open (`athena-hold`) so that doesn't happen under a working worker. When a
   VM does pause, the next message wakes it: the keeper joins the tailnet again as a new node, the window finds the newest
-  node of that name, and the agent starts the worker's Claude with `--continue`, so its conversation goes on.
+  node of that name, and the agent resumes the worker's Claude by the id it started it under (`claude --resume <id>`), so its
+  own conversation goes on, not the keeper's. Nobody has to send that message: a runner that stays off the tailnet for 90
+  seconds is woken through its session by the window (or, with the window closed, by the watch), HQ is told, and it is woken
+  again every five minutes while it stays away.
+- **A rebuilt VM.** A paused VM can be reclaimed, and comes back with none of its files. Each runner has an id of its own; when
+  it changes, both sides' message numbers start over, the agent and the task are copied again, the worker's Claude starts
+  again from its task and its branch, and HQ is told. What was only on the old VM is gone.
 - **Retire.** `athena retire <w>` also lets the keeper go and logs the runner out of the tailnet, so its node is gone at once
   rather than when an ephemeral node times out.
 
+- **No handover.** `athena handover <w>` refuses a linked worker: the conversation it would bring over is the keeper's.
+
 `athena cloud-link status [<w>]` prints athena's own Tailscale state and each linked worker's link; `athena cloud-link up` and
-`down` start and stop athena's node; `athena cloud-link ensure <w>` brings a worker's terminal up without opening its window;
+`down` start and stop athena's node, and one taken down stays down until `up` (nothing that uses the link brings it back); `athena cloud-link ensure <w>` brings a worker's terminal up without opening its window;
 `athena cloud-link measure <w> [--count N]` types N keys into the live terminal from this Mac and times each until the runner
-has painted it back, and times messages both ways (median and p95).
+has painted it back, times a command over the shared connection and messages both ways (median and p95), and types three
+short lines into the worker's terminal to time a send.
 
 **What it needs, once.**
 
