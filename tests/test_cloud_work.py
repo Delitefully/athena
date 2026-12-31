@@ -113,6 +113,24 @@ class Outside(Vm):
         git(self.tmp, "clone", "-q", str(self.origin), str(self.work.parent / "second"))
         self.assertIn(f"  {self.work.parent}/second/\n", self.run_it("outside").stdout)
 
+    def test_a_file_written_into_a_checkout_that_was_there_before_is_seen(self):
+        second = self.work.parent / "second"
+        git(self.tmp, "clone", "-q", str(self.origin), str(second))
+        self.write(second / "docs" / "old.md")
+        self.run_it("setup")
+        self.assertIn("Nothing was written", self.run_it("outside").stdout)
+        self.write(second / "docs" / "report.md")
+        self.assertIn(f"  {second}/\n", self.run_it("outside").stdout)
+
+    def test_many_files_in_a_folder_are_one_line_and_an_install_is_a_cache(self):
+        self.run_it("setup")
+        for n in range(25):
+            self.write(self.home / "data" / "raw" / f"{n}.csv")
+            self.write(self.home / "scratch" / "node_modules" / "x" / f"{n}.js")
+        self.write(self.home / "a.md")
+        listed = [line.strip() for line in self.run_it("outside").stdout.splitlines() if line.startswith("  ")]
+        self.assertEqual(listed, [str(self.home / "a.md"), f"{self.home}/data/"])
+
     def test_late_looks_back_to_the_clone(self):
         stray = self.write(self.home / "notes.md")
         self.run_it("setup", "--late")
@@ -139,6 +157,20 @@ class Save(Vm):
         self.write(self.work / ".athena" / ".env", "KEY=1\n")
         self.assertIn("reads as a secret: .athena/.env", self.run_it("save").stdout)
         self.assertIsNone(self.saved(".athena/.env"))
+
+
+    def test_a_name_that_only_mentions_credentials_is_saved(self):
+        self.write(self.work / ".athena" / "credentials-research.md")
+        self.run_it("save")
+        self.assertEqual(self.saved(".athena/credentials-research.md"), "x\n")
+
+    def test_a_file_is_saved_as_it_is_whatever_the_repositorys_filters(self):
+        git(self.work, "config", "filter.swap.clean", "sed s/x/pointer/")
+        (self.work / ".git" / "info" / "attributes").write_text("*.png filter=swap\n")
+        self.write(self.work / ".athena" / "a.png").chmod(0o755)
+        self.run_it("save")
+        self.assertEqual(self.saved(".athena/a.png"), "x\n")
+        self.assertIn("100755", git(self.origin, "ls-tree", SIDE, ".athena/a.png"))
 
 
 class Handover(Vm):
@@ -177,6 +209,20 @@ class Handover(Vm):
         self.assertEqual((out.returncode, self.record()["ok"], self.record()["outside"]), (1, False, [str(stray)]))
         stray.rename(self.work / ".athena" / "notes.md")
         self.assertEqual(self.run_it("handover", "n1").returncode, 0)
+
+    def test_a_link_in_the_folder_stops_it_and_is_named(self):
+        (self.home / "deep").mkdir()
+        (self.work / ".athena" / "deep").symlink_to(self.home / "deep")
+        self.assertEqual(self.run_it("handover", "n1", "--rest-is-temporary").returncode, 1)
+        self.assertEqual(self.record()["problems"], [".athena/deep is a link, which can't be saved: put its files there as files"])
+
+    def test_ignored_work_stops_it_and_build_output_is_only_named(self):
+        (self.work / ".git" / "info" / "exclude").write_text("notes/\nbuild/\nnode_modules/\n")
+        for path in ("notes/a.md", "build/out.js", "node_modules/x.js"):
+            self.write(self.work / path)
+        self.assertEqual(self.run_it("handover", "n1").returncode, 1)
+        record = self.record()
+        self.assertEqual((record["ok"], record["left"], record["built"]), (False, ["notes/"], ["build/"]))
 
     def test_what_the_worker_calls_temporary_is_still_listed(self):
         stray = self.write(self.home / "scratch.txt")

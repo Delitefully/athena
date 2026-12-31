@@ -186,6 +186,14 @@ class Events(unittest.TestCase):
         self.assertEqual(len(lines), _cloudlive.TOLD_LINES + 2)
         self.assertIn("+28 lines", lines[-1])
 
+    def test_wide_characters_never_pass_the_edge(self):
+        for text in ("漢字" * 40, "word " * 30, "😀" * 50):
+            for kind, what in (("said", "Claude"), ("output", "tool output"), ("call", "Claude calls Bash")):
+                for line in _cloudlive.lines_of({"kind": kind, "what": what, "at": None, "text": text}, 40):
+                    for style in (_cloudlive.BOLD, _cloudlive.DIM, _cloudlive.OFF):
+                        line = line.replace(style, "")
+                    self.assertLessEqual(_cloudlive._cells(line), 40)
+
     def test_only_the_newest_lines_that_fit_are_shown(self):
         lines = _cloudlive.body(_cloudevents.parse(PAGE)["events"], 60, 3)
         self.assertEqual(len(lines), 3)
@@ -198,6 +206,8 @@ class Events(unittest.TestCase):
             self.assertLessEqual(len(lines), 11)
             self.assertIn("t/c", lines[0])
             self.assertIn("c status card", lines[2])
+            feed.trouble = "no answer in 30s"
+            self.assertIn("behind: no answer in 30s", cloud.live_view(NAME, LIVE, _record(), feed, 80, 12)[2])
             feed.trouble, feed.loaded = "not signed in", False
             self.assertIn("can't be read: not signed in", "\n".join(cloud.live_view(NAME, LIVE, _record(), feed, 80, 12)))
 

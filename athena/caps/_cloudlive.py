@@ -5,9 +5,9 @@ half-minutely, with no `claude` left running, once the session has been quiet. `
 from another machine, so control characters are dropped before a line reaches the terminal."""
 import json
 import re
-import textwrap
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 
 from athena.caps import _cloudevents
@@ -18,7 +18,6 @@ QUIET_AFTER = 120  # seconds with nothing new
 KEPT = 400  # events
 OUTPUT_LINES = 4
 TOLD_LINES = 12  # a worker's first message carries its whole brief
-CALL_WIDTH = 200
 BOLD, DIM, RED, OFF = "\x1b[1m", "\x1b[2m", "\x1b[31m", "\x1b[0m"  # the terminal's own colours, so light and dark both read
 _CONTROL = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _SAYS = ("description", "command", "file_path", "notebook_path", "pattern", "query", "url", "prompt", "skill", "recap")
@@ -36,8 +35,8 @@ def _local(at) -> str:
         return ""
 
 
-def _call(event) -> str:
-    """`Bash(make check)`: the tool, and what says most about this call."""
+def _call(event) -> tuple:
+    """(`Bash`, `make check`): the tool, and what says most about this call."""
     tool = event["what"].partition("Claude calls ")[2] or "a tool"
     tool = tool.rpartition("__")[2] if tool.startswith("mcp__") else tool
     try:
@@ -45,15 +44,34 @@ def _call(event) -> str:
     except ValueError:  # a long one arrives cut
         given = None
     said = next((given[key] for key in _SAYS if isinstance(given.get(key), str) and given[key]), "") if isinstance(given, dict) else event["text"]
-    said = " ".join(plain(said).split())
-    return f"{BOLD}{plain(tool)}{OFF}({said[:CALL_WIDTH]}{'…' if len(said) > CALL_WIDTH else ''})"
+    return plain(tool), " ".join(plain(said).split())
+
+
+def _cells(text) -> int:
+    """How wide a terminal draws it: two cells for East Asian and emoji characters, none for combining ones."""
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def cut(text, width) -> str:
+    while _cells(text) > width:
+        text = text[:max(0, min(len(text) - 1, width))]
+    return text
+
+
+def _wrap(line, width) -> list:
+    out = []
+    while _cells(line) > width:
+        head = cut(line, width)
+        space = head.rfind(" ", 1)
+        head = head[:space] if space > 0 and head[:space].strip() else head
+        out.append(head)
+        line = line[len(head):].lstrip(" ")
+    return [*out, line]
 
 
 def _wrapped(first, rest, text, width) -> list:
     """`text` under a first-line mark and an indent. Styles are no cells, so only plain text is measured."""
-    out = []
-    for line in text.split("\n"):
-        out += textwrap.wrap(line, max(10, width - len(rest)), replace_whitespace=False) or [""]
+    out = [part for line in text.split("\n") for part in _wrap(line, max(10, width - len(rest)))]
     return [(first if at == 0 else rest) + line for at, line in enumerate(out)]
 
 
@@ -67,12 +85,12 @@ def lines_of(event, width) -> list:
     if kind == "said":
         return ["", *_wrapped("⏺ ", "  ", text, width)]
     if kind == "call":
-        call = _call(event)
-        over = len(call) - len(BOLD) - len(OFF) - (width - 3)
-        return ["", "⏺ " + (call if over <= 0 else call[:-over - 1] + "…")]
+        tool, said = _call(event)
+        room = max(1, width - 4 - _cells(tool))
+        return ["", f"⏺ {BOLD}{tool}{OFF}({said if _cells(said) <= room else cut(said, room - 1) + '…'})"]
     if kind in ("output", "error"):
         lines = [line for line in text.split("\n") if line.strip()] or ["(no output)"]
-        shown = [line[:max(10, width - 6)] for line in lines[:OUTPUT_LINES]]
+        shown = [cut(line, max(10, width - 6)) for line in lines[:OUTPUT_LINES]]
         if len(lines) > OUTPUT_LINES:
             shown.append(f"… +{len(lines) - OUTPUT_LINES} lines")
         style = RED if kind == "error" else DIM

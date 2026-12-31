@@ -633,7 +633,7 @@ def live_view(name, worker, record, feed, width, height, said=None) -> list:
         report += f"  {' '.join(record['summary'].split())}"
     head = [f"{bold}{label}{off}" + plain(f"  {state}  {worker.get('branch') or '-'}")[:max(0, wide - len(label))],
             plain(f"report  {report}")[:wide],
-            f"{dim}{plain(said or LIVE_KEYS)[:wide]}{off}",
+            f"{dim}{plain(said or (feed.loaded and feed.trouble and f'behind: {feed.trouble}') or LIVE_KEYS)[:wide]}{off}",
             f"{dim}{'─' * wide}{off}"]
     if feed.trouble and not feed.loaded:
         rest = [f"the session's events can't be read: {feed.trouble}"[:wide], "", "c shows its status card, Enter opens it in the browser"]
@@ -833,6 +833,7 @@ def _pane_run(args):
         return 0
     _quit_marker(args.worker).unlink(missing_ok=True)
     _beating(args.worker, PANE_EVERY)
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))  # its window closed: the reader's `claude` and temp folder go with it
     with _Keys():
         return serve_pane(args.worker)
 

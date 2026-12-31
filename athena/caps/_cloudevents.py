@@ -109,13 +109,13 @@ class Reader:
 
     def page(self, after=None, before=None, limit=PAGE) -> dict:
         """One page, parsed: the newest events, or those just after or just before an event's id."""
-        if not self.proc or self.proc.poll() is not None:
-            self.close()
-            self._start()
-        out = os.path.join(self.place, "page")
         ask = {"session_id": self.session, "limit": limit, **({"after_id": after} if after else {}), **({"before_id": before} if before else {})}
-        told = {"type": "user", "message": {"role": "user", "content": json.dumps({"ask": ask, "out": out})}}
         try:
+            if not self.proc or self.proc.poll() is not None:
+                self.close()
+                self._start()
+            out = os.path.join(self.place, "page")
+            told = {"type": "user", "message": {"role": "user", "content": json.dumps({"ask": ask, "out": out})}}
             self.proc.stdin.write((json.dumps(told) + "\n").encode())
             self.proc.stdin.flush()
             answer = self._answer(time.monotonic() + ASK_TIMEOUT)

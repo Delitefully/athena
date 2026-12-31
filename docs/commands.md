@@ -101,12 +101,13 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
     and of a repo's settings only its committed `.claude/settings.json` is read. So `setup` adds a `PreToolUse` hook to the
     VM's own `~/.claude/settings.json`, which refuses Write, Edit and NotebookEdit outside the checkout, temp and caches. It
     works at once.
-  - **A check.** A shell command gets past that hook, so `workdir.py save` and `handover` also list every file changed outside
-    since the start. The report carries what is left in `"outside"`: a DONE with any is not accepted, and in another report
+  - **A check.** A shell command gets past that hook, so `workdir.py save` and `handover` also list the files changed outside
+    since the start, another repository or a folder with many as one entry. The system's folders, where installs go (`/usr`,
+    `/etc`, `/var`, `/opt`), are not looked at. The report carries what is left in `"outside"`: a DONE with any is not accepted, and in another report
     each is a concern. `athena handover` refuses until they are moved in or confirmed temporary.
   - **The side branch.** `workdir.py save` pushes `.athena/` to `athena-work/<name>`, with nothing else on it, so no CI runs.
     It is a branch and not another kind of ref because the cloud's GitHub proxy refuses a push to any other. Files whose names
-    read as secrets are left out and named. athena never deletes the branch. In a public repo it is public, as the PR is.
+    read as secrets, links and repositories inside it are left out and named. athena never deletes the branch. In a public repo it is public, as the PR is.
 - **Its Rex window.** Spawn opens a window named `☁ <name>` in the repo's Rex session, beside its local workers', running
   `athena cloud-pane <name>`. It opens on the session live: a short header (state, branch, last report, keys), then the
   conversation as Claude Code draws one, its newest at the bottom. Its keys, read one at a time:
@@ -156,8 +157,9 @@ athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] 
    nothing is uncommitted, unpushed or stashed, and puts a record of that on its side branch. The wait ends when the record is
    there and origin's branch is at the commit it names. If it never comes, the command says what it saw (the branch still where
    it was, what is not committed, a push after the record) and gives the session's link.
-3. **Refuses while work is outside its work folder.** The worker moves it in, or you confirm what is temporary with
-   `--temporary <file or folder>`, once per path.
+3. **Refuses while a file would be lost:** one outside its work folder, or one inside it that git ignores or whose name reads
+   as a secret. The worker moves it into `.athena/`, or you confirm what is temporary with `--temporary <path>`, once per path
+   the refusal names. Caches are skipped, and ignored build output (`dist`, `build`, `target`) is only named.
 4. **Makes the local side** with `athena spawn`'s own steps: the worktree at `<worktree_root>/<repo>/<slug>`, the repo's setup,
    settings, hooks, report gate, folder trust and Rex window. `.athena/` is put back in the worktree, ignored there too. The
    local worker cap and this Mac's budget apply (`--force`, `--force-budget`).
@@ -166,14 +168,14 @@ athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] 
 6. **Brings the conversation** with `claude --teleport <session>`, run in the new worktree. A teleported conversation would keep
    the system prompt the cloud recorded, so it starts with `--system-prompt-snapshot off`, and the worker rules hold. If teleport
    fails (it needs a claude.ai sign-in on the session's own account), or with `--fresh`, a new conversation starts from the
-   brief and `.athena/cloud-session.md`, a summary made from the session's events and last report. Either way its goal goes out
-   again as a local `/goal`, and `.athena/handover.md` tells it what changed.
+   brief and a summary made from the session's events and last report. Either way its goal goes out again as a local `/goal`. The
+   summary and a note of what changed are beside its brief, `briefs/<name>-cloud-session.md` and `briefs/<name>-handover.md`.
 7. **Leaves the cloud session.** Its cloud window closes and its link is printed, to archive by hand (see **Retire** above).
    It was told to stop, so only the local copy pushes.
 
 A failure before step 6 is through removes what was made here and leaves the worker the cloud worker it was; `athena send <w>
-"carry on"` puts it back to work. `athena retire` then treats the handed-over worker as any local one, so it asks about `.athena/`,
-which git ignores, before it lets the worktree go; `--force` copies it to the trash first.
+"carry on"` puts it back to work. `athena retire` treats a handed-over worker as any local one, so it asks about the work files in
+`.athena/`, which git ignores, before it lets the worktree go; `--force` copies them to the trash first.
 
 ## `athena spawn --start <ref>`
 

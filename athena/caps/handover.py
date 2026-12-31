@@ -3,7 +3,7 @@
     asked -> pushed -> checked -> worktree -> flipped -> started -> goal -> cloud session left
 
 The cloud worker commits and pushes everything and stops, and proves it with a record on its side branch (cloud/workdir.py), which
-also lists what it wrote outside its work folder. Until the record is there and clean, nothing here changes. Then spawn's own steps
+also lists each file that would be lost. Until the record is there and clean, nothing here changes. Then spawn's own steps
 make the worktree, settings, hooks and window; the ledger entry stays the same one, so its name, brief, goal, ticket, reviews,
 reports, thread and items carry over. Its conversation comes with `claude --teleport`; where that fails, or with --fresh, a new one
 starts from its brief and a summary of the session. A failure before its Claude is up puts it back as the cloud worker it was.
@@ -25,7 +25,8 @@ LOOK_EVERY = 5
 STEPS = """what it does, in order; a failure before step 6 leaves it the cloud worker it was:
   1. asks the cloud worker to commit and push everything (a WIP commit is fine), save its .athena/ folder, and stop
   2. waits for that push, up to --push-timeout seconds, and says what is missing if it never comes
-  3. refuses while files it wrote outside its work folder are neither moved in nor confirmed with --temporary
+  3. refuses while files that would be lost (outside its work folder, or ignored by git) are neither moved in nor confirmed
+     with --temporary
   4. makes the worktree, settings, hooks, report gate and Rex window as `athena spawn` does, and puts .athena/ in it
   5. turns its ledger entry from cloud to local: same name, brief, goal, ticket, thread, reviews, reports and items
   6. brings its conversation over with `claude --teleport`, or with --fresh, or if that fails, starts from the brief and a summary
@@ -33,7 +34,6 @@ STEPS = """what it does, in order; a failure before step 6 leaves it the cloud w
 SNAPSHOT_OFF = ("--system-prompt-snapshot", "off")  # a teleported conversation keeps the cloud's recorded system prompt, not ours, without it
 SUMMARY_PAGES = 5
 SUMMARY_LIMIT = 60000
-NOTE, SESSION = f"{_cloudwork.FOLDER}/handover.md", f"{_cloudwork.FOLDER}/cloud-session.md"
 MOVED = ("cloud", "session_url", "cloud_session", "environment", "path", "backend", "model", "effort", "from_cloud")
 PLACE = ("space", "window", "block", "claude_args", "setup_log", "trust_skipped", "worktree_made")
 
@@ -81,28 +81,33 @@ def wait_for_push(repo, name, branch, nonce, timeout, where, sleep=time.sleep, c
         why = f"origin could not be read ({trouble})"
     elif not record:
         why = f"{moved}, and its handover record never came: it may be busy, at a usage limit, or waiting on a question"
-    elif record.get("problems") or record.get("outside"):
-        why = "it still has " + "; ".join([*record.get("problems", []), *([_outside_words(record["outside"])] if record.get("outside") else [])])
+    elif any(record.get(key) for key in ("problems", "outside", "left")):
+        why = "it still has " + "; ".join([*record.get("problems", []), *_left_words(record)])
     else:
         why = f"{moved}, which is not the {str(record.get('head'))[:12]} it handed over: it pushed again"
     raise HandoverError(f"{name} did not finish its push in {clock() - began:.0f}s: {why}. Nothing changed here, and it is still a cloud "
                         f"worker. Look at {where}, then run this again")
 
 
-def _outside_words(paths) -> str:
-    return f"files outside its work folder: {', '.join(paths[:10])}{', ...' if paths[10:] else ''}"
+WHERE = (("outside", "outside its work folder"), ("left", "in its checkout, where git ignores them or their names read as secrets"))
 
 
-def check_outside(name, record, temporary):
-    """Nothing it wrote outside its work folder is left behind unsaid: each is moved in, or the human or HQ confirms it temporary."""
+def _left_words(record) -> list:
+    return [f"files {where}: {', '.join(record[key][:10])}{', ...' if record[key][10:] else ''}" for key, where in WHERE if record.get(key)]
+
+
+def check_left(name, record, temporary):
+    """No work item is left behind unsaid: each is moved into `.athena/`, or the human or HQ confirms it temporary."""
     confirmed = [p.rstrip("/") for p in temporary]
-    left = [p for p in record.get("outside") or [] if not any(p.rstrip("/") == c or p.startswith(c + "/") for c in confirmed)]
-    more = int(record.get("outside_more") or 0)
-    if left or more:
-        listed = "\n".join(f"  {p}" for p in left) + (f"\n  and {more} more" if more else "")
-        raise HandoverError(f"{name} wrote these outside its work folder, and they would be lost:\n{listed}\nHave it move them into "
-                            f"{_cloudwork.FOLDER}/ (athena send {name} \"...\"), or confirm each as temporary with --temporary <path>, and run "
-                            "this again. Nothing changed here, and it is still a cloud worker")
+    said = []
+    for key, where in WHERE:
+        left = [p for p in record.get(key) or [] if not any(p.rstrip("/") == c or p.startswith(c + "/") for c in confirmed)]
+        if left:
+            said.append(f"{where}:\n" + "\n".join(f"  {p}" for p in left))
+    if said:
+        raise HandoverError(f"{name} has files that would be lost, " + "\n".join(said) + f"\nHave it move them into {_cloudwork.FOLDER}/ "
+                            f"(athena send {name} \"...\"), or confirm each as temporary with --temporary <path>, and run this again. Nothing "
+                            "changed here, and it is still a cloud worker")
 
 
 def summary_of(events, report) -> str:
@@ -123,33 +128,42 @@ def summary_of(events, report) -> str:
     return "\n".join(lines) + "\n"
 
 
+def note_file(name) -> Path:
+    """What changed for it, beside its brief: in the worktree, git would ignore it, and every retire would ask about it."""
+    return store.path("briefs", f"{name}-handover.md")
+
+
+def session_file(name) -> Path:
+    return store.path("briefs", f"{name}-cloud-session.md")
+
+
 def _write_notes(name, worker, path, record, restored, teleported, report):
-    """`.athena/handover.md` and the session's summary, in the worktree and out of the diff."""
     try:
         events = _cloudevents.newest(worker["cloud_session"], SUMMARY_PAGES)
     except _cloudevents.EventsError as exc:
         events = []
         print(f"warning: the cloud session's events could not be read for the summary: {exc}", file=sys.stderr)
-    (Path(path) / SESSION).write_text(summary_of(events, report))
-    left = [f"- {p}: git-ignored in the cloud, not copied" for p in record.get("ignored") or []]
-    left += [f"- {p}: not copied, as its name reads as a secret" for p in record.get("left_out") or []]
-    left += [f"- {p}: not a plain file, not copied" for p in restored["skipped"]]
-    (Path(path) / NOTE).write_text("\n".join([
+    store.write_text(session_file(name), summary_of(events, report))
+    left = [f"- {p}: confirmed temporary" for key, _ in WHERE for p in record.get(key) or []]
+    left += [f"- {p}: build output, ignored by git" for p in record.get("built") or []]
+    left += [f"- {p}: not a plain file" for p in restored["skipped"]]
+    store.write_text(note_file(name), "\n".join([
         f"# {name}: handed over from the cloud to this Mac", "",
         f"You were a Claude Code cloud session. You are now a local athena worker in {path}, on the same branch, {worker['branch']}, at "
         f"{record['head'][:12]}.",
         "", "What is different now:",
         f"- The checkout is {path}. The cloud's paths (/home/user/...) and anything running there are gone.",
         "- athena runs here: file your report with `athena report`, not as a commit, and use `gh` as usual.",
-        f"- Your work files are in {_cloudwork.FOLDER}/ here, still ignored by git. Nobody reads the cloud's side branch any more.",
+        f"- Your work files are in {_cloudwork.FOLDER}/ here, still ignored by git: keep new ones there too. Nobody reads the cloud's side "
+        "branch any more.",
         ("- Your conversation came with you." if teleported else "- Your conversation did not come with you.")
-        + f" The cloud session in short, with your last report: {SESSION}.",
+        + f" The cloud session in short, with your last report: {session_file(name)}.",
         *(["", "Left in the cloud:", *left] if left else [])]) + "\n")
 
 
 def _goal(name, worker, goal, brief) -> str:
     """Its first message here: the goal it was launched with, or the one given now, as a local worker's /goal."""
-    note = f"You were handed over from the cloud to this Mac: read {NOTE} first, then carry on."
+    note = f"You were handed over from the cloud to this Mac: read {note_file(name)} first, then carry on."
     condition = goal or worker.get("goal")
     if not condition and not worker.get("first_prompt") and brief.is_file():
         condition = f"{name} is done when each ACCEPTANCE item in the brief is shown met, its VERIFY passes, and a report is filed."
@@ -187,11 +201,12 @@ def _teleport_left_it(path, branch):
 
 
 def _stop_local(backend, name, record):
-    if record.get("space"):
+    """Its window here closed, off the ledger first: the watch retires a worker whose window on record a human closed."""
+    place = {key: record.pop(key, None) for key in ("space", "window", "block")}
+    if place["space"]:
+        ledger.append("update", name, space=None, window=None, block=None)
         agents.kill_if_alive(name, grace=0)
-        agents.close(backend, record)
-    for key in ("space", "window", "block"):
-        record.pop(key, None)
+        agents.close(backend, place)
 
 
 def _put_back(ctx, name, worker, record, status, exc) -> str:
@@ -254,13 +269,17 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         text = _goal(name, worker, goal, store.path("briefs", f"{name}.md"))  # one too long is refused before the cloud worker is asked
 
         nonce = uuid.uuid4().hex[:12]
-        _cloudwork.publish(repo, name, branch)
+        try:
+            _cloudwork.publish(repo, name, branch)
+        except gitops.GitError as exc:
+            raise HandoverError(f"{_cloudwork.side_branch(name)} could not be pushed, so nothing was asked of {name}: {exc}")
         cloud.send(worker, ask_text(name, branch, nonce))
         say(f"1. asked {name} to push everything and stop ({where})")
         record = wait_for_push(repo, name, branch, nonce, push_timeout, where)
         say(f"2. pushed: {branch} at {record['head'][:12]}")
-        check_outside(name, record, temporary)
-        say("3. nothing is left outside its work folder" + (f", {len(record['outside'])} confirmed temporary" if record.get("outside") else ""))
+        check_left(name, record, temporary)
+        dropped = len(record.get("outside") or []) + len(record.get("left") or [])
+        say("3. no work file is left behind" + (f"; {dropped} confirmed temporary" if dropped else ""))
         try:
             cloud.look(name, worker)  # its last report, which the watch may not have read yet, comes with it
         except (UserError, gitops.GitError, lab.Refused, OSError) as exc:
@@ -307,10 +326,10 @@ def _land(ctx, backend, name, worker, repo, branch, path, pushed, fresh, text, m
                 raise
             conversation, why_fresh = "fresh", str(exc)
             _stop_local(backend, name, record)
-            note = Path(record["path"]) / NOTE
-            note.write_text(note.read_text().replace("- Your conversation came with you.", "- Your conversation did not come with you."))
+            note = note_file(name)
+            store.write_text(note, note.read_text().replace("- Your conversation came with you.", "- Your conversation did not come with you."))
             outcome, why = _start(backend, name, worker, path, brief, record, None, timeout)
-    except (UserError, BackendError, gitops.GitError, OSError, ValueError) as exc:
+    except Exception as exc:  # whatever it was, a setup that ran out of time among them, the cloud worker is put back
         raise HandoverError(_put_back(ctx, name, worker, record, status, exc))
     except KeyboardInterrupt as exc:
         _put_back(ctx, name, worker, record, status, exc)
@@ -320,7 +339,7 @@ def _land(ctx, backend, name, worker, repo, branch, path, pushed, fresh, text, m
     result = spawn.give_goal(backend, name, record, text, outcome, why)
     bus.emit("worker.handover", name=name, conversation=conversation)
     return {**result, "conversation": conversation, "work_files": restored["files"],
-            "left_in_cloud": [*(pushed.get("ignored") or []), *(pushed.get("left_out") or []), *restored["skipped"]]}
+            "left_in_cloud": [*(pushed.get("outside") or []), *(pushed.get("left") or []), *(pushed.get("built") or []), *restored["skipped"]]}
 
 
 def _configure(p):
@@ -330,7 +349,7 @@ def _configure(p):
     p.add_argument("name")
     p.add_argument("--push-timeout", type=float, default=PUSH_TIMEOUT, metavar="SECONDS", help=f"how long to wait for its push (default {PUSH_TIMEOUT})")
     p.add_argument("--temporary", action="append", default=[], metavar="PATH",
-                   help="a file or folder it wrote outside its work folder that may be lost (repeatable)")
+                   help="a file or folder of its, as the refusal names it, that may be lost (repeatable)")
     p.add_argument("--fresh", action="store_true", help="start a new conversation from its brief and a summary, without teleport")
     p.add_argument("--goal", help="its /goal condition here (default: the one it was launched with)")
     p.add_argument("--model")

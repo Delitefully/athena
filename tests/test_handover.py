@@ -6,14 +6,15 @@ import io
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from unittest import mock
 
 from harness import Case, git
 
-from athena.caps import _cloudevents, _cloudwork, cloud, handover, retire, spawn, status
+from athena.caps import _cloudevents, _cloudwork, cloud, handover, retire, spawn, status, watch
 from athena.cli import UserError
-from athena.kernel import caps, gitops, ledger, store
+from athena.kernel import agents, caps, gitops, ledger, store
 
 NAME, BRANCH, SESSION = "c", "t/c", "session_01AbCdEf"
 URL = f"https://claude.ai/code/{SESSION}"
@@ -144,19 +145,23 @@ class Moves(Handover):
             -m 'ATHENA-REPORT {"status":"BLOCKED","verify":"make check -> fail","concerns":["needs a key"]}'""")
         out, _ = self.hand()
         self.assertEqual(store.read_dict(store.path("workers", f"{NAME}.json"))["last_report"]["concerns"], ["needs a key"])
-        self.assertIn("- concerns: ['needs a key']", (Path(out["path"]) / handover.SESSION).read_text())
+        self.assertIn("- concerns: ['needs a key']", handover.session_file(NAME).read_text())
 
     def test_its_goal_goes_out_again_as_a_local_goal(self):
         self.hand()
         self.assertEqual(len(self.goals), 1)
         self.assertTrue(self.goals[0].startswith("/goal "))
         self.assertIn(GOAL, self.goals[0])
-        self.assertIn(handover.NOTE, self.goals[0])
+        self.assertIn(str(handover.note_file(NAME)), self.goals[0])
 
     def test_a_goal_too_long_is_refused_before_the_cloud_worker_is_asked(self):
         with self.assertRaisesRegex(UserError, "at most"):
             self.hand(goal="x " * 3000)
         self.assertEqual(self.told, [])
+
+    def test_a_clean_handover_leaves_nothing_a_retire_would_ask_about(self):
+        out, _ = self.hand()
+        self.assertEqual(gitops.ignored_work(out["path"]), [".athena/.gitignore"])
 
 
 class Conversation(Handover):
@@ -180,12 +185,11 @@ class Conversation(Handover):
         out, _ = self.hand(fresh=True)
         self.assertEqual(out["conversation"], "fresh")
         self.assertNotIn("--teleport", self.launched())
-        path = Path(out["path"])
-        summary = (path / handover.SESSION).read_text()
+        summary = handover.session_file(NAME).read_text()
         for words in ("Fix the thing", "The thing is fixed.", "`Bash` {\"command\":\"make check\"}"):
             self.assertIn(words, summary)
         self.assertNotIn("a very long log", summary)
-        self.assertIn("did not come with you", (path / handover.NOTE).read_text())
+        self.assertIn("did not come with you", handover.note_file(NAME).read_text())
 
     def test_a_teleport_that_fails_falls_back_to_the_summary(self):
         def started(backend, record, timeout):
@@ -196,7 +200,7 @@ class Conversation(Handover):
             out, lines = self.hand()
         self.assertEqual(out["conversation"], "fresh")
         self.assertIn("teleport failed", lines[-2])
-        self.assertIn("did not come with you", (Path(out["path"]) / handover.NOTE).read_text())
+        self.assertIn("did not come with you", handover.note_file(NAME).read_text())
         self.assertTrue(ledger.get(NAME)["block"])
 
     def test_it_stays_on_its_branch_if_teleport_switches(self):
@@ -264,11 +268,36 @@ class PushWait(Handover):
         stray = self.vm_home / "scratch.txt"
         stray.write_text("x\n")
         self.final = " --rest-is-temporary"
-        with self.assertRaisesRegex(UserError, "(?s)would be lost.*scratch.txt.*--temporary"):
+        with self.assertRaisesRegex(UserError, "(?s)would be lost, outside its work folder.*scratch.txt.*--temporary"):
             self.hand()
         self.untouched()
         out, lines = self.hand(temporary=[str(stray)])
         self.assertIn("1 confirmed temporary", lines[2])
+
+
+    def test_files_git_ignores_and_secret_names_are_not_left_behind_unsaid(self):
+        (self.vm / ".git" / "info" / "exclude").write_text("notes/\nbuild/\n")
+        for path in ("notes/report.md", "build/out.js", ".athena/api.key"):
+            (self.vm / path).parent.mkdir(exist_ok=True)
+            (self.vm / path).write_text("x\n")
+        with self.assertRaisesRegex(UserError, r"still has files in its checkout, .*: notes/, \.athena/api\.key\."):
+            self.hand()
+        self.untouched()
+        self.final = " --rest-is-temporary"
+        with self.assertRaisesRegex(UserError, "(?s)would be lost, in its checkout.*notes/"):
+            self.hand(temporary=[".athena/api.key"])
+        out, lines = self.hand(temporary=[".athena/api.key", "notes"])
+        self.assertIn("2 confirmed temporary", lines[2])
+        self.assertEqual(out["left_in_cloud"], ["notes/", ".athena/api.key", "build/"])
+
+    def test_a_folder_of_many_files_is_confirmed_as_one(self):
+        for n in range(250):
+            (self.vm_home / "probe" / f"d{n % 5}").mkdir(parents=True, exist_ok=True)
+            (self.vm_home / "probe" / f"d{n % 5}" / f"{n}.txt").write_text("x\n")
+        self.final = " --rest-is-temporary"
+        with self.assertRaisesRegex(UserError, f"{self.vm_home}/probe/\n"):
+            self.hand()
+        self.assertEqual(self.hand(temporary=[f"{self.vm_home}/probe"])[0]["conversation"], "teleported")
 
 
 class Archive(Handover):
@@ -308,6 +337,41 @@ class Failure(Handover):
         hook = store.read_dict(store.path("workers", f"{NAME}.json"))
         self.assertEqual((hook["state"], hook["event"], hook["cloud_url"]), ("working", "cloud", URL))
         self.assertFalse(spawn.worktree_path(self.repo_path, BRANCH).exists())
+
+    def test_a_setup_that_runs_out_of_time_puts_it_back_too(self):
+        with mock.patch.object(spawn, "_run_setup", side_effect=subprocess.TimeoutExpired("sh", 1800)):
+            with self.assertRaisesRegex(UserError, "timed out.*still a cloud worker"):
+                self.hand()
+        worker = ledger.get(NAME)
+        self.assertEqual((worker["cloud"], worker["path"]), (True, None))
+        self.assertFalse(spawn.worktree_path(self.repo_path, BRANCH).exists())
+        self.assertEqual(self.hand()[0]["conversation"], "teleported", "and it can be handed over again")
+
+    def test_the_watch_never_takes_our_own_close_for_the_humans(self):
+        """The watch looks the moment a window is closed: when teleport fails, and when nothing starts at all."""
+        told, close = [], agents.close
+
+        def closed(backend, record):
+            close(backend, record)
+            closes = watch.Closes(backend)
+            for event in backend.events():
+                closes.take(event)
+            for later in (3, 60):
+                told.extend(watch.step(caps.CTX, {}, 0, watch.Dedupe(), now=time.time() + later, closes=closes)[2])
+        for fails in (lambda script: "--teleport" in script, lambda script: True):
+            def started(backend, record, timeout, fails=fails):
+                if fails(self.launched()):
+                    raise spawn.SpawnError("Claude did not start")
+                return "ready", None
+            with mock.patch.object(spawn, "_wait_started", started), mock.patch.object(agents, "close", closed), \
+                    contextlib.suppress(UserError):
+                self.hand()
+            worker = ledger.get(NAME)
+            self.assertEqual((worker["state"], worker.get("closed_by_human"), worker.get("retiring")), ("live", None, None))
+            self.assertEqual([line.text for line in told if "closed in Rex" in line.text], [])
+            ledger.append("update", NAME, cloud=True, cloud_session=SESSION, session_url=URL, space=None, window=None, block=None, path=None)
+            if worker.get("path"):
+                git(self.repo_path, "worktree", "remove", "--force", worker["path"])
 
     def test_a_local_branch_ahead_of_origins_is_never_moved_back(self):
         git(self.repo_path, "branch", BRANCH, f"origin/{BRANCH}")
