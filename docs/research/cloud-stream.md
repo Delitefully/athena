@@ -224,17 +224,49 @@ the terminal's program, so "is Claude at its prompt" never held and messages wai
 runs replaced it); the first keeper, woken by a message, passed it on and never rejoined the tailnet (its instructions now put
 the join first on every wake, which is what `cs-poc2` proved); and a command whose output was not UTF-8 crashed the link.
 
+## Durability, live
+
+A third worker, `cs-poc3`, with each fault made on purpose and only athena's own scratch node, this worker's window and its
+viewer touched (T; 31 December, UTC). "Matches" means the last lines of Rex's capture of the window equal the last lines of
+`tmux capture-pane` on the runner; "once" means the message's text is on the runner's screen one time.
+
+| Case | What was done | What happened |
+|---|---|---|
+| **Network drop** | `athena cloud-link down` at 12:12:49, `up` 121.6 s later | The window showed the session's events view under `waiting: athena's own tailnet node was taken down …`. A message sent during the drop went by `claude -p --cloud` and stayed queued. **Attached again 8.5 s after the node came up; matches; that message once**, the queue empty |
+| **Rex restarted**, simulated: the window closed and its viewer killed, then athena's repair (`cloud.open_pane`, which the watch and the doctor call) | at 12:27:50 | No window and no viewer left; the runner's terminal still there. The repair said `its Rex window is gone` and opened one: **attached 1.6 s after the repair, 4.2 s after the kill; matches**; a message before and one after, each once |
+| **The runner paused, nobody sending anything** | Keeper let go 12:28:19; VM paused by 12:33:00 | The window's own loop woke the session after the runner had been off the tailnet 92 s, and HQ was told so. VM booted 12:34:29; **attached again 114.3 s after the pause was seen; matches**; the earlier conversation there. The first message after it was held on the runner 31 s before it was pasted, once |
+| **The Mac asleep**, simulated: the viewer, its two ssh, the shared connection, `tailscale nc` and athena's tailscaled stopped with SIGSTOP (7 processes, all in state T) | 600.3 s, from 12:35:29 | The connection outlived the stop. **The window matched the runner's screen 16.7 s after the continue**; a message before and one after, each once |
+| Retire | 12:46:55 | No runner online 3 s later; the window and its viewer gone |
+
+## Parity with a local worker
+
+| | A local worker | A linked cloud worker | Gap |
+|---|---|---|---|
+| Rex tab title | The window's label is the worker's name, in its repository's session | `☁ <name>`, in the same session; the block's label is the name | The mark is on purpose: it says where the worker runs |
+| Badge and status in Rex | Claude reports its state to Rex's terminal with an escape sequence (OSC 7501); `program_status` held `working`, app `claude-code` | `program_status` held no record | **Open.** The runner's Claude is not in a Rex terminal, so it reports nothing, and tmux would not pass the sequence on. Having the window report it needs that sequence's format, which Rex does not document, and passing runner bytes through to Rex is the wrong direction for a machine the worker is root on |
+| `athena status <w>` | State from Claude's hooks as it changes; report, head, PR | Report, head, PR, and a `link:` line | **Partly.** Between reports the state stays `working`: no hook says idle or blocked. A report over the link is held to the gate's rules and gives way to a later push, as a commit report does |
+| `athena screen <w>` | Rex's capture of the pane | The runner's `tmux capture-pane` (T) | Closed in this change |
+| `athena send <w>` | Typed into the pane | Pasted into the runner's terminal, numbered and acknowledged; queued and sent by the session when the link is down (T) | None; it also waits out a dialog instead of typing into it |
+| `athena nudge <w>` | Typed; a bare slash command gets a second Enter | The same, slash commands included: `/status` opened Claude's own dialog (T) | Closed in this change |
+| `athena keys <w>` | Rex's `send-key` | `tmux send-keys`, with athena's key names (T: `h i`, `ctrl+u`, `esc`) | Closed in this change |
+| Typing in the window | Straight into Claude | Straight into Claude, 91 ms median from key to screen | None seen |
+| `athena retire <w>` | Work saved, Claude stopped, worktree removed, window closed | The worker told to stop, the keeper let go, the node off the tailnet in 3 to 6 s, the window closed; the branch kept | The session itself still has to be archived by hand at claude.ai/code |
+| `athena handover <w>` | Not applicable | Refused: the conversation it would bring is the keeper's | **Open** |
+| Report gate, progress band, flame | Local hooks and transcripts | None on the runner | **Open**: the worker's transcript is a file on the VM |
+
 ## What is not shown
 
-- The Mac asleep and awake again, Rex restarted, and a network drop made on purpose: none was run. The window's reconnect loop
-  and the queues are the same code the pause and wake exercised, but that is an inference.
-- `HQ to worker` has three samples, and each is a real line typed into the worker's terminal.
-- The fallback view under a stopped stream is the status card, not the session's events view from the cloud-handover work.
-- **A node that a pause killed lingers.** The node of before a pause stays in the tailnet's list, offline, until Tailscale
-  removes ephemeral nodes by itself; two were still listed half an hour later. Only a retire removes a node at once.
-- **A runner can see the names of the devices allowed to reach it.** `tailscale status` on the runner listed the owner's own
-  devices, since they may connect to it. It can open no connection to them (the access rules' own tests hold that), but their
-  names are readable by the worker's Claude.
+- This Mac really asleep and Rex really restarted: both were simulated, as above.
+- A VM reclaimed and rebuilt: the runner's id and both sides starting over are unit-tested, not seen live (it takes longer
+  than a session's pause to happen).
+- `HQ to worker` has three timed samples, and each is a real line typed into the worker's terminal.
+- The events view under a stopped stream shows the session's events, which for a linked worker are the keeper's.
+- **A node that a pause killed lingers.** It stays in the tailnet's list, offline, until Tailscale removes ephemeral nodes by
+  itself; only a retire removes a node at once.
+- **A runner can see the names of the devices allowed to reach it.** It can open no connection to them (the access rules' own
+  tests hold that), but their names are readable by the worker's Claude.
+- Bytes from the runner reach Rex's terminal as any program's do, escape sequences included; nothing filters them yet.
+- A runner is found by its name and tag, the newest of that name: another node with the same tag could take the name.
 - The session that did this work was first refused the tailnet steps by its automatic permission check; it ran them only
   after it was told the owner had changed his settings to allow them.
 

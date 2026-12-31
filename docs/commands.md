@@ -265,15 +265,19 @@ and a join key that works once and expires in two minutes; what either can do is
 in the VM can ask for another, the worker's Claude included: the secret hides the value, not the use, which is why the tag has
 no access.
 
-**Measured** on two throwaway workers ([the live run](research/cloud-stream.md#the-live-run)): a key typed in the window was
-painted back in 91 ms (median; p95 100 ms); a worker's message reached this side in 175 ms (p95 212 ms); a send was taken by
-the runner in about 340 ms; and after an idle pause, one `athena send` woke the VM and had the worker's answer on screen 32 s
-later, with nobody helping.
+**Measured** on three throwaway workers ([the live run](research/cloud-stream.md#the-live-run) and
+[durability](research/cloud-stream.md#durability-live)): a key typed in the window was painted back in 91 ms (median; p95
+100 ms); a worker's message reached this side in 175 ms (p95 212 ms); a send was taken by the runner in about 340 ms. After a
+two-minute drop of athena's node the window was attached again 8.5 s after it came back; after its window was closed and its
+viewer killed, 1.6 s after athena's repair; after ten minutes with this side's processes stopped, the screen was right
+again within 17 s; and a runner that was paused with nobody sending anything was woken by the window itself and attached
+again 114 s after the pause. In each, what was typed before and after was on the runner's screen once.
 
-**What it is not.** A node that a pause killed stays in the tailnet's list, offline, until Tailscale removes it; only a retire
-removes one at once. A runner can read the names of the devices allowed to reach it, though it can open no connection to them.
-The window's fallback under a stopped stream is the status card. The Mac asleep, Rex restarted and a network drop were not
-tried. The session at claude.ai/code, its events and `claude -p --cloud` show and reach the keeper, not the
+**What it is not.** Its window reports no status to Rex, so its tab has no badge (the runner's Claude is not in a Rex
+terminal). Between reports `athena status` shows it `working`. A node that a pause killed stays in the tailnet's list,
+offline, until Tailscale removes it; only a retire removes one at once. A runner can read the names of the devices allowed to
+reach it, though it can open no connection to them. This Mac really asleep, Rex really restarted and a VM rebuilt were not
+seen, only simulated or unit-tested. The session at claude.ai/code, its events and `claude -p --cloud` show and reach the keeper, not the
 worker; the worker's transcript is a file on the VM. Running a second Claude on the session's sign-in is documented nowhere
 and can stop working without notice. The keeper costs one short model call about every nine minutes while it holds.
 
