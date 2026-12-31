@@ -17,7 +17,6 @@ to archive it by hand (`left_running`).
 Its work items stay inside its checkout: the rule and its side branch are _cloudwork.py's, its events _cloudevents.py's, and
 continuing it on this Mac is `athena handover`'s.
 """
-import contextlib
 import fcntl
 import json
 import os
@@ -25,6 +24,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import struct
 import subprocess
@@ -35,7 +35,7 @@ import threading
 import time
 
 from athena.cli import UserError
-from athena.caps import _cloudwork
+from athena.caps import _cloudlive, _cloudwork
 from athena.kernel import agents, bus, caps, config, gitops, ledger, store
 from athena.kernel.backend import BackendError, Place
 
@@ -46,9 +46,9 @@ SEND_TIMEOUT = 60
 LOOK_EVERY = 60  # how often a cloud worker's branch is fetched for a new report
 LOG_DEPTH = 50  # how far back a branch is read for its newest report
 MARK = "\u2601"  # ☁, in its Rex window's name
-PANE_EVERY = 5  # how often its pane redraws, and beats
+PANE_EVERY = 5  # how often its pane redraws its card, and beats
+LIVE_EVERY = 1  # and its live view, when something changed
 PANE_STALE = 120  # a pane that hasn't beaten for this long has stopped
-ATTACH_SAID = 30  # how long a failed live view's words stay up
 STOPPED = "its pane stopped (a Rex restart drops what a window ran)"
 WARNING = ("a cloud worker runs on Anthropic's machines, not this Mac: it can't reach local files, VPN-only hosts, local "
            "secrets or tools that are only installed here, and athena's report gate doesn't run there")
@@ -447,10 +447,12 @@ def _beat(name):
 
 
 def pane_argv(name) -> list:
-    """What its window runs: `athena cloud-pane <name>`, under this state dir, as Rex starts it with the server's own environment."""
+    """What its window runs: `athena cloud-pane <name>`, under this state dir, as Rex starts it with the server's own environment. A
+    shell stays in front of it: Rex draws a tab's icon from its foreground program, and this one's would be Python's."""
     env = {"ATHENA_STATE_DIR": str(store.state_dir())}
     env.update({key: os.environ[key] for key in ("ATHENA_CONFIG", "ATHENA_HQ") if os.environ.get(key)})
-    return ["/usr/bin/env", *(f"{k}={v}" for k, v in sorted(env.items())), str(store.ROOT / "bin" / "athena"), "cloud-pane", name]
+    words = ["/usr/bin/env", *(f"{k}={v}" for k, v in sorted(env.items())), str(store.ROOT / "bin" / "athena"), "cloud-pane", name]
+    return ["/bin/sh", "-c", f"{shlex.join(words)}; exit $?"]
 
 
 def _place(pane) -> Place:
@@ -565,11 +567,6 @@ def checks(ctx):
     return out + ([caps.Check("cloud-panes", True, f"{fine} in Rex")] if fine else [])
 
 
-def attach_argv(worker) -> list:
-    """Claude Code's own view of a running cloud session, live, that takes what is typed; quitting it leaves the session running."""
-    return [*_claude(), "--cloud", worker.get("cloud_session") or worker.get("session_url")]
-
-
 def link_of(worker):
     """The session's claude.ai/code link, or None. A bare session id makes one, as claude.ai/code names its sessions."""
     if worker.get("session_url"):
@@ -580,7 +577,8 @@ def link_of(worker):
 
 
 NO_LINK = "no session link: its launch printed none. Find the session at claude.ai/code"
-KEYS = "Enter open in browser   w watch live here   q quit"
+KEYS = "Enter open in browser   w live view   q quit"
+LIVE_KEYS = "Enter open in browser   c status card   q quit"
 
 
 def _report_line(record) -> str:
@@ -596,8 +594,9 @@ def pane_view(name, worker, record=None, now=None, said=None, every=None) -> lis
     last report, the link, and the keys."""
     record = record or {}
     lines = [f"{pane_label(name)}  cloud session", ""]
-    if worker.get("state") != "live":
-        return lines + [f"{name} is {worker.get('state') or 'not on record'}: this window closes with it."]
+    if worker.get("state") != "live" or not is_cloud(worker):
+        gone = "on this Mac now" if worker.get("state") == "live" else worker.get("state") or "not on record"
+        return lines + [f"{name} is {gone}: this window closes with it."]
     status = caps.get("status")
     state = status.state_words(record) if status and record else str(record.get("state") or "unknown")
     report = record.get("report") or record.get("last_report") or {}
@@ -621,22 +620,47 @@ def pane_view(name, worker, record=None, now=None, said=None, every=None) -> lis
     return lines + ["", f"refreshed {stamp}, every {every or PANE_EVERY}s"]
 
 
-def pane_text(name, now=None, said=None, every=None) -> str:
-    """Its pane as text, read fresh from the ledger and `athena status`."""
-    worker = ledger.get(name) or {}
+def live_view(name, worker, record, feed, width, height, said=None) -> list:
+    """Its pane by default: the status in a short header, then the session's conversation, its newest at the bottom."""
     status = caps.get("status")
-    record = status.collect([name])[0] if status and worker.get("state") == "live" else {}
-    return "\n".join(pane_view(name, worker, record, now, said, every))
+    state = status.state_words(record) if status and record else str(record.get("state") or "unknown")
+    bold, dim, off = _cloudlive.BOLD, _cloudlive.DIM, _cloudlive.OFF
+    plain, wide = _cloudlive.plain, max(20, width - 1)
+    label = pane_label(name)
+    head = [f"{bold}{label}{off}" + plain(f"  {state}  {worker.get('branch') or '-'}")[:max(0, wide - len(label))],
+            plain(f"report  {_report_line(record)}")[:wide],
+            f"{dim}{plain(said or LIVE_KEYS)[:wide]}{off}",
+            f"{dim}{'─' * wide}{off}"]
+    if feed.trouble and not feed.loaded:
+        rest = [f"the session's events can't be read: {feed.trouble}"[:wide], "", "c shows its status card, Enter opens it in the browser"]
+    elif not feed.loaded:
+        rest = ["reading the session..."]
+    else:
+        rest = _cloudlive.body(feed.shown(), wide, max(1, height - len(head) - 1))
+    return (head + rest)[:max(1, height - 1)]
+
+
+def _record(name, worker) -> dict:
+    status = caps.get("status")
+    return status.collect([name])[0] if status and worker.get("state") == "live" else {}
+
+
+def pane_text(name, now=None, said=None, every=None) -> str:
+    """Its status card as text, read fresh from the ledger and `athena status`."""
+    worker = ledger.get(name) or {}
+    return "\n".join(pane_view(name, worker, _record(name, worker), now, said, every))
 
 
 def pane_key(key, worker):
-    """What a key pressed in the pane does: (action, words to show). Enter opens the link, w the live view, q quits."""
+    """What a key pressed in the pane does: (action, words to show). Enter opens the link, w the live view, c the card, q quits."""
     if key in ("\r", "\n"):
         return ("open", None) if link_of(worker) else (None, NO_LINK)
     if key in ("q", "Q"):
         return "quit", None
     if key in ("w", "W"):
-        return ("watch", None) if (worker.get("cloud_session") or worker.get("session_url")) else (None, NO_LINK)
+        return ("live", None) if worker.get("cloud_session") else (None, NO_LINK)
+    if key in ("c", "C"):
+        return "card", None
     return None, None
 
 
@@ -693,19 +717,6 @@ def _key_within(timeout):
     return key
 
 
-def _attach(argv, cwd, terminal=None):
-    """The live view, until it is quit. One that fails (an account that can't attach yet, say) leaves what it said on screen a while."""
-    with (terminal.cooked() if terminal else contextlib.nullcontext()):
-        try:
-            code = subprocess.run(argv, cwd=cwd).returncode
-        except OSError as exc:
-            print(f"`claude --cloud` did not run: {exc}")
-            code = None
-    if code != 0:
-        print(f"\nthe live view ended{f' (exit {code})' if code is not None else ''}; any key comes back to the status")
-        _key_within(ATTACH_SAID)
-
-
 class _Keys:
     """The pane's terminal, read a key at a time with nothing echoed, and given back as it was on the way out."""
     def __init__(self, stream=None):
@@ -732,59 +743,81 @@ class _Keys:
             sys.stdout.write("\x1b[?25h")
             sys.stdout.flush()
 
-    @contextlib.contextmanager
-    def cooked(self):
-        """As it was, for the live view, then back to a key at a time."""
-        self.__exit__()
-        try:
-            yield
-        finally:
-            self.__enter__()
+
+CLEAR = "\x1b[H\x1b[2J"
 
 
-def serve_pane(name, every=PANE_EVERY, out=None, key_within=_key_within, opener=open_link, attach=_attach, rounds=None) -> int:
-    """Its pane, redrawn every `every` seconds until it is retired or quit. Enter opens the session's link in the browser, w its live
-    view here (quitting that comes back), q ends the pane."""
+def _frame(text) -> str:
+    """A redraw over what is there, each line cleared to its end, so nothing flickers."""
+    return "\x1b[H" + "".join(f"{line}\x1b[K\n" for line in text.split("\n")) + "\x1b[J"
+
+
+def serve_pane(name, every=PANE_EVERY, out=None, key_within=_key_within, opener=open_link, feed=None, rounds=None) -> int:
+    """Its pane until it is retired, handed over or quit. It opens on the live view, drawn from the session's events (`feed`), or on
+    the status card when it has no session on record. Enter opens the session in the browser, c the card, w the live view, q ends the
+    pane."""
     out = out or sys.stdout
-    said = None
-    while True:
-        out.write("\x1b[H\x1b[2J" + pane_text(name, said=said, every=every) + "\n")
-        out.flush()
-        try:
-            beat(name)
-        except OSError:
-            pass
-        worker = ledger.get(name) or {}
-        if worker.get("state") != "live":
-            return 0
-        if rounds is not None:
-            rounds -= 1
-            if rounds <= 0:
-                return 0
-        key = key_within(every)
-        if key is None:  # no key: a redraw, what was said stays
-            continue
-        action, said = pane_key(key, worker)
-        if action == "quit":
+    worker, record, read_at, said, drawn = ledger.get(name) or {}, {}, None, None, None
+    if feed is None and worker.get("cloud_session"):
+        feed = _cloudlive.Feed(worker["cloud_session"])
+    live = feed is not None
+    if live:
+        feed.start()
+    out.write(CLEAR)
+    try:
+        while True:
+            if read_at is None or time.monotonic() - read_at >= every:  # the live view redraws oftener than the ledger is read
+                worker, read_at = ledger.get(name) or {}, time.monotonic()
+                record = _record(name, worker) if live else {}
+            here = worker.get("state") == "live" and is_cloud(worker)
+            if live and here:
+                size = shutil.get_terminal_size((100, 40))
+                text = "\n".join(live_view(name, worker, record, feed, size[0], size[1], said))
+            else:
+                text = pane_text(name, said=said, every=every)
+            if text != drawn:
+                out.write(_frame(text))
+                out.flush()
+                drawn = text
             try:
-                store.write_json(_quit_marker(name), {"at": time.time()})
+                beat(name)
             except OSError:
                 pass
-            out.write("\x1b[H\x1b[2J")
-            out.flush()
-            return 0
-        if action == "open":
-            said = opener(link_of(worker))
-        elif action == "watch":
-            out.write(f"\x1b[H\x1b[2Jopening {name}'s cloud session...\n")
-            out.flush()
-            attach(attach_argv(worker), worker.get("repo") or None)
-            said = None
+            if not here:
+                return 0
+            if rounds is not None:
+                rounds -= 1
+                if rounds <= 0:
+                    return 0
+            key = key_within(LIVE_EVERY if live else every)
+            if key is None:  # no key: a redraw, what was said stays
+                continue
+            action, said, read_at = *pane_key(key, worker), None
+            if action == "quit":
+                try:
+                    store.write_json(_quit_marker(name), {"at": time.time()})
+                except OSError:
+                    pass
+                out.write(CLEAR)
+                out.flush()
+                return 0
+            if action == "open":
+                said = opener(link_of(worker))
+            elif action == "card" and live:
+                live = False
+                feed.stop(wait=0)
+            elif action == "live" and not live:
+                feed = feed or _cloudlive.Feed(worker["cloud_session"])
+                feed.start()
+                live = True
+    finally:
+        if feed is not None:
+            feed.stop()
 
 
 def _pane_configure(p):
     p.add_argument("worker")
-    p.add_argument("--once", action="store_true", help="print it once and exit")
+    p.add_argument("--once", action="store_true", help="print its status card once and exit")
 
 
 def _pane_run(args):
@@ -796,10 +829,10 @@ def _pane_run(args):
         return 0
     _quit_marker(args.worker).unlink(missing_ok=True)
     _beating(args.worker, PANE_EVERY)
-    with _Keys() as keys:
-        return serve_pane(args.worker, attach=lambda argv, cwd: _attach(argv, cwd, keys))
+    with _Keys():
+        return serve_pane(args.worker)
 
 
 def commands():
-    return {"cloud-pane": caps.Command("a cloud worker's Rex window: its live session, then its status and link",
+    return {"cloud-pane": caps.Command("a cloud worker's Rex window: its session live, or its status card",
                                        _pane_configure, _pane_run)}

@@ -5,6 +5,8 @@ import contextlib
 import io
 import json
 import os
+import re
+import shlex
 import time
 from unittest import mock
 
@@ -26,6 +28,27 @@ GOAL = "C is done when the thing is fixed, make check passes, and a report is fi
 def _report_message(status="DONE", verify="make check -> pass", **more):
     body = {"status": status, "verify": verify, "decisions": [], "concerns": [], "summary": "fixed it", **more}
     return ["-m", f"athena report: {status}", "-m", "ATHENA-REPORT " + json.dumps(body)]
+
+
+def frames(shown) -> list:
+    """What a pane drew, one text per redraw, its styles aside."""
+    return [re.sub(r"\x1b\[[0-9;]*[mKJ]", "", part) for part in shown.getvalue().split("\x1b[H") if part and part != "\x1b[2J"]
+
+
+class FakeFeed:
+    trouble, loaded = None, True
+
+    def __init__(self):
+        self.started = self.stopped = 0
+
+    def shown(self):
+        return [{"kind": "call", "what": "Claude calls Bash", "at": "2026-12-31 09:30", "text": '{"command":"make check"}'}]
+
+    def start(self):
+        self.started += 1
+
+    def stop(self, wait=5):
+        self.stopped += wait > 0
 
 
 class Cloud(Case):
@@ -436,14 +459,15 @@ class Panes(Cloud):
         """[(space, window, label, argv)] of every window running a cloud pane."""
         return [(space, block["window"], found["windows"].get(block["window"]), block["argv"])
                 for space, found in self.fake()["spaces"].items() for block in found["blocks"].values()
-                if "cloud-pane" in block["argv"]]
+                if "cloud-pane" in " ".join(block["argv"])]
 
     def test_spawn_makes_its_window_with_a_cloud_mark_in_its_repos_session(self):
         out = self.launch()
         [(space, window, label, argv)] = self.pane_windows()
         self.assertEqual(label, f"\u2601 {NAME}")
-        self.assertEqual(argv[-2:], ["cloud-pane", NAME])
-        self.assertIn(f"ATHENA_STATE_DIR={store.state_dir()}", argv)
+        self.assertEqual(argv[:2], ["/bin/sh", "-c"], "a shell in front, so the tab shows no Python icon")
+        self.assertTrue(argv[2].endswith(f"cloud-pane {NAME}; exit $?"), argv[2])
+        self.assertIn(f"ATHENA_STATE_DIR={store.state_dir()}", shlex.split(argv[2]))
         self.assertEqual(self.fake()["spaces"][space]["label"], self.repo_path.name, "the repo's own session")
         pane = ledger.get(NAME)["cloud_pane"]
         self.assertEqual((pane["space"], pane["window"]), (space, window))
@@ -473,7 +497,7 @@ class Panes(Cloud):
         out = self.cli("cloud-pane", NAME, "--once")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         for words in (f"\u2601 {NAME}  cloud session", f"branch   {BRANCH}", "state    working", "report   none yet",
-                      f"session  {URL}", "Enter open in browser", "w watch live here", "q quit", "every 5s"):
+                      f"session  {URL}", "Enter open in browser", "w live view", "q quit", "every 5s"):
             self.assertIn(words, out.stdout)
 
     def test_the_pane_shows_the_report_once_it_lands(self):
@@ -492,34 +516,47 @@ class Panes(Cloud):
         def meanwhile(timeout):
             store.write_json(target, {**store.read_dict(target), "state": "idle-unreported", "summary": "stuck on a test"})
             return None
+        ledger.append("update", NAME, cloud_session=None)  # nothing to show live: it opens on the card
         self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=meanwhile, rounds=2), 0)
-        first, second = shown.getvalue().split("\x1b[H\x1b[2J")[1:]
+        first, second = frames(shown)
         self.assertIn("working", first)
         self.assertNotIn("stuck on a test", first)
         self.assertIn("idle-unreported", second)
         self.assertIn("stuck on a test", second)
         self.assertTrue(store.path("run", f"cloud-pane-{NAME}.beat").exists())
 
+    def test_it_opens_on_the_session_live_with_the_status_on_top(self):
+        self.launch()
+        shown, feed = io.StringIO(), FakeFeed()
+        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: None, feed=feed, rounds=2)
+        text = frames(shown)[0]
+        for words in (f"\u2601 {NAME}", "working", BRANCH, "report  none yet", "c status card", "make check"):
+            self.assertIn(words, text)
+        self.assertEqual((feed.started, feed.stopped), (1, 1), "its reader never outlives the pane")
+
     def test_enter_opens_the_session_link_in_the_browser(self):
         self.launch()
         opened, keys, shown = [], iter(["\n", None]), io.StringIO()
-        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys),
-                         opener=lambda url: opened.append(url) or f"opened {url}",
-                         attach=lambda argv, cwd: self.fail("attached"), rounds=3)
+        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys), feed=FakeFeed(),
+                         opener=lambda url: opened.append(url) or f"opened {url}", rounds=3)
         self.assertEqual(opened, [URL])
-        self.assertIn(f"opened {URL}", shown.getvalue().split("\x1b[H\x1b[2J")[-1])
+        self.assertIn(f"opened {URL}", frames(shown)[-1])
 
-    def test_w_opens_the_live_session_and_quitting_it_comes_back(self):
+    def test_c_shows_the_card_and_w_the_live_view_again(self):
         self.launch()
-        attached, keys = [], iter(["w", None])
-        cloud.serve_pane(NAME, every=0, out=io.StringIO(), key_within=lambda timeout: next(keys),
-                         opener=lambda url: self.fail("opened"), attach=lambda argv, cwd: attached.append((argv, cwd)), rounds=3)
-        self.assertEqual(attached, [([os.environ["ATHENA_CLAUDE"], "--cloud", "session_01AbCdEf"], str(self.repo_path))])
+        keys, shown, feed = iter(["c", "w", None]), io.StringIO(), FakeFeed()
+        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys), feed=feed, rounds=3)
+        live, card, again = frames(shown)
+        self.assertIn("make check", live)
+        self.assertIn(f"session  {URL}", card)
+        self.assertNotIn("make check", card)
+        self.assertIn("make check", again)
+        self.assertEqual(feed.started, 2)
 
     def test_q_ends_the_pane_and_the_watch_and_doctor_leave_it_closed(self):
         self.launch()
         keys = iter(["q"])
-        self.assertEqual(cloud.serve_pane(NAME, every=0, out=io.StringIO(), key_within=lambda timeout: next(keys)), 0)
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=io.StringIO(), key_within=lambda timeout: next(keys), feed=FakeFeed()), 0)
         self.assertTrue(cloud.pane_quit(NAME))
         now = time.time() + 3600
         self.assertIsNone(cloud.pane_trouble(caps.CTX.backend, NAME, ledger.get(NAME), now))
@@ -531,7 +568,7 @@ class Panes(Cloud):
         self.launch()
         retire.retire(caps.CTX, NAME)
         shown = io.StringIO()
-        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda t: self.fail("waited")), 0)
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda t: self.fail("waited"), feed=FakeFeed()), 0)
         self.assertIn(f"{NAME} is retired", shown.getvalue())
 
     def test_retire_closes_its_window(self):

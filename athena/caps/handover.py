@@ -9,7 +9,6 @@ reports, thread and items carry over. Its conversation comes with `claude --tele
 starts from its brief and a summary of the session. A failure before its Claude is up puts it back as the cloud worker it was.
 """
 import json
-import os
 import sys
 import time
 import uuid
