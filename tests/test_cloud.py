@@ -837,6 +837,33 @@ class WorkFolder(Cloud):
             _cloudwork.publish(self.repo_path)
         self.assertNotIn("push", [call.args[1] for call in asked.call_args_list])
 
+    def test_two_first_workers_at_once_both_launch(self):
+        """Seen live: the one whose push came second was refused, though the ref it wanted was there by then."""
+        real, seen = gitops.git, []
+
+        def other_first(repo, *args, **more):
+            out = real(repo, *args, **more)
+            if args[0] == "ls-remote" and not seen:
+                seen.append(out)
+                blob = real(self.origin, "hash-object", "-w", "--stdin", stdin=_cloudwork.HELPER.read_text())
+                real(self.origin, "update-ref", _cloudwork.helper_ref(self.repo_path), blob)
+            elif args[0] == "push" and _cloudwork.REFS in args[-1]:
+                raise gitops.GitError("cannot lock ref: reference already exists")
+            return out
+        with mock.patch.object(gitops, "git", other_first):
+            _cloudwork.publish(self.repo_path)
+        self.assertEqual(seen, [""])
+
+    def test_a_push_that_fails_with_no_helper_there_is_said(self):
+        real = gitops.git
+
+        def refused(repo, *args, **more):
+            if args[0] == "push":
+                raise gitops.GitError("no access")
+            return real(repo, *args, **more)
+        with mock.patch.object(gitops, "git", refused), self.assertRaisesRegex(gitops.GitError, "no access"):
+            _cloudwork.publish(self.repo_path)
+
     def test_a_public_repo_is_launched_as_no_note_is_pushed_anywhere(self):
         github_says(self, "PUBLIC")
         self.launch()

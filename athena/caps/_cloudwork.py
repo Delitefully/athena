@@ -43,7 +43,11 @@ def publish(repo):
     ref = helper_ref(repo)
     if not gitops.git(repo, "ls-remote", "origin", ref, fetches=True, timeout=60):
         blob = gitops.git(repo, "hash-object", "-w", "--stdin", stdin=HELPER.read_text())
-        gitops.git(repo, "push", "--quiet", "origin", f"{blob}:{ref}", fetches=True)
+        try:
+            gitops.git(repo, "push", "--quiet", "origin", f"{blob}:{ref}", fetches=True)
+        except gitops.GitError:  # another worker's launch put it there meanwhile, the same file by its name
+            if not gitops.git(repo, "ls-remote", "origin", ref, fetches=True, timeout=60):
+                raise
 
 
 def setup_command(repo, name, branch, late=False) -> str:
