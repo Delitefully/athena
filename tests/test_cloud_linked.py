@@ -101,6 +101,20 @@ class Launch(Linked):
         self.assertIn("Fix the thing", self.first_message())
 
 
+class Model(Linked):
+    def test_the_runners_claude_gets_the_workers_model_and_effort_and_the_keeper_none(self):
+        self.launch(environment=HOSTED, effort="max")
+        self.assertNotIn("arg --model", self.said())
+        asked = []
+        worker = {**ledger.get(NAME), "name": NAME}
+        link = cloudlink.Link(NAME, worker, remote=lambda argv, input=None, timeout=None: asked.append(argv) or (0, json.dumps({"runner": "r"})))
+        with mock.patch.object(cloudlink, "node_of", return_value={"name": "n", "ip": "100.64.0.9"}), \
+                mock.patch.object(cloudlink, "run_on", return_value=(0, "")):
+            cloudlink.ensure(NAME, worker, link)
+        told = next(argv for argv in asked if argv[0] == "ensure")
+        self.assertEqual((told[told.index("--model") + 1], told[told.index("--effort") + 1]), ("opus", "max"))
+
+
 class Messages(Linked):
     def setUp(self):
         super().setUp()

@@ -70,8 +70,12 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
   in words, and how to work from there: keep every work item in its work folder (below), commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
-- **Refusals.** An origin that isn't on GitHub. A repo with nobody to commit as (see **Whose commits**). `--agent pi`, `--ultracode`, `--model` and `--effort`: `claude --cloud`
-  documents no way to pass them, so they are refused rather than dropped. A goal or prompt is required. A `claude --cloud`
+- **Model.** The worker runs on `--model` and `--effort`, else athena's configured `model` and `effort`, like a local one; the
+  ledger keeps both, and a handover goes on with them. They are passed to `claude --cloud` as its own flags. Claude Code's docs
+  don't say it takes them there, but 2.1.358 does. For a [linked cloud worker](#a-linked-cloud-worker-athena-cloud-link) they go
+  to the Claude in the runner's terminal, which is the worker; the session's own Claude only keeps the VM awake and runs on Claude
+  Code's default.
+- **Refusals.** An origin that isn't on GitHub. A repo with nobody to commit as (see **Whose commits**). `--agent pi` and `--ultracode`. A goal or prompt is required. A `claude --cloud`
   that exits non-zero fails the launch, and a session that says the branch is not on GitHub is refused too.
 - **Ledger.** `cloud: true`, `session_url` and `cloud_session`, `environment` when one was given, and `path` empty. `claude --cloud` prints `Created cloud
   session: <title>`, then `View: https://claude.ai/code/session_…`, and exits; spawn takes the first such link. Its output

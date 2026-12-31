@@ -320,7 +320,8 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
 def _land(ctx, backend, name, worker, repo, branch, path, pushed, packed, fresh, text, model, effort, setup, force, timeout, say) -> dict:
     """Steps 4 to 6, on this Mac, each undone if a later one fails before its Claude is up."""
     spawn = ctx.cap("spawn")
-    record = {"repo": str(repo), "branch": branch, "model": model or config.get("model"), "effort": effort or config.get("effort"),
+    record = {"repo": str(repo), "branch": branch, "model": model or worker.get("model") or config.get("model"),
+              "effort": effort or worker.get("effort") or config.get("effort"),
               "backend": backend.name, "label": worker.get("label") or name}
     status = None
     try:

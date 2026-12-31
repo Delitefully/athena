@@ -165,6 +165,11 @@ class Moves(Handover):
         self.assertTrue((self.state / "settings" / f"{NAME}.json").is_file())
         self.assertIn("ATHENA_WORKER=c", self.launched())
 
+    def test_it_goes_on_with_the_model_it_ran_on(self):
+        ledger.append("update", NAME, model="fable", effort="low")
+        self.hand()
+        self.assertIn("--model fable --effort low", self.launched())
+
     def test_the_ledger_entry_flips_and_keeps_the_rest(self):
         thread = {"channel": "C1", "ts": "1.2"}
         ledger.append("update", NAME, slack_thread=thread, no_pr=True)

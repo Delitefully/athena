@@ -203,11 +203,13 @@ def _on_terminal(argv, cwd, timeout):
 PERMISSION_MODE = "auto"  # a cloud session has no one at it to answer a permission prompt, so it starts in auto mode
 
 
-def launch_argv(text, environment=None) -> list:
-    """The command that makes the session: the task, the permission mode it starts in, then the cloud environment it runs on,
-    if one was named. Without `--permission-mode`, the session would start in the mode Claude Code picks for it (Accept edits),
+def launch_argv(text, environment=None, model=None, effort=None) -> list:
+    """The command that makes the session: the task, the permission mode it starts in, its model and effort, then the cloud
+    environment it runs on, if one was named. `claude --cloud` takes `--model` and `--effort` (seen live on 2.1.358; its docs don't
+    say so), and without them a session runs on a default of Claude Code's own. Without `--permission-mode`, the session would start in the mode Claude Code picks for it (Accept edits),
     where it stalls on a prompt no one is there to answer."""
     return [*_claude(), "--cloud", text, "--permission-mode", PERMISSION_MODE,
+            *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
             *(["--environment", environment] if environment and not launch_settings(environment) else [])]
 
 
@@ -237,7 +239,7 @@ def _write_launch_settings(place, environment):
         json.dump(held, f)
 
 
-def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None) -> dict:
+def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None, model=None, effort=None) -> dict:
     """`claude --cloud "<task>"` (with `--environment <id>` when one is given), run in a throwaway worktree on the branch, which is
     removed whatever happens. A local branch of
     that name is used if there is one (it must match origin's), else one is made tracking origin's."""
@@ -262,7 +264,7 @@ def launch(repo, branch, text, timeout=LAUNCH_TIMEOUT, environment=None) -> dict
                 pass
         _write_launch_settings(place, environment)
         try:
-            code, said, why = _on_terminal(launch_argv(text, environment), place, timeout)
+            code, said, why = _on_terminal(launch_argv(text, environment, model, effort), place, timeout)
         except OSError as exc:
             raise CloudError(f"`claude --cloud` did not run: {exc}")
         if why == "timeout":
