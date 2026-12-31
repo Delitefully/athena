@@ -4,6 +4,9 @@ The rule: every work item of a cloud worker stays inside its checkout, and what 
 Code reads no settings of athena's in a cloud session (`--settings` with `--cloud` is dropped, and only a repo's own committed
 `.claude/settings.json` is read), so the worker installs the guard itself, in its VM, from cloud/workdir.py, which spawn puts on the
 side branch. A ref outside refs/heads can't be used: the cloud's GitHub proxy refuses the push.
+
+That branch is as public as its repository, and work notes are never public: `check_private` refuses a public one, or one it can't
+tell about, before a spawn or a handover pushes anything.
 """
 import io
 import json
@@ -13,7 +16,8 @@ import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
-from athena.kernel import gitops, store
+from athena.cli import UserError
+from athena.kernel import gitops, lab, store, world
 
 HELPER = store.ROOT / "cloud" / "workdir.py"
 FOLDER = ".athena"
@@ -23,6 +27,34 @@ AUTHOR = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key
 
 def side_branch(name) -> str:
     return f"athena-work/{name}"
+
+
+class NotPrivate(UserError):
+    pass
+
+
+def visibility(slug) -> str:
+    """PRIVATE, INTERNAL or PUBLIC, as GitHub says it now. NotPrivate when it doesn't say: unknown is never taken for private."""
+    try:
+        done = world.run("gh", "repo", "view", slug, "--json", "visibility", "--jq", ".visibility", timeout=30)
+        said, why = done.stdout.strip().upper(), done.stderr.strip()[:200] or f"gh exited {done.returncode}"
+    except (OSError, subprocess.SubprocessError, lab.Refused) as exc:
+        said, why = "", str(exc)
+    if said not in ("PRIVATE", "INTERNAL", "PUBLIC"):
+        raise NotPrivate(f"could not tell whether {slug} is public ({why}), and a cloud worker's notes are pushed there: nothing was "
+                         "started. Once `gh repo view` works, run this again, or pass --allow-public-workdir to go on regardless")
+    return said
+
+
+def check_private(repo, allow_public=False):
+    """Before anything is pushed: a cloud worker's `.athena/` goes to a branch of this repository, readable by all who can read it."""
+    if allow_public:
+        return
+    slug = gitops.github_slug(repo)
+    if not slug or visibility(slug) == "PUBLIC":
+        raise NotPrivate(f"{slug or repo} is a public repository, and a cloud worker's notes ({FOLDER}/) are pushed to a branch of it, "
+                         "where anyone could read them: nothing was started. Run the work locally, or pass --allow-public-workdir if "
+                         "its notes may be public")
 
 
 def _tracking(name) -> str:

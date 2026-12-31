@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from harness import Case, git
+from test_cloud import github_says
 
 from athena.caps import _cloudevents, _cloudwork, cloud, handover, retire, spawn, status, watch
 from athena.cli import UserError
@@ -37,6 +38,7 @@ class Handover(Case):
             folder.mkdir(parents=True)
         self.asked, self.told, self.goals, self.begun = [], [], [], []
         self.write_config(worktree_root=str(self.tmp / "trees"))
+        github_says(self, "PRIVATE")
         for target, name, value in (
                 (gitops, "github_slug", lambda repo: "acme/web"),
                 (cloud, "launch", lambda *a, **k: {"session_url": URL, "cloud_session": SESSION, "said": ""}),
@@ -243,6 +245,24 @@ class PushWait(Handover):
         with self.assertRaisesRegex(UserError, f"did not finish its push in .*still at .*never came.*still a cloud worker.*{URL}"):
             self.hand()
         self.untouched()
+
+    def test_a_public_repo_is_refused_before_the_worker_is_asked_or_anything_pushed(self):
+        before = git(self.origin, "for-each-ref")
+        for answer, words in (("PUBLIC", "acme/web is a public repository"), (None, "could not tell whether acme/web is public")):
+            github_says(self, answer)
+            with self.subTest(answer=answer), self.assertRaisesRegex(UserError, words):
+                self.hand()
+        self.assertEqual((self.told, git(self.origin, "for-each-ref")), ([], before))
+        self.untouched()
+
+    def test_a_public_repo_is_handed_over_only_with_the_flag_given_now_or_at_spawn(self):
+        github_says(self, "PUBLIC")
+        ledger.append("update", NAME, public_workdir=True)
+        self.assertEqual(self.hand()[0]["conversation"], "teleported")
+
+    def test_the_flag_at_the_handover_is_enough(self):
+        github_says(self, "PUBLIC")
+        self.assertEqual(self.hand(allow_public_workdir=True)[0]["conversation"], "teleported")
 
     def test_an_earlier_handovers_record_does_not_count(self):
         self.cloud_hears({}, handover.ask_text(NAME, BRANCH, "earlier"))

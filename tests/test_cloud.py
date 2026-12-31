@@ -32,6 +32,14 @@ def _report_message(status="DONE", verify="make check -> pass", **more):
     return ["-m", f"athena report: {status}", "-m", "ATHENA-REPORT " + json.dumps(body)]
 
 
+def github_says(case, visibility):
+    """`gh repo view` answers with this visibility, or fails when it is None."""
+    script = case.stubs / "gh"
+    answer = f"echo {visibility}" if visibility else "echo 'not signed in' >&2; exit 1"
+    script.write_text(f'#!/bin/sh\necho "gh $*" >> "$ATHENA_WORLD_CALLS"\n[ "$1 $2" = "repo view" ] && {{ {answer}; }}\nexit 0\n')
+    script.chmod(0o755)
+
+
 def frames(shown) -> list:
     """What a pane drew, one text per redraw, its styles aside."""
     return [re.sub(r"\x1b\[[0-9;]*[mKJ]", "", part) for part in shown.getvalue().split("\x1b[H") if part and part != "\x1b[2J"]
@@ -79,6 +87,7 @@ class Cloud(Case):
         config.reset()
         self.brief = self.tmp / "brief.md"
         self.brief.write_text(BRIEF)
+        github_says(self, "PRIVATE")
         self.github = mock.patch.object(gitops, "github_slug", return_value="acme/web")
         self.github.start()
         self.addCleanup(self.github.stop)
@@ -787,6 +796,46 @@ class EventsReader(Case):
         for module in manifest["modules"]:
             self.assertTrue((_cloudevents.MOD / "hooks" / module).is_file(), module)
         self.assertTrue(_cloudwork.HELPER.is_file())
+
+
+class PublicRepos(Cloud):
+    """A cloud worker's notes are pushed to a branch of the repository, so a public one is refused before anything is made."""
+    def refs(self):
+        return gitops.git(self.origin, "for-each-ref", "--format=%(refname)").splitlines()
+
+    def test_a_public_repo_is_refused_with_nothing_pushed_started_or_recorded(self):
+        github_says(self, "PUBLIC")
+        before = self.refs()
+        with self.assertRaisesRegex(UserError, "acme/web is a public repository.*nothing was started.*--allow-public-workdir"):
+            self.launch()
+        self.assertEqual((self.refs(), self.said(), ledger.get(NAME)), (before, "", None))
+
+    def test_a_private_or_internal_one_is_launched(self):
+        for name, visibility in (("p", "PRIVATE"), ("i", "INTERNAL")):
+            github_says(self, visibility)
+            self.launch(name=name, branch=f"t/{name}")
+            self.assertIn(f"refs/heads/athena-work/{name}", self.refs())
+            self.assertNotIn("public_workdir", ledger.get(name))
+        self.assertIn("gh repo view acme/web --json visibility --jq .visibility", self.world_calls())
+
+    def test_one_that_cant_be_told_is_refused_as_a_public_one(self):
+        for answer in (None, "", "WHATEVER"):
+            github_says(self, answer)
+            with self.subTest(answer=answer), self.assertRaisesRegex(UserError, "could not tell whether acme/web is public"):
+                self.launch()
+        self.assertEqual((self.said(), ledger.get(NAME)), ("", None))
+
+    def test_the_flag_launches_there_and_is_kept_on_record(self):
+        github_says(self, "PUBLIC")
+        self.launch(allow_public_workdir=True)
+        self.assertTrue(ledger.get(NAME)["public_workdir"])
+
+    def test_the_flag_is_for_cloud_workers_alone(self):
+        with self.assertRaisesRegex(UserError, "--allow-public-workdir needs --cloud"):
+            spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1, allow_public_workdir=True)
+        github_says(self, "PUBLIC")
+        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+        self.assertEqual(ledger.get("l")["state"], "live", "a local worker on a public repo is launched as before")
 
 
 class WorkFolder(Cloud):

@@ -242,7 +242,7 @@ def _start(backend, name, worker, path, brief, record, session, timeout):
 
 
 def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, goal=None, model=None, effort=None, setup=True, force=False,
-             force_budget=False, timeout=180.0, say=print) -> dict:
+             force_budget=False, timeout=180.0, say=print, allow_public_workdir=False) -> dict:
     spawn, cloud = ctx.cap("spawn"), ctx.cap("cloud")
     if not spawn or not cloud:
         raise HandoverError("a handover needs the spawn and cloud capabilities, and one is off (rex.caps)")
@@ -258,6 +258,7 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         if not worker.get("cloud_session"):
             raise HandoverError(f"{name} has no cloud session on record, so it can't be asked to push")
         repo, branch = Path(worker["repo"]), worker["branch"]
+        _cloudwork.check_private(repo, allow_public_workdir or bool(worker.get("public_workdir")))
         spawn.check_launch("claude", force_budget)
         spawn.check_room(1, force_budget)
         spawn._check_capacity(name, force, moving=True)
@@ -351,6 +352,8 @@ def _configure(p):
     p.add_argument("--push-timeout", type=float, default=PUSH_TIMEOUT, metavar="SECONDS", help=f"how long to wait for its push (default {PUSH_TIMEOUT})")
     p.add_argument("--temporary", action="append", default=[], metavar="PATH",
                    help="a file or folder of its, as the refusal names it, that may be lost (repeatable)")
+    p.add_argument("--allow-public-workdir", action="store_true",
+                   help="on a public repository: hand over although its .athena/ notes will be public there")
     p.add_argument("--fresh", action="store_true", help="start a new conversation from its brief and a summary, without teleport")
     p.add_argument("--goal", help="its /goal condition here (default: the one it was launched with)")
     p.add_argument("--model")
@@ -365,7 +368,7 @@ def _configure(p):
 def _run(args):
     say = (lambda text: print(text, file=sys.stderr)) if args.json else (lambda text: print(text, flush=True))
     out = handover(caps.CTX, args.name, args.push_timeout, args.temporary, args.fresh, args.goal, args.model, args.effort,
-                   not args.no_setup, args.force, args.force_budget, args.timeout, say)
+                   not args.no_setup, args.force, args.force_budget, args.timeout, say, args.allow_public_workdir)
     if args.json:
         print(json.dumps(out, indent=1))
         return 3 if out.get("pending") else 0

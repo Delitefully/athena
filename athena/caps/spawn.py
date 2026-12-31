@@ -245,9 +245,11 @@ def _wait_started(backend, record, timeout):
 def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, linear=None, title=None, model=None,
           effort=None, force=False, setup=True, ultracode=False, workflow_size=None, brief_check=True, gate=True,
           fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude", no_pr=False,
-          start=None, cloud=False, environment=None) -> dict:
+          start=None, cloud=False, environment=None, allow_public_workdir=False) -> dict:
     repo = Path(os.path.expanduser(str(repo))).resolve()
     agent = agent or "claude"
+    if allow_public_workdir and not cloud:
+        raise SpawnError("--allow-public-workdir needs --cloud: a local worker's notes are never pushed")
     if environment is not None and not cloud:
         raise SpawnError("--environment needs --cloud: it names the Claude Code cloud environment a cloud session runs on")
     if environment is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", environment):
@@ -290,7 +292,7 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         raise SpawnError(f"--start {start}: no such commit in {repo}")
     if cloud:
         return _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
-                            environment)
+                            environment, allow_public_workdir)
     path = worktree_path(repo, branch)
     if path.exists():
         raise SpawnError(f"{path} already exists; retire the old worker first")
@@ -461,7 +463,7 @@ def _check_cloud(agent, ultracode, model, effort, goal, prompt):
 
 
 def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
-                 environment=None) -> dict:
+                 environment=None, allow_public_workdir=False) -> dict:
     """The branch pushed, then `claude --cloud` with the brief and goal as its task, on `environment` when one is given. Nothing local stays but its Rex window, `☁ <name>`
     in its repo's session, which shows the session: no worktree. It counts toward the cloud limit, not the local worker cap or this
     Mac's budget."""
@@ -471,6 +473,7 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     slug = gitops.github_slug(repo)
     if not slug:
         raise SpawnError(f"--cloud needs {repo.name}'s origin on GitHub: a cloud session clones it from there")
+    _cloudwork.check_private(repo, allow_public_workdir)
     brief_text = with_preferences(Path(os.path.expanduser(str(brief_path))).read_text()) if brief_path else ""
     base = gitops.default_branch(repo)
     text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr)
@@ -479,6 +482,8 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     record.update({key: value for key, value in (("goal", goal), ("first_prompt", prompt)) if value})  # a handover gives it again
     if no_pr:
         record["no_pr"] = True
+    if allow_public_workdir:
+        record["public_workdir"] = True
     if environment:
         record["environment"] = environment
     if skipped:
@@ -668,6 +673,8 @@ def _configure(p):
     p.add_argument("--environment", metavar="ID",
                    help="with --cloud: the Claude Code cloud environment its session runs on, passed to `claude --cloud "
                         "--environment` as written; only self-hosted ccpool_... ids work")
+    p.add_argument("--allow-public-workdir", action="store_true",
+                   help="with --cloud on a public repository: launch although the worker's .athena/ notes will be public there")
     p.add_argument("--slack-thread", metavar="CHANNEL:TS",
                    help="link the worker to this Slack thread, whose root's status reaction athena then keeps (athena thread)")
     p.add_argument("--json", action="store_true")
@@ -697,7 +704,7 @@ def _run(args):
                 args.model, args.effort, args.force, not args.no_setup, args.ultracode, args.workflow_size,
                 not args.skip_brief_check, not args.no_gate, not args.no_fetch, args.timeout,
                 force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start, cloud=args.cloud,
-                environment=args.environment)
+                environment=args.environment, allow_public_workdir=args.allow_public_workdir)
     if threads:
         try:
             threads.link(f"worker:{args.name}", *thread)
