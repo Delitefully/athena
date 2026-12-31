@@ -147,6 +147,10 @@ class Moves(Handover):
         self.assertEqual(store.read_dict(store.path("workers", f"{NAME}.json"))["last_report"]["concerns"], ["needs a key"])
         self.assertIn("- concerns: ['needs a key']", handover.session_file(NAME).read_text())
 
+    def test_its_notes_are_no_workers_brief(self):
+        for path in (handover.note_file(NAME), handover.session_file(NAME)):
+            self.assertFalse(store.valid_name(path.stem), path.name)
+
     def test_its_goal_goes_out_again_as_a_local_goal(self):
         self.hand()
         self.assertEqual(len(self.goals), 1)
@@ -295,7 +299,7 @@ class PushWait(Handover):
             (self.vm_home / "probe" / f"d{n % 5}").mkdir(parents=True, exist_ok=True)
             (self.vm_home / "probe" / f"d{n % 5}" / f"{n}.txt").write_text("x\n")
         self.final = " --rest-is-temporary"
-        with self.assertRaisesRegex(UserError, f"{self.vm_home}/probe/\n"):
+        with self.assertRaisesRegex(UserError, f"{self.vm_home}/probe/d4/\n"):
             self.hand()
         self.assertEqual(self.hand(temporary=[f"{self.vm_home}/probe"])[0]["conversation"], "teleported")
 

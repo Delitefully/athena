@@ -129,12 +129,13 @@ def summary_of(events, report) -> str:
 
 
 def note_file(name) -> Path:
-    """What changed for it, beside its brief: in the worktree, git would ignore it, and every retire would ask about it."""
-    return store.path("briefs", f"{name}-handover.md")
+    """What changed for it, beside its brief: in the worktree, git would ignore it, and every retire would ask about it. No worker's
+    name has a dot, so no worker's brief is ever at these two."""
+    return store.path("briefs", f"{name}.handover.md")
 
 
 def session_file(name) -> Path:
-    return store.path("briefs", f"{name}-cloud-session.md")
+    return store.path("briefs", f"{name}.cloud-session.md")
 
 
 def _write_notes(name, worker, path, record, restored, teleported, report):

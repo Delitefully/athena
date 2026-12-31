@@ -129,7 +129,16 @@ class Outside(Vm):
             self.write(self.home / "scratch" / "node_modules" / "x" / f"{n}.js")
         self.write(self.home / "a.md")
         listed = [line.strip() for line in self.run_it("outside").stdout.splitlines() if line.startswith("  ")]
-        self.assertEqual(listed, [str(self.home / "a.md"), f"{self.home}/data/"])
+        self.assertEqual(listed, [str(self.home / "a.md"), f"{self.home}/data/raw/"])
+
+    def test_a_file_beside_a_full_folder_keeps_its_own_line(self):
+        self.run_it("setup")
+        for n in range(25):
+            self.write(self.work.parent / "probe" / f"d{n}" / "x.txt")
+            self.write(self.home / "stuff" / "raw" / f"{n}.csv")
+        strays = [self.write(self.work.parent / "research.md"), self.write(self.home / "stuff" / "plan.md")]
+        listed = [line.strip() for line in self.run_it("outside").stdout.splitlines() if line.startswith("  ")]
+        self.assertEqual(listed, sorted([f"{self.work.parent}/probe/", f"{self.home}/stuff/raw/", *map(str, strays)]))
 
     def test_late_looks_back_to_the_clone(self):
         stray = self.write(self.home / "notes.md")

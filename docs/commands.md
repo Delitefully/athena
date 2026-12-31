@@ -169,7 +169,7 @@ athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] 
    the system prompt the cloud recorded, so it starts with `--system-prompt-snapshot off`, and the worker rules hold. If teleport
    fails (it needs a claude.ai sign-in on the session's own account), or with `--fresh`, a new conversation starts from the
    brief and a summary made from the session's events and last report. Either way its goal goes out again as a local `/goal`. The
-   summary and a note of what changed are beside its brief, `briefs/<name>-cloud-session.md` and `briefs/<name>-handover.md`.
+   summary and a note of what changed are beside its brief, `briefs/<name>.cloud-session.md` and `briefs/<name>.handover.md`.
 7. **Leaves the cloud session.** Its cloud window closes and its link is printed, to archive by hand (see **Retire** above).
    It was told to stop, so only the local copy pushes.
 

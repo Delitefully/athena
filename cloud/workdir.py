@@ -170,20 +170,19 @@ def outside():
 
 
 def gathered(paths):
-    """The same list, a folder with MANY of them as one entry: the highest such folder below the home folder or the disk's own."""
-    home, counts = os.path.realpath(os.path.expanduser("~")), {}
-
-    def folders(path):
-        base = home if under(path, home) else os.path.join(TOP, os.path.relpath(path, TOP).split("/")[0])
-        at, out = os.path.dirname(path.rstrip("/")), []
-        while under(at, base) and at != base:
-            out.append(at)
+    """The same list, with a folder that holds MANY of them as one entry. The deepest first, so a file beside such a folder keeps its
+    own line, and never the home folder, a folder of the disk's own or one that holds the checkout."""
+    home, inside, left = os.path.realpath(os.path.expanduser("~")), {}, set(paths)
+    for path in left:
+        at = os.path.dirname(path.rstrip("/"))
+        while os.path.dirname(at) not in (at, TOP) and at not in (home, TOP) and not under(ROOT, at):
+            inside.setdefault(at, set()).add(path)
             at = os.path.dirname(at)
-        return out[::-1]
-    for path in set(paths):
-        for folder in folders(path):
-            counts[folder] = counts.get(folder, 0) + 1
-    return sorted({next((f + "/" for f in folders(path) if counts[f] >= MANY), path) for path in paths})
+    for folder in sorted(inside, key=lambda f: -f.count("/")):
+        here = inside[folder] & left
+        if len(here) >= MANY:
+            left = (left - here) | {folder + "/"}
+    return sorted(left)
 
 
 def skipped(folder):
