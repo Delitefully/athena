@@ -34,8 +34,11 @@ class FakeSession:
     def __init__(self):
         self.events, self.trouble, self.closed = [{"kind": "told", "what": "message to Claude", "at": None, "text": "Fix the thing"}], None, 0
 
-    def printed(self, text):
-        self.events.append({"kind": "output", "what": "tool output", "at": None, "text": text})
+    def printed(self, text, code=0):
+        """A command's output, headed as the real tool heads it: one that failed is a `tool error`, its exit code first."""
+        page = "\n".join([f"[tool {'error' if code else 'output'} 2026-12-31 09:31 UTC]", *([f"  Exit code {code}"] if code else []),
+                          *("  " + line for line in text.splitlines())])
+        self.events += _cloudevents.parse(page)["events"]
 
     def page(self, after=None, before=None, limit=100):
         if self.trouble:
@@ -91,7 +94,7 @@ class Handover(Case):
         script.write_text(f"#!/bin/sh\n{command}\n")
         script.chmod(0o755)
         done = subprocess.run([str(script)], cwd=self.vm, env=env, capture_output=True, text=True)
-        self.session.printed(done.stdout + done.stderr)
+        self.session.printed(done.stdout + done.stderr, done.returncode)
         return done
 
     def cloud_hears(self, worker, text, timeout=None):
@@ -315,7 +318,7 @@ class PushWait(Handover):
 
     def test_what_came_through_damaged_is_said_and_never_taken(self):
         real = self.session.printed
-        self.session.printed = lambda text: real(re.sub(r"(ATHENA-HANDOVER \w+ \w+ 1/\d+ .{40}).", r"\1+", text) if "1/" in text else text)
+        self.session.printed = lambda text, code=0: real(re.sub(r"(ATHENA-HANDOVER \w+ \w+ 1/\d+ .{40}).", r"\1+", text) if "1/" in text else text, code)
         with self.assertRaisesRegex(UserError, "came through damaged"):
             self.hand()
         self.untouched()

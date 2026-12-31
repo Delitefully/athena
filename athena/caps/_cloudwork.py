@@ -86,7 +86,7 @@ class Returns:
         while True:
             page = self.reader.page(after=self.after, limit=1)  # one at a time: a page of more cuts each event shorter than a part
             for event in page["events"]:
-                if event["kind"] == "output":
+                if event["kind"] in ("output", "error"):  # a handover it refuses exits 1, and its record says why
                     for part in _PART.finditer(event["text"]):
                         self._take(*part.groups())
             moved = page["last"] and page["last"] != self.after

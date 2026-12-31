@@ -431,7 +431,6 @@ class Join(unittest.TestCase):
         self.assertIn("--auth-key=file:", script)
 
 
-
 class CommitsAsTheHuman(Base):
     def test_the_checkout_gets_the_humans_identity_before_claude_starts_and_when_it_already_runs(self):
         for running in (False, True):

@@ -110,7 +110,8 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
     `refs/athena/workdir/<its hash>`: a ref outside `refs/heads` that points at the file itself, so there is no branch, commit or
     CI run, and nothing of the work is in it. Every worker of the repo uses the same one, and athena never deletes it.
   - **Its notes stay in its VM** until a handover, and never go to GitHub, so a public repository is as good as a private one.
-    They come to this Mac through the session itself ([`athena handover`](#athena-handover-worker)). A cloud session archived or
+    They come to this Mac through the session itself ([`athena handover`](#athena-handover-worker)); a linked worker has no
+    handover, so ask it for what must be kept before you retire it. A cloud session archived or
     reclaimed before that takes them with it: what must last belongs in the report or the PR.
 - **Whose commits.** Everything athena commits for a worker, and what a cloud worker commits, is under the human's name: the
   repo's `rex.repos.<repo>.identity`, else the `user.name` and `user.email` git resolves in the repo. `setup` sets it in the VM's

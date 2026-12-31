@@ -84,7 +84,7 @@ def wait_for_push(repo, name, branch, returns, timeout, where, sleep=time.sleep,
     moved = f"{branch} moved to {now[:12]}" if now != before else f"{branch} is still at {now[:12]}"
     if trouble:
         why = f"origin could not be read ({trouble})"
-    elif unread:
+    elif unread and not record:
         why = unread
     elif not record:
         why = f"{moved}, and its handover record never came: it may be busy, at a usage limit, or waiting on a question"
@@ -113,7 +113,7 @@ def check_left(name, record, temporary):
         if left:
             said.append(f"{where}:\n" + "\n".join(f"  {p}" for p in left))
     if said:
-        raise HandoverError(f"{name} has files that would be lost, " + "\n".join(said) + f"\nHave it move them into {_cloudwork.FOLDER}/, small enough, "
+        raise HandoverError(f"{name} has files that would be lost, " + "\n".join(said) + f"\nHave it move them into {_cloudwork.FOLDER}/, made smaller if too large "
                             f"(athena send {name} \"...\"), or confirm each as temporary with --temporary <path>, and run this again. Nothing "
                             "changed here, and it is still a cloud worker")
 
@@ -266,7 +266,8 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         if link and link.linked(worker):
             raise HandoverError(f"{name} is a linked cloud worker: its conversation is in a terminal on its runner, and the session a "
                                 f"handover would bring over is its keeper's, which did none of the work. Its window is that terminal "
-                                f"already; to go on here, retire it and spawn a local worker on {worker.get('branch')}")
+                                f"already; to go on here, retire it and spawn a local worker on {worker.get('branch')}. Its "
+                                f"{_cloudwork.FOLDER}/ notes are only on its runner and go with it: ask it first for what must be kept")
         if not worker.get("cloud_session"):
             raise HandoverError(f"{name} has no cloud session on record, so it can't be asked to push")
         repo, branch = Path(worker["repo"]), worker["branch"]
@@ -285,6 +286,9 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         with _cloudwork.Returns(worker["cloud_session"], nonce) as returns:
             try:
                 setup_there = _cloudwork.setup_command(repo, name, branch, late=True)
+            except gitops.GitError as exc:
+                raise HandoverError(f"{exc}. Nothing was asked of {name}")
+            try:
                 _cloudwork.publish(repo)
                 returns.begin()
             except gitops.GitError as exc:
