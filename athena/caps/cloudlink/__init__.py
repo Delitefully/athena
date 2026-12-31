@@ -666,7 +666,12 @@ def ensure(name, worker=None, link=None) -> dict:
             raise LinkError(f"the task could not be copied to the runner: {said.strip()[-200:]}")
         with link._state() as held:
             held["task_sent"] = time.time()
+    try:
+        who = gitops.identity(worker["repo"]) if worker.get("repo") else {}
+    except gitops.GitError as exc:
+        raise LinkError(str(exc))
     argv = (["ensure", "--label", name] + (["--branch", worker["branch"]] if worker.get("branch") else []) +
+            [part for key, value in who.items() for part in (f"--git-{key}", value)] +
             (["--task-file", f"{AGENT_DIR}/task.txt"] if task.exists() else []))
     code, said = link.remote(argv, timeout=60)
     answer = _last_json(said) if code == 0 else None

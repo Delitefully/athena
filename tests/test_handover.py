@@ -4,13 +4,14 @@ import argparse
 import contextlib
 import io
 import os
+import random
 import re
 import subprocess
 import time
 from pathlib import Path
 from unittest import mock
 
-from harness import Case, git
+from harness import HUMAN, Case, git
 from test_cloud import github_says
 
 from athena.caps import _cloudevents, _cloudwork, cloud, handover, retire, spawn, status, watch
@@ -27,6 +28,32 @@ EVENTS = [{"kind": "told", "what": "message to Claude", "at": "2026-12-31 09:30"
           {"kind": "said", "what": "Claude", "at": "2026-12-31 09:32", "text": "The thing is fixed."}]
 
 
+class FakeSession:
+    """The events tool on one session: pages forward from an id, and an event cut to what a page of that size shows (15,000 characters
+    of one alone, a quarter of that in a page of twenty), as the real one was seen to."""
+    def __init__(self):
+        self.events, self.trouble, self.closed = [{"kind": "told", "what": "message to Claude", "at": None, "text": "Fix the thing"}], None, 0
+
+    def printed(self, text, code=0):
+        """A command's output, headed as the real tool heads it: one that failed is a `tool error`, its exit code first."""
+        page = "\n".join([f"[tool {'error' if code else 'output'} 2026-12-31 09:31 UTC]", *([f"  Exit code {code}"] if code else []),
+                          *("  " + line for line in text.splitlines())])
+        self.events += _cloudevents.parse(page)["events"]
+
+    def page(self, after=None, before=None, limit=100):
+        if self.trouble:
+            raise _cloudevents.EventsError(self.trouble)
+        start = int(after) + 1 if after else max(0, len(self.events) - limit)
+        shown = self.events[start:start + limit]
+        room = 15000 if limit == 1 else 4000
+        last = start + len(shown) - 1
+        return {"events": [{**event, "text": event["text"][:room]} for event in shown], "first": str(start), "last": str(last),
+                "more": last < len(self.events) - 1}
+
+    def close(self):
+        self.closed += 1
+
+
 class Handover(Case):
     def setUp(self):
         super().setUp()
@@ -39,7 +66,9 @@ class Handover(Case):
         self.asked, self.told, self.goals, self.begun = [], [], [], []
         self.write_config(worktree_root=str(self.tmp / "trees"))
         github_says(self, "PRIVATE")
+        self.session = FakeSession()
         for target, name, value in (
+                (_cloudevents, "Reader", lambda session: self.session),
                 (gitops, "github_slug", lambda repo: "acme/web"),
                 (cloud, "launch", lambda *a, **k: {"session_url": URL, "cloud_session": SESSION, "said": ""}),
                 (cloud, "send", self.cloud_hears),
@@ -54,7 +83,7 @@ class Handover(Case):
         spawn.spawn(caps.CTX, self.repo_path, BRANCH, NAME, brief_path=str(brief), goal=GOAL, linear="ABC-1", title="Fix it",
                     fetch=False, cloud=True)
         git(self.tmp, "clone", "-q", "-b", BRANCH, str(self.origin), str(self.vm))
-        for key, value in (("user.name", "cloud"), ("user.email", "cloud@localhost")):
+        for key, value in (("user.name", "Claude"), ("user.email", "claude@example.com")):
             git(self.vm, "config", key, value)
         self.obeys = True
 
@@ -64,17 +93,21 @@ class Handover(Case):
         script = self.tmp / "vm-command"
         script.write_text(f"#!/bin/sh\n{command}\n")
         script.chmod(0o755)
-        return subprocess.run([str(script)], cwd=self.vm, env=env, capture_output=True, text=True)
+        done = subprocess.run([str(script)], cwd=self.vm, env=env, capture_output=True, text=True)
+        self.session.printed(done.stdout + done.stderr, done.returncode)
+        return done
 
     def cloud_hears(self, worker, text, timeout=None):
         """The cloud worker, doing what the message says with the message's own commands."""
         self.told.append(text)
         found = re.search(r"workdir\.py handover (\w+)", text)
         if found and self.obeys:
-            setup = re.search(r"run: `(.+? setup --late)`", text).group(1)
+            setup = re.search(r"run: `(.+? setup .+? --late)`", text).group(1)
             self.asked.append(self.in_vm(setup))
             self.in_vm(f"git add -A && git commit -q -m WIP; git push -q origin HEAD:{BRANCH}")
             self.asked.append(self.in_vm(f"python3 .athena/workdir.py handover {found.group(1)}{getattr(self, 'final', '')}"))
+            while more := re.search(r"run `(python3 \.athena/workdir\.py part \d+)`", self.asked[-1].stdout):
+                self.asked.append(self.in_vm(more.group(1)))
         return "sent"
 
     def started(self, backend, record, timeout):
@@ -105,6 +138,23 @@ class Moves(Handover):
         self.assertEqual(git(path, "rev-parse", "HEAD"), git(self.origin, "rev-parse", BRANCH))
         self.assertFalse((path / ".athena" / "workdir.py").exists(), "the cloud's helper stays there")
         self.assertEqual([line[0] for line in lines], list("1234567"))
+        self.assertTrue(self.session.closed, "no claude is left reading")
+
+    def test_its_branch_is_the_only_one_and_its_commits_are_the_humans(self):
+        (self.vm / "fix.py").write_text("fixed\n")
+        self.hand()
+        self.assertEqual(git(self.origin, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines(), ["refs/heads/main", f"refs/heads/{BRANCH}"])
+        self.assertEqual(git(self.origin, "log", "-1", "--format=%s %an <%ae> %cn <%ce>", BRANCH),
+                         "WIP {name} <{email}> {name} <{email}>".format(**HUMAN))
+        self.assertNotIn(".athena", git(self.origin, "log", "--name-only", "--format=", "--all"))
+
+    def test_work_files_of_many_parts_come_whole(self):
+        (self.vm / ".athena").mkdir()
+        data = random.Random(1).randbytes(45_000)
+        (self.vm / ".athena" / "shot.png").write_bytes(data)
+        out, _ = self.hand()
+        self.assertGreater(len(self.asked), 4)
+        self.assertEqual((Path(out["path"]) / ".athena" / "shot.png").read_bytes(), data)
 
     def test_it_uses_spawns_own_steps(self):
         with mock.patch.object(spawn, "make_worktree", wraps=spawn.make_worktree) as made, \
@@ -219,6 +269,9 @@ class Conversation(Handover):
 
 
 class PushWait(Handover):
+    def ask(self, nonce):
+        return handover.ask_text(NAME, BRANCH, nonce, _cloudwork.setup_command(self.repo_path, NAME, BRANCH, late=True))
+
     def untouched(self):
         worker = ledger.get(NAME)
         self.assertEqual((worker["cloud"], worker["cloud_session"], worker["state"], worker["path"]), (True, SESSION, "live", None))
@@ -227,15 +280,17 @@ class PushWait(Handover):
 
     def test_a_moved_head_with_its_record_ends_the_wait(self):
         nonce, naps = "n1", []
-        _cloudwork.publish(self.repo_path, NAME, BRANCH)
+        _cloudwork.publish(self.repo_path)
+        returns = _cloudwork.Returns(SESSION, nonce)
+        returns.begin()
         before = git(self.origin, "rev-parse", BRANCH)
 
         def nap(seconds):
             naps.append(seconds)
             if len(naps) == 2:
                 (self.vm / "fix.py").write_text("x\n")
-                self.cloud_hears({}, handover.ask_text(NAME, BRANCH, nonce))
-        record = handover.wait_for_push(self.repo_path, NAME, BRANCH, nonce, 60, URL, sleep=nap)
+                self.cloud_hears({}, self.ask(nonce))
+        record, _ = handover.wait_for_push(self.repo_path, NAME, BRANCH, returns, 60, URL, sleep=nap)
         self.assertEqual(len(naps), 2)
         self.assertEqual(record["head"], git(self.origin, "rev-parse", BRANCH))
         self.assertNotEqual(record["head"], before)
@@ -246,26 +301,43 @@ class PushWait(Handover):
             self.hand()
         self.untouched()
 
-    def test_a_public_repo_is_refused_before_the_worker_is_asked_or_anything_pushed(self):
-        before = git(self.origin, "for-each-ref")
-        for answer, words in (("PUBLIC", "acme/web is a public repository"), (None, "could not tell whether acme/web is public")):
-            github_says(self, answer)
-            with self.subTest(answer=answer), self.assertRaisesRegex(UserError, words):
-                self.hand()
-        self.assertEqual((self.told, git(self.origin, "for-each-ref")), ([], before))
+    def test_events_that_cant_be_read_refuse_it_before_the_worker_is_asked(self):
+        self.session.trouble = "Session not found"
+        with self.assertRaisesRegex(UserError, "can't be read, so nothing was asked of it: Session not found"):
+            self.hand()
+        self.assertEqual(self.told, [])
         self.untouched()
 
-    def test_a_public_repo_is_handed_over_only_with_the_flag_given_now_or_at_spawn(self):
-        github_says(self, "PUBLIC")
-        ledger.append("update", NAME, public_workdir=True)
-        self.assertEqual(self.hand()[0]["conversation"], "teleported")
+    def test_with_nobody_to_commit_as_it_is_refused_before_the_worker_is_asked(self):
+        for key in HUMAN:
+            git(self.repo_path, "config", "--unset", f"user.{key}")
+        with mock.patch.dict(os.environ, GIT_CONFIG_NOSYSTEM="1"), self.assertRaisesRegex(UserError, "whose name to commit under"):
+            self.hand()
+        self.assertEqual(self.told, [])
+        self.untouched()
 
-    def test_the_flag_at_the_handover_is_enough(self):
-        github_says(self, "PUBLIC")
-        self.assertEqual(self.hand(allow_public_workdir=True)[0]["conversation"], "teleported")
+    def test_what_came_through_damaged_is_said_and_never_taken(self):
+        real = self.session.printed
+        self.session.printed = lambda text, code=0: real(re.sub(r"(ATHENA-HANDOVER \w+ \w+ 1/\d+ .{40}).", r"\1+", text) if "1/" in text else text, code)
+        with self.assertRaisesRegex(UserError, "came through damaged"):
+            self.hand()
+        self.untouched()
+
+    def test_a_file_too_large_to_come_is_not_left_behind_unsaid(self):
+        (self.vm / ".athena").mkdir()
+        (self.vm / ".athena" / "film.mp4").write_bytes(random.Random(1).randbytes(200_000))
+        with self.assertRaisesRegex(UserError, r"still has files in \.athena/, too large to come over its session: \.athena/film\.mp4"):
+            self.hand()
+        self.untouched()
+        self.final = " --rest-is-temporary"
+        out, lines = self.hand(temporary=[".athena/film.mp4"])
+        self.assertIn("1 confirmed temporary", lines[2])
+        self.assertEqual(out["left_in_cloud"], [".athena/film.mp4"])
 
     def test_an_earlier_handovers_record_does_not_count(self):
-        self.cloud_hears({}, handover.ask_text(NAME, BRANCH, "earlier"))
+        _cloudwork.publish(self.repo_path)
+        self.cloud_hears({}, self.ask("earlier"))
+        self.assertIn("ATHENA-HANDOVER earlier", self.asked[-1].stdout)
         self.obeys = False
         with self.assertRaisesRegex(UserError, "never came"):
             self.hand()

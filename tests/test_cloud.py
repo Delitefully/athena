@@ -798,62 +798,37 @@ class EventsReader(Case):
         self.assertTrue(_cloudwork.HELPER.is_file())
 
 
-class PublicRepos(Cloud):
-    """A cloud worker's notes are pushed to a branch of the repository, so a public one is refused before anything is made."""
-    def refs(self):
-        return gitops.git(self.origin, "for-each-ref", "--format=%(refname)").splitlines()
-
-    def test_a_public_repo_is_refused_with_nothing_pushed_started_or_recorded(self):
-        github_says(self, "PUBLIC")
-        before = self.refs()
-        with self.assertRaisesRegex(UserError, "acme/web is a public repository.*nothing was started.*--allow-public-workdir"):
-            self.launch()
-        self.assertEqual((self.refs(), self.said(), ledger.get(NAME)), (before, "", None))
-
-    def test_a_private_or_internal_one_is_launched(self):
-        for name, visibility in (("p", "PRIVATE"), ("i", "INTERNAL")):
-            github_says(self, visibility)
-            self.launch(name=name, branch=f"t/{name}")
-            self.assertIn(f"refs/heads/athena-work/{name}", self.refs())
-            self.assertNotIn("public_workdir", ledger.get(name))
-        self.assertIn("gh repo view acme/web --json visibility --jq .visibility", self.world_calls())
-
-    def test_one_that_cant_be_told_is_refused_as_a_public_one(self):
-        for answer in (None, "", "WHATEVER"):
-            github_says(self, answer)
-            with self.subTest(answer=answer), self.assertRaisesRegex(UserError, "could not tell whether acme/web is public"):
-                self.launch()
-        self.assertEqual((self.said(), ledger.get(NAME)), ("", None))
-
-    def test_the_flag_launches_there_and_is_kept_on_record(self):
-        github_says(self, "PUBLIC")
-        self.launch(allow_public_workdir=True)
-        self.assertTrue(ledger.get(NAME)["public_workdir"])
-
-    def test_the_flag_is_for_cloud_workers_alone(self):
-        with self.assertRaisesRegex(UserError, "--allow-public-workdir needs --cloud"):
-            spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1, allow_public_workdir=True)
-        github_says(self, "PUBLIC")
-        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
-        self.assertEqual(ledger.get("l")["state"], "live", "a local worker on a public repo is launched as before")
-
-
 class WorkFolder(Cloud):
-    def test_spawn_puts_the_helper_on_a_side_branch_and_says_the_rule(self):
+    def test_the_workers_own_branch_is_the_only_one_and_nothing_is_committed(self):
+        before = set(git(self.origin, "rev-list", "--all").split())
         self.launch()
-        files = gitops.git(self.origin, "ls-tree", "-r", "--name-only", f"athena-work/{NAME}").splitlines()
-        self.assertEqual(files, [".athena/workdir.py", ".athena/worker.json"])
-        log = self.said()
-        for words in ("Keep every work item", f"git fetch -q origin athena-work/{NAME}", "workdir.py setup", "workdir.py save", '"outside":[]'):
-            self.assertIn(words, log)
+        refs = dict(reversed(line.split(" ")) for line in git(self.origin, "for-each-ref", "--format=%(objectname) %(refname)").splitlines())
+        helper = _cloudwork.helper_ref(self.repo_path)
+        self.assertEqual(sorted(refs), sorted(["refs/heads/main", f"refs/heads/{BRANCH}", helper]))
+        self.assertFalse(helper.startswith("refs/heads/"))
+        self.assertEqual(git(self.origin, "cat-file", "-t", refs[helper]), "blob")
+        self.assertEqual(git(self.origin, "cat-file", "blob", refs[helper]), _cloudwork.HELPER.read_text().rstrip())
+        self.assertEqual(set(git(self.origin, "rev-list", "--all").split()), before, "no commit of athena's")
 
-    def test_a_later_worker_of_the_name_keeps_what_is_on_the_side_branch(self):
+    def test_the_first_message_says_the_rule_and_how_to_set_it_up(self):
         self.launch()
-        first = gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}")
-        _cloudwork.publish(self.repo_path, NAME, BRANCH)
-        self.assertEqual(gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}"), first, "nothing new: no commit")
-        _cloudwork.publish(self.repo_path, NAME, "t/other")
-        self.assertEqual(gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}^"), first)
+        log = self.said()
+        for words in ("Keep every work item", f"git fetch -q origin {_cloudwork.helper_ref(self.repo_path)}", "workdir.py setup --name c",
+                      "workdir.py outside", '"outside":[]', "Never push another branch."):
+            self.assertIn(words, log)
+        self.assertNotIn("athena-work", log)
+        self.assertNotIn("other branch you may push", log)
+
+    def test_a_later_worker_uses_the_helper_that_is_there(self):
+        self.launch()
+        with mock.patch.object(gitops, "git", wraps=gitops.git) as asked:
+            _cloudwork.publish(self.repo_path)
+        self.assertNotIn("push", [call.args[1] for call in asked.call_args_list])
+
+    def test_a_public_repo_is_launched_as_no_note_is_pushed_anywhere(self):
+        github_says(self, "PUBLIC")
+        self.launch()
+        self.assertEqual(ledger.get(NAME)["state"], "live")
 
     def test_a_done_with_files_outside_the_folder_is_not_accepted(self):
         self.launch(no_pr=True)

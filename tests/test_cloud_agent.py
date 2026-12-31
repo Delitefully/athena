@@ -431,5 +431,19 @@ class Join(unittest.TestCase):
         self.assertIn("--auth-key=file:", script)
 
 
+class CommitsAsTheHuman(Base):
+    def test_the_checkout_gets_the_humans_identity_before_claude_starts_and_when_it_already_runs(self):
+        for running in (False, True):
+            self.tmux.calls.clear()
+            self.tmux.session = running
+            self.agent.ensure(cwd=self.dir, git_name="Ada Human", git_email="ada@example.com")
+            asked = [argv for argv, _ in self.tmux.calls]
+            for key, value in (("name", "Ada Human"), ("email", "ada@example.com")):
+                self.assertIn(["git", "-C", self.dir, "config", f"user.{key}", value], asked)
+            if not running:
+                self.assertLess(asked.index(["git", "-C", self.dir, "config", "user.email", "ada@example.com"]),
+                                next(i for i, argv in enumerate(asked) if argv[1] == "new-session"))
+
+
 if __name__ == "__main__":
     unittest.main()

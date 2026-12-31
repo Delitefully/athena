@@ -1,141 +1,145 @@
-"""A cloud worker's work folder, from the Mac: its side branch on origin, `athena-work/<name>`, which carries `.athena/` both ways.
+"""A cloud worker's work folder, from the Mac: `.athena/` in its checkout, the helper that keeps it, and what comes back at a handover.
 
 The rule: every work item of a cloud worker stays inside its checkout, and what belongs in no PR goes in `.athena/` there. Claude
 Code reads no settings of athena's in a cloud session (`--settings` with `--cloud` is dropped, and only a repo's own committed
-`.claude/settings.json` is read), so the worker installs the guard itself, in its VM, from cloud/workdir.py, which spawn puts on the
-side branch. A ref outside refs/heads can't be used: the cloud's GitHub proxy refuses the push.
+`.claude/settings.json` is read), so the worker installs the guard itself, in its VM, from cloud/workdir.py.
 
-That branch is as public as its repository, and work notes are never public: `check_private` refuses a public one, or one it can't
-tell about, before a spawn or a handover pushes anything.
+A cloud worker has one branch, its own, and athena makes none beside it:
+
+- Out to the VM goes only that helper, as a ref to the file itself (`refs/athena/workdir/<its hash>`): no branch, no commit, so no rule
+  about either applies, and nothing of the work is in it. One per version of the file serves every worker of the repository.
+- Back comes `.athena/`, at a handover alone, through the session: the VM's GitHub proxy lets it write to nothing but branches, so
+  `workdir.py handover` prints the folder, packed, and `Returns` reads that from the session's events. No note is ever on GitHub.
 """
+import base64
+import hashlib
 import io
 import json
-import os
-import subprocess
+import lzma
+import re
+import shlex
 import tarfile
-import tempfile
 from pathlib import Path, PurePosixPath
 
-from athena.cli import UserError
-from athena.kernel import gitops, lab, store, world
+from athena.caps import _cloudevents
+from athena.kernel import gitops, store
 
 HELPER = store.ROOT / "cloud" / "workdir.py"
 FOLDER = ".athena"
-OWN = ("workdir.py", "worker.json", "started", "handover.json", ".gitignore")  # athena's own files there, cloud/workdir.py's list
-AUTHOR = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "athena"), ("EMAIL", "athena@localhost"))}
+OWN = ("workdir.py", "worker.json", "started", "packed.json", "handover.json", ".gitignore")  # athena's own files there, cloud/workdir.py's list
+REFS = "refs/athena/workdir/"
+RECORD = "record.json"  # in what comes back, beside the folder
+UNPACKED = 64 << 20  # the most a handover may unpack to; cloud/workdir.py packs at most half of it
+_PART = re.compile(r"^ATHENA-HANDOVER (\w+) ([0-9a-f]{16}) (\d+)/(\d+) ([A-Za-z0-9+/=]+)$", re.M)
 
 
-def side_branch(name) -> str:
-    return f"athena-work/{name}"
+def helper_ref(repo) -> str:
+    """Where the helper is on origin: named by its content, so what a worker was told to fetch never changes under it."""
+    return REFS + gitops.git(repo, "hash-object", "--stdin", stdin=HELPER.read_text())
 
 
-class NotPrivate(UserError):
-    pass
+def publish(repo):
+    """The helper on origin, for the VM to fetch. A file alone: nothing is committed."""
+    ref = helper_ref(repo)
+    if not gitops.git(repo, "ls-remote", "origin", ref, fetches=True, timeout=60):
+        blob = gitops.git(repo, "hash-object", "-w", "--stdin", stdin=HELPER.read_text())
+        gitops.git(repo, "push", "--quiet", "origin", f"{blob}:{ref}", fetches=True)
 
 
-def visibility(slug) -> str:
-    """PRIVATE, INTERNAL or PUBLIC, as GitHub says it now. NotPrivate when it doesn't say: unknown is never taken for private."""
-    try:
-        done = world.run("gh", "repo", "view", slug, "--json", "visibility", "--jq", ".visibility", timeout=30)
-        said, why = done.stdout.strip().upper(), done.stderr.strip()[:200] or f"gh exited {done.returncode}"
-    except (OSError, subprocess.SubprocessError, lab.Refused) as exc:
-        said, why = "", str(exc)
-    if said not in ("PRIVATE", "INTERNAL", "PUBLIC"):
-        raise NotPrivate(f"could not tell whether {slug} is public ({why}), and a cloud worker's notes are pushed there: nothing was "
-                         "started. Once `gh repo view` works, run this again, or pass --allow-public-workdir to go on regardless")
-    return said
+def setup_command(repo, name, branch, late=False) -> str:
+    """What the worker runs in its checkout to have the folder, the helper, the guard, and the human's name on what it commits."""
+    who = gitops.identity(repo)
+    return (f"mkdir -p {FOLDER} && git fetch -q origin {helper_ref(repo)} && git cat-file blob FETCH_HEAD > {FOLDER}/workdir.py && "
+            f"python3 {FOLDER}/workdir.py setup " + shlex.join(["--name", name, "--branch", branch, "--git-name", who["name"],
+                                                                "--git-email", who["email"]]) + (" --late" if late else ""))
 
 
-def check_private(repo, allow_public=False):
-    """Before anything is pushed: a cloud worker's `.athena/` goes to a branch of this repository, readable by all who can read it."""
-    if allow_public:
-        return
-    slug = gitops.github_slug(repo)
-    if not slug or visibility(slug) == "PUBLIC":
-        raise NotPrivate(f"{slug or repo} is a public repository, and a cloud worker's notes ({FOLDER}/) are pushed to a branch of it, "
-                         "where anyone could read them: nothing was started. Run the work locally, or pass --allow-public-workdir if "
-                         "its notes may be public")
-
-
-def _tracking(name) -> str:
-    return f"refs/remotes/origin/{side_branch(name)}"
-
-
-def fetch(repo, name) -> bool:
-    """The side branch as origin has it now. False when it isn't there."""
-    if not gitops.git(repo, "ls-remote", "origin", f"refs/heads/{side_branch(name)}", fetches=True, timeout=60):
-        return False
-    gitops.git(repo, "fetch", "--quiet", "origin", f"+refs/heads/{side_branch(name)}:{_tracking(name)}", fetches=True, timeout=60)
-    return True
-
-
-def publish(repo, name, branch):
-    """The helper and who it is for, on the side branch, on top of whatever is there. No workflow file is on it, so no CI runs."""
-    parent = gitops.git(repo, "rev-parse", _tracking(name)) if fetch(repo, name) else None
-    files = {"workdir.py": HELPER.read_text(),
-             "worker.json": json.dumps({"name": name, "branch": branch, "side": side_branch(name)}) + "\n"}
-    with tempfile.TemporaryDirectory(prefix="athena-index-") as place:
-        env = {"GIT_INDEX_FILE": os.path.join(place, "index")}
-        if parent:
-            gitops.git(repo, "read-tree", parent, env=env)
-        for file, text in files.items():
-            blob = gitops.git(repo, "hash-object", "-w", "--stdin", stdin=text)
-            gitops.git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{FOLDER}/{file}", env=env)
-        tree = gitops.git(repo, "write-tree", env=env)
-    if parent and gitops.git(repo, "rev-parse", f"{parent}^{{tree}}") == tree:
-        return
-    commit = gitops.git(repo, "commit-tree", tree, *(["-p", parent] if parent else []), "-m", f"athena: {name}'s work folder [skip ci]",
-                        env=AUTHOR)
-    gitops.git(repo, "push", "--quiet", "origin", f"{commit}:refs/heads/{side_branch(name)}", fetches=True)
-
-
-def setup_command(name, late=False) -> str:
-    """What the worker runs in its checkout to have the folder, the helper and the guard."""
-    return (f"git fetch -q origin {side_branch(name)} && git archive FETCH_HEAD {FOLDER}/workdir.py {FOLDER}/worker.json | tar -x && "
-            f"python3 {FOLDER}/workdir.py setup{' --late' if late else ''}")
-
-
-def rule(name) -> str:
-    """The rule as the worker's first message says it."""
+def rule(setup) -> str:
+    """The rule as the worker's first message says it. `setup` is its `setup_command`."""
     return (f"Keep every work item (notes, reports, scripts, screenshots, research, drafts) inside your work folder, which is this "
             f"checkout. What belongs in no PR goes in `{FOLDER}/`, which git ignores, and never a secret. Only temporary files (/tmp) "
-            f"and tool caches may be elsewhere. Before anything else, run this in the checkout: `{setup_command(name)}`. It makes the "
-            f"folder and a hook that refuses writes outside. Before each report, and after any long stretch of work, run `python3 "
-            f"{FOLDER}/workdir.py save`: it pushes `{FOLDER}/` to {side_branch(name)}, the one other branch you may push, and lists what "
-            f"was written outside. Move those in, and name any that is left in your report's \"outside\".")
+            f"and tool caches may be elsewhere. Before anything else, run this in the checkout: `{setup}`. It makes the folder and a "
+            f"hook that refuses writes outside, and sets the name and email this checkout commits under, which are your owner's: "
+            f"commit as that, and don't change it. Before each report, run `python3 {FOLDER}/workdir.py outside`: it lists what was "
+            f"written outside. Move those in, and name any that is left in your report's \"outside\".")
 
 
-def record(repo, name) -> dict:
-    """What `workdir.py handover` last said, or {}."""
-    text = gitops.git(repo, "show", f"{_tracking(name)}:{FOLDER}/handover.json", check=False)
-    try:
-        found = json.loads(text or "{}")
-    except ValueError:
-        return {}
-    return found if isinstance(found, dict) else {}
+class Returns:
+    """What the worker hands over under `nonce`, read from its session's events. `begin` before it is asked, `read` until it is there:
+    (its record, `.athena/` as a tar), the newest that came whole, or None."""
+    def __init__(self, session, nonce):
+        self.nonce, self.reader = nonce, _cloudevents.Reader(session)
+        self.after, self.parts, self.found, self.torn = None, {}, None, False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.reader.close()
+
+    def begin(self):
+        self.after = self.reader.page(limit=1)["last"]
+        if not self.after:
+            raise _cloudevents.EventsError("the session shows no events")
+
+    def read(self):
+        while True:
+            page = self.reader.page(after=self.after, limit=1)  # one at a time: a page of more cuts each event shorter than a part
+            for event in page["events"]:
+                if event["kind"] in ("output", "error"):  # a handover it refuses exits 1, and its record says why
+                    for part in _PART.finditer(event["text"]):
+                        self._take(*part.groups())
+            moved = page["last"] and page["last"] != self.after
+            self.after = page["last"] or self.after
+            if not (page["more"] and moved):
+                return self.found
+
+    def _take(self, nonce, digest, at, of, data):
+        if nonce != self.nonce:
+            return
+        held = self.parts.setdefault(digest, {})
+        held[int(at)] = data
+        if len(held) < int(of):
+            return
+        whole = "".join(held[key] for key in sorted(held))
+        if hashlib.sha256(whole.encode()).hexdigest()[:16] != digest:
+            self.torn = True
+            return
+        try:
+            self.found, self.torn = _unpack(whole), False
+        except (ValueError, KeyError, EOFError, lzma.LZMAError, tarfile.TarError):
+            self.torn = True
 
 
-def restore(repo, name, path) -> dict:
+def _unpack(whole):
+    unpacker = lzma.LZMADecompressor()
+    packed = unpacker.decompress(base64.b64decode(whole), UNPACKED)
+    if not unpacker.eof:
+        raise ValueError("it unpacks to more than a handover may")
+    with tarfile.open(fileobj=io.BytesIO(packed)) as tar:
+        record = json.loads(tar.extractfile(RECORD).read())
+    if not isinstance(record, dict):
+        raise ValueError("its record is no record")
+    return record, packed
+
+
+def restore(packed, path) -> dict:
     """The worker's `.athena/` in its new worktree, ignored there too: {files, skipped}. Only plain files come, by names inside it."""
-    done = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", _tracking(name), FOLDER], stdin=subprocess.DEVNULL,
-                          capture_output=True, timeout=120)
-    if done.returncode:
-        raise gitops.GitError(f"{side_branch(name)} could not be read: {done.stderr.decode(errors='replace').strip()}")
     folder = Path(path) / FOLDER
     folder.mkdir(exist_ok=True)
     (folder / ".gitignore").write_text("*\n")
     files, skipped = [], []
-    with tarfile.open(fileobj=io.BytesIO(done.stdout)) as packed:
-        for member in packed.getmembers():
+    with tarfile.open(fileobj=io.BytesIO(packed)) as tar:
+        for member in tar.getmembers():
             at = PurePosixPath(member.name)
-            if member.isdir() or (len(at.parts) == 2 and at.name in OWN):
+            if member.isdir() or member.name == RECORD or (len(at.parts) == 2 and at.name in OWN):
                 continue
             if not member.isfile() or at.is_absolute() or ".." in at.parts or at.parts[0] != FOLDER:
                 skipped.append(member.name)
                 continue
             target = Path(path) / at
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(packed.extractfile(member).read())
+            target.write_bytes(tar.extractfile(member).read())
             target.chmod(0o755 if member.mode & 0o100 else 0o644)
             files.append(member.name)
     return {"files": files, "skipped": skipped}

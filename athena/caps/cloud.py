@@ -14,7 +14,7 @@ Messages go through Claude Code's documented follow-up, `claude -p "<text>" --cl
 stop or archive a cloud session, only the menu at claude.ai/code, so a retire and a handover tell the session to stop and say where
 to archive it by hand (`left_running`).
 
-Its work items stay inside its checkout: the rule and its side branch are _cloudwork.py's, its events _cloudevents.py's, and
+Its work items stay inside its checkout: the rule and its work folder are _cloudwork.py's, its events _cloudevents.py's, and
 continuing it on this Mac is `athena handover`'s.
 """
 import fcntl
@@ -82,9 +82,10 @@ def session_of(text):
     return (f"https://claude.ai/code/{found.group(1)}", found.group(1)) if found else (None, None)
 
 
-def task_text(name, branch, base, slug, brief_text, condition=None, prompt=None, no_pr=False, linked=False) -> str:
+def task_text(name, branch, base, slug, brief_text, condition=None, prompt=None, no_pr=False, linked=False, setup="") -> str:
     """The cloud session's first message: the brief itself (its file is on this Mac), the goal, and how to report from there.
-    For a linked worker it is the first message of the Claude in the runner's terminal instead, which has `athena report`."""
+    For a linked worker it is the first message of the Claude in the runner's terminal instead, which has `athena report`. `setup` is
+    what makes its work folder (_cloudwork.setup_command)."""
     report = ('ATHENA-REPORT {"status":"DONE|DONE_WITH_CONCERNS|IN_PROGRESS|BLOCKED|NEEDS_CONTEXT","verify":"<command> -> pass|fail",'
               '"decisions":[],"concerns":[],"outside":[],"summary":"<a sentence or two>"}')
     pr = ("This work needs no PR: open none, and file DONE without one." if no_pr else
@@ -94,7 +95,7 @@ def task_text(name, branch, base, slug, brief_text, condition=None, prompt=None,
     parts = [f"You are athena worker {name}, running " + ("in a terminal on a Claude Code cloud runner." if linked else
                                                              "as a Claude Code cloud session."),
              f"Work only on the branch {branch}: commit there and push with `git push origin HEAD:{branch}`. Never push another branch.",
-             _cloudwork.rule(name), pr]
+             _cloudwork.rule(setup), pr]
     if brief_text:
         parts.append(f"Your brief follows between the BRIEF lines; read it first.\nBRIEF\n{brief_text.strip()}\nBRIEF")
     if condition:

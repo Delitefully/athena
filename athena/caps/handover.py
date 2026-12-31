@@ -2,8 +2,8 @@
 
     asked -> pushed -> checked -> worktree -> flipped -> started -> goal -> cloud session left
 
-The cloud worker commits and pushes everything and stops, and proves it with a record on its side branch (cloud/workdir.py), which
-also lists each file that would be lost. Until the record is there and clean, nothing here changes. Then spawn's own steps
+The cloud worker commits and pushes everything and stops, and proves it with a record (cloud/workdir.py), which also lists each file
+that would be lost. The record and its work files come through its session's events, never by GitHub. Until the record is there and clean, nothing here changes. Then spawn's own steps
 make the worktree, settings, hooks and window; the ledger entry stays the same one, so its name, brief, goal, ticket, reviews,
 reports, thread and items carry over. Its conversation comes with `claude --teleport`; where that fails, or with --fresh, a new one
 starts from its brief and a summary of the session. A failure before its Claude is up puts it back as the cloud worker it was.
@@ -23,10 +23,10 @@ SUMMARY = "continue a cloud worker on this Mac: its branch, work files, state an
 PUSH_TIMEOUT = 900  # it may be mid-command, or its VM asleep
 LOOK_EVERY = 5
 STEPS = """what it does, in order; a failure before step 6 leaves it the cloud worker it was:
-  1. asks the cloud worker to commit and push everything (a WIP commit is fine), save its .athena/ folder, and stop
+  1. asks the cloud worker to commit and push everything (a WIP commit is fine), hand over its .athena/ folder, and stop
   2. waits for that push, up to --push-timeout seconds, and says what is missing if it never comes
-  3. refuses while files that would be lost (outside its work folder, or ignored by git) are neither moved in nor confirmed
-     with --temporary
+  3. refuses while files that would be lost (outside its work folder, ignored by git, or too large) are neither moved in nor
+     confirmed with --temporary
   4. makes the worktree, settings, hooks, report gate and Rex window as `athena spawn` does, and puts .athena/ in it
   5. turns its ledger entry from cloud to local: same name, brief, goal, ticket, thread, reviews, reports and items
   6. brings its conversation over with `claude --teleport`, or with --fresh, or if that fails, starts from the brief and a summary
@@ -42,15 +42,16 @@ class HandoverError(UserError):
     pass
 
 
-def ask_text(name, branch, nonce) -> str:
+def ask_text(name, branch, nonce, setup) -> str:
     """What the cloud worker is told. It carries the setup too, for a worker launched before there was one."""
     return (f"Your chief of staff is moving you to the human's Mac, where you go on in this same conversation. Finish the step you are "
             f"in, then hand over:\n"
-            f"1. In the checkout, on {branch}, run: `{_cloudwork.setup_command(name, late=True)}`\n"
+            f"1. In the checkout, on {branch}, run: `{setup}`\n"
             f"2. Move every work item you wrote outside the checkout into `{_cloudwork.FOLDER}/`, which git ignores.\n"
             f"3. Commit everything on {branch} (a WIP commit is fine) and push it: `git push origin HEAD:{branch}`.\n"
-            f"4. Run `python3 {_cloudwork.FOLDER}/workdir.py handover {nonce}`, do what it says, and run it again until it says "
-            f"\"Handed over\".\n"
+            f"4. Run `python3 {_cloudwork.FOLDER}/workdir.py handover {nonce}`, do what it says, and go on until it says "
+            f"\"Handed over\". It prints your work files, packed, for the Mac to read from this session: run each command it names by "
+            f"itself, and don't repeat what it prints.\n"
             f"Then stop. Commit and push nothing after that, on any branch: the work goes on from the Mac.")
 
 
@@ -58,20 +59,24 @@ def _tip(repo, branch) -> str:
     return gitops.git(repo, "rev-parse", f"refs/remotes/origin/{branch}", check=False)
 
 
-def wait_for_push(repo, name, branch, nonce, timeout, where, sleep=time.sleep, clock=time.monotonic) -> dict:
-    """The worker's record of this handover, once origin's branch is at the commit it names."""
+def wait_for_push(repo, name, branch, returns, timeout, where, sleep=time.sleep, clock=time.monotonic):
+    """(the worker's record of this handover, its packed work files), once origin's branch is at the commit it names. `returns` is the
+    _cloudwork.Returns it comes by."""
     began, before, deadline, record, trouble = clock(), _tip(repo, branch), clock() + timeout, {}, None
+    unread = None
     while True:
         try:
             gitops.git(repo, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", fetches=True, timeout=60)
-            _cloudwork.fetch(repo, name)
             trouble = None
         except gitops.GitError as exc:  # a network that comes and goes is waited out
             trouble = str(exc)
-        found = _cloudwork.record(repo, name)
-        record = found if found.get("nonce") == nonce else {}
+        try:
+            record, packed = returns.read() or ({}, None)
+            unread = "what it printed came through damaged" if returns.torn else None
+        except _cloudevents.EventsError as exc:
+            unread = f"its session's events could not be read ({exc})"
         if (record.get("ok") or record.get("final")) and record.get("head") == _tip(repo, branch):
-            return record
+            return record, packed
         if clock() >= deadline:
             break
         sleep(min(LOOK_EVERY, max(0.0, deadline - clock())))
@@ -79,9 +84,11 @@ def wait_for_push(repo, name, branch, nonce, timeout, where, sleep=time.sleep, c
     moved = f"{branch} moved to {now[:12]}" if now != before else f"{branch} is still at {now[:12]}"
     if trouble:
         why = f"origin could not be read ({trouble})"
+    elif unread and not record:
+        why = unread
     elif not record:
         why = f"{moved}, and its handover record never came: it may be busy, at a usage limit, or waiting on a question"
-    elif any(record.get(key) for key in ("problems", "outside", "left")):
+    elif any(record.get(key) for key in ("problems", *(key for key, _ in WHERE))):
         why = "it still has " + "; ".join([*record.get("problems", []), *_left_words(record)])
     else:
         why = f"{moved}, which is not the {str(record.get('head'))[:12]} it handed over: it pushed again"
@@ -89,7 +96,8 @@ def wait_for_push(repo, name, branch, nonce, timeout, where, sleep=time.sleep, c
                         f"worker. Look at {where}, then run this again")
 
 
-WHERE = (("outside", "outside its work folder"), ("left", "in its checkout, where git ignores them or their names read as secrets"))
+WHERE = (("outside", "outside its work folder"), ("left", "in its checkout, where git ignores them or their names read as secrets"),
+         ("large", f"in {_cloudwork.FOLDER}/, too large to come over its session"))
 
 
 def _left_words(record) -> list:
@@ -105,7 +113,7 @@ def check_left(name, record, temporary):
         if left:
             said.append(f"{where}:\n" + "\n".join(f"  {p}" for p in left))
     if said:
-        raise HandoverError(f"{name} has files that would be lost, " + "\n".join(said) + f"\nHave it move them into {_cloudwork.FOLDER}/ "
+        raise HandoverError(f"{name} has files that would be lost, " + "\n".join(said) + f"\nHave it move them into {_cloudwork.FOLDER}/, made smaller if too large "
                             f"(athena send {name} \"...\"), or confirm each as temporary with --temporary <path>, and run this again. Nothing "
                             "changed here, and it is still a cloud worker")
 
@@ -155,8 +163,7 @@ def _write_notes(name, worker, path, record, restored, teleported, report):
         "", "What is different now:",
         f"- The checkout is {path}. The cloud's paths (/home/user/...) and anything running there are gone.",
         "- athena runs here: file your report with `athena report`, not as a commit, and use `gh` as usual.",
-        f"- Your work files are in {_cloudwork.FOLDER}/ here, still ignored by git: keep new ones there too. Nobody reads the cloud's side "
-        "branch any more.",
+        f"- Your work files are in {_cloudwork.FOLDER}/ here, still ignored by git: keep new ones there too.",
         ("- Your conversation came with you." if teleported else "- Your conversation did not come with you.")
         + f" The cloud session in short, with your last report: {session_file(name)}.",
         *(["", "Left in the cloud:", *left] if left else [])]) + "\n")
@@ -216,7 +223,7 @@ def _put_back(ctx, name, worker, record, status, exc) -> str:
     try:
         _stop_local(ctx.backend, name, record)
         if record.get("made_worktree"):
-            gitops.remove_worktree(record["repo"], record["path"], force=True)  # all of it is on origin: the branch, and the side branch
+            gitops.remove_worktree(record["repo"], record["path"], force=True)  # all of it is on origin's branch, or still in its VM
     except (BackendError, gitops.GitError, OSError) as cleanup:
         trouble = str(cleanup)
     fields = {key: worker.get(key) for key in (*MOVED, *PLACE)}
@@ -242,7 +249,7 @@ def _start(backend, name, worker, path, brief, record, session, timeout):
 
 
 def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, goal=None, model=None, effort=None, setup=True, force=False,
-             force_budget=False, timeout=180.0, say=print, allow_public_workdir=False) -> dict:
+             force_budget=False, timeout=180.0, say=print) -> dict:
     spawn, cloud = ctx.cap("spawn"), ctx.cap("cloud")
     if not spawn or not cloud:
         raise HandoverError("a handover needs the spawn and cloud capabilities, and one is off (rex.caps)")
@@ -259,11 +266,11 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         if link and link.linked(worker):
             raise HandoverError(f"{name} is a linked cloud worker: its conversation is in a terminal on its runner, and the session a "
                                 f"handover would bring over is its keeper's, which did none of the work. Its window is that terminal "
-                                f"already; to go on here, retire it and spawn a local worker on {worker.get('branch')}")
+                                f"already; to go on here, retire it and spawn a local worker on {worker.get('branch')}. Its "
+                                f"{_cloudwork.FOLDER}/ notes are only on its runner and go with it: ask it first for what must be kept")
         if not worker.get("cloud_session"):
             raise HandoverError(f"{name} has no cloud session on record, so it can't be asked to push")
         repo, branch = Path(worker["repo"]), worker["branch"]
-        _cloudwork.check_private(repo, allow_public_workdir or bool(worker.get("public_workdir")))
         spawn.check_launch("claude", force_budget)
         spawn.check_room(1, force_budget)
         spawn._check_capacity(name, force, moving=True)
@@ -276,22 +283,31 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         text = _goal(name, worker, goal, store.path("briefs", f"{name}.md"))  # one too long is refused before the cloud worker is asked
 
         nonce = uuid.uuid4().hex[:12]
-        try:
-            _cloudwork.publish(repo, name, branch)
-        except gitops.GitError as exc:
-            raise HandoverError(f"{_cloudwork.side_branch(name)} could not be pushed, so nothing was asked of {name}: {exc}")
-        cloud.send(worker, ask_text(name, branch, nonce))
-        say(f"1. asked {name} to push everything and stop ({where})")
-        record = wait_for_push(repo, name, branch, nonce, push_timeout, where)
+        with _cloudwork.Returns(worker["cloud_session"], nonce) as returns:
+            try:
+                setup_there = _cloudwork.setup_command(repo, name, branch, late=True)
+            except gitops.GitError as exc:
+                raise HandoverError(f"{exc}. Nothing was asked of {name}")
+            try:
+                _cloudwork.publish(repo)
+                returns.begin()
+            except gitops.GitError as exc:
+                raise HandoverError(f"its helper could not be put on origin, so nothing was asked of {name}: {exc}")
+            except _cloudevents.EventsError as exc:
+                raise HandoverError(f"the events of {name}'s session, which its work files come by, can't be read, so nothing was asked of "
+                                    f"it: {exc}")
+            cloud.send(worker, ask_text(name, branch, nonce, setup_there))
+            say(f"1. asked {name} to push everything and stop ({where})")
+            record, packed = wait_for_push(repo, name, branch, returns, push_timeout, where)
         say(f"2. pushed: {branch} at {record['head'][:12]}")
         check_left(name, record, temporary)
-        dropped = len(record.get("outside") or []) + len(record.get("left") or [])
+        dropped = sum(len(record.get(key) or []) for key, _ in WHERE)
         say("3. no work file is left behind" + (f"; {dropped} confirmed temporary" if dropped else ""))
         try:
             cloud.look(name, worker)  # its last report, which the watch may not have read yet, comes with it
         except (UserError, gitops.GitError, lab.Refused, OSError) as exc:
             print(f"warning: its newest report commit was not read: {exc}", file=sys.stderr)
-        out = _land(ctx, backend, name, worker, repo, branch, path, record, fresh, text, model, effort, setup, force, timeout, say)
+        out = _land(ctx, backend, name, worker, repo, branch, path, record, packed, fresh, text, model, effort, setup, force, timeout, say)
         out["archive"] = cloud.left_running(worker)
         try:
             cloud.close_pane(backend, name)
@@ -301,7 +317,7 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         return out
 
 
-def _land(ctx, backend, name, worker, repo, branch, path, pushed, fresh, text, model, effort, setup, force, timeout, say) -> dict:
+def _land(ctx, backend, name, worker, repo, branch, path, pushed, packed, fresh, text, model, effort, setup, force, timeout, say) -> dict:
     """Steps 4 to 6, on this Mac, each undone if a later one fails before its Claude is up."""
     spawn = ctx.cap("spawn")
     record = {"repo": str(repo), "branch": branch, "model": model or config.get("model"), "effort": effort or config.get("effort"),
@@ -310,7 +326,7 @@ def _land(ctx, backend, name, worker, repo, branch, path, pushed, fresh, text, m
     try:
         spawn.make_worktree(name, repo, branch, path, record, None, setup)
         _on_branch(path, branch, pushed["head"])
-        restored = _cloudwork.restore(repo, name, path)
+        restored = _cloudwork.restore(packed, path)
         say(f"4. worktree {record['path']}, with {len(restored['files'])} work files in {_cloudwork.FOLDER}/")
         with store.locked("locks/spawn.lock"):
             spawn._check_capacity(name, force, moving=True)
@@ -346,7 +362,7 @@ def _land(ctx, backend, name, worker, repo, branch, path, pushed, fresh, text, m
     result = spawn.give_goal(backend, name, record, text, outcome, why)
     bus.emit("worker.handover", name=name, conversation=conversation)
     return {**result, "conversation": conversation, "work_files": restored["files"],
-            "left_in_cloud": [*(pushed.get("outside") or []), *(pushed.get("left") or []), *(pushed.get("built") or []), *restored["skipped"]]}
+            "left_in_cloud": [*(pushed.get("outside") or []), *(pushed.get("left") or []), *(pushed.get("large") or []), *(pushed.get("built") or []), *restored["skipped"]]}
 
 
 def _configure(p):
@@ -357,8 +373,6 @@ def _configure(p):
     p.add_argument("--push-timeout", type=float, default=PUSH_TIMEOUT, metavar="SECONDS", help=f"how long to wait for its push (default {PUSH_TIMEOUT})")
     p.add_argument("--temporary", action="append", default=[], metavar="PATH",
                    help="a file or folder of its, as the refusal names it, that may be lost (repeatable)")
-    p.add_argument("--allow-public-workdir", action="store_true",
-                   help="on a public repository: hand over although its .athena/ notes will be public there")
     p.add_argument("--fresh", action="store_true", help="start a new conversation from its brief and a summary, without teleport")
     p.add_argument("--goal", help="its /goal condition here (default: the one it was launched with)")
     p.add_argument("--model")
@@ -373,7 +387,7 @@ def _configure(p):
 def _run(args):
     say = (lambda text: print(text, file=sys.stderr)) if args.json else (lambda text: print(text, flush=True))
     out = handover(caps.CTX, args.name, args.push_timeout, args.temporary, args.fresh, args.goal, args.model, args.effort,
-                   not args.no_setup, args.force, args.force_budget, args.timeout, say, args.allow_public_workdir)
+                   not args.no_setup, args.force, args.force_budget, args.timeout, say)
     if args.json:
         print(json.dumps(out, indent=1))
         return 3 if out.get("pending") else 0
