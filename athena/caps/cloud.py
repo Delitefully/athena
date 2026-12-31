@@ -502,7 +502,7 @@ def open_pane(backend, name, worker, only_if_needed=False, now=None) -> dict:
     doctor's and the watch's way, under a lock they share, and only when it still needs making."""
     with store.locked(f"locks/cloud-pane-{name}.lock"):
         worker = {**worker, **(ledger.get(name) or {})}
-        if only_if_needed and (worker.get("state") != "live" or ledger.is_retiring(worker)
+        if only_if_needed and (worker.get("state") != "live" or not is_cloud(worker) or ledger.is_retiring(worker)
                                or not pane_trouble(backend, name, worker, now)):
             return worker.get("cloud_pane") or {}
         repo = worker["repo"]
