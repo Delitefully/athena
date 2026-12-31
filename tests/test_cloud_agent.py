@@ -4,6 +4,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -243,6 +244,15 @@ class Ensure(Base):
         self.assertEqual(out["terminal"], "resumed")
         self.assertIn(f"--resume {started}", self.script())
         self.assertNotIn("--continue", self.script())
+
+    def test_claude_runs_on_the_model_and_effort_it_was_given_after_a_pause_too(self):
+        """Seen live: started with neither, a linked worker ran on Haiku."""
+        flags = "claude --permission-mode auto --model 'opus[1m]' --effort high"
+        self.agent.ensure(cwd=self.dir, task_file=self.task(), model="opus[1m]", effort="high")
+        self.assertIn(f"\n{flags} --session-id ", self.script())
+        self.tmux.session = False
+        self.agent.ensure()
+        self.assertRegex(self.script(), rf"\n{re.escape(flags)} --resume \S+ \|\| {re.escape(flags)}\n")
 
     def test_the_start_script_marks_claude_as_running_and_unmarks_it_when_it_exits(self):
         """Seen on a real runner: tmux names the start script (bash) as the pane's program, never claude, so that can't tell

@@ -4,6 +4,8 @@
 
 - **The watch no longer runs the cloud link's helper every round.** It is named `tend`, not `tick`, so with no linked worker the watch no longer tries to bring athena's tailnet node up each round.
 
+- **A cloud worker runs on your configured model and effort,** or on `--model` and `--effort`, which `spawn --cloud` now takes. Before,
+  it ran on a default of Claude Code's own, which for a linked worker could be Haiku.
 - **A cloud worker can move to this Mac.** `athena handover <w>` has it push everything and stop, makes its worktree and window as
   spawn does, and goes on there under the same name, with its brief, goal, ticket, reviews, reports, items and work files. Its
   conversation comes along with `claude --teleport`, or a new one starts from a summary. See `docs/commands.md`.

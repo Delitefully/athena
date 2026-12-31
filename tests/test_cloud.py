@@ -171,7 +171,7 @@ class Launch(Cloud):
         self.assertIsNone(ledger.get("d"))
 
     def test_what_a_cloud_session_cant_take_is_refused_before_anything_is_made(self):
-        for more, words in (({"agent": "pi"}, "agent pi"), ({"ultracode": True}, "ultracode"), ({"model": "opus"}, "--model"),
+        for more, words in (({"agent": "pi"}, "agent pi"), ({"ultracode": True}, "ultracode"),
                             ({"goal": None, "brief_path": None}, "needs --goal")):
             with self.subTest(more=more), self.assertRaisesRegex(UserError, words):
                 self.launch(**more)
@@ -250,8 +250,8 @@ class Launch(Cloud):
         out = self.launch(environment=ENV)
         args = [line[4:] for line in self.said().splitlines() if line.startswith("arg ")]
         self.assertEqual(args[0], "--cloud")
-        self.assertEqual(args[2:], ["--permission-mode", "auto", "--environment", ENV],
-                         "the task first, then its permission mode, then the environment it runs on")
+        self.assertEqual(args[2:], ["--permission-mode", "auto", "--model", "opus", "--effort", "high", "--environment", ENV],
+                         "the task first, then its permission mode, its model and effort, then the environment it runs on")
         self.assertEqual((out["environment"], ledger.get(NAME)["environment"]), (ENV, ENV))
 
     def test_the_session_starts_in_auto_mode(self):
@@ -260,6 +260,18 @@ class Launch(Cloud):
         self.assertEqual(args[0], "--cloud")
         self.assertEqual(args[2:4], ["--permission-mode", "auto"], "no one is there to answer a prompt, so it starts in auto mode")
         self.assertEqual(cloud.launch_argv("task")[-2:], ["--permission-mode", "auto"])
+
+    def test_it_runs_on_athenas_configured_model_and_effort(self):
+        """Seen live: with neither passed, a cloud session runs on a default of Claude Code's own."""
+        self.write_config(model="fable", effort="xhigh")
+        self.launch()
+        self.assertIn("arg --model\narg fable\narg --effort\narg xhigh\n", self.said())
+        self.assertEqual((ledger.get(NAME)["model"], ledger.get(NAME)["effort"]), ("fable", "xhigh"))
+
+    def test_a_model_and_effort_given_at_the_launch_win(self):
+        self.launch(model="sonnet", effort="low")
+        self.assertIn("arg --model\narg sonnet\narg --effort\narg low\n", self.said())
+        self.assertEqual((ledger.get(NAME)["model"], ledger.get(NAME)["effort"]), ("sonnet", "low"))
 
     def test_without_an_environment_none_is_passed_or_recorded(self):
         self.launch()
@@ -824,6 +836,33 @@ class WorkFolder(Cloud):
         with mock.patch.object(gitops, "git", wraps=gitops.git) as asked:
             _cloudwork.publish(self.repo_path)
         self.assertNotIn("push", [call.args[1] for call in asked.call_args_list])
+
+    def test_two_first_workers_at_once_both_launch(self):
+        """Seen live: the one whose push came second was refused, though the ref it wanted was there by then."""
+        real, seen = gitops.git, []
+
+        def other_first(repo, *args, **more):
+            out = real(repo, *args, **more)
+            if args[0] == "ls-remote" and not seen:
+                seen.append(out)
+                blob = real(self.origin, "hash-object", "-w", "--stdin", stdin=_cloudwork.HELPER.read_text())
+                real(self.origin, "update-ref", _cloudwork.helper_ref(self.repo_path), blob)
+            elif args[0] == "push" and _cloudwork.REFS in args[-1]:
+                raise gitops.GitError("cannot lock ref: reference already exists")
+            return out
+        with mock.patch.object(gitops, "git", other_first):
+            _cloudwork.publish(self.repo_path)
+        self.assertEqual(seen, [""])
+
+    def test_a_push_that_fails_with_no_helper_there_is_said(self):
+        real = gitops.git
+
+        def refused(repo, *args, **more):
+            if args[0] == "push":
+                raise gitops.GitError("no access")
+            return real(repo, *args, **more)
+        with mock.patch.object(gitops, "git", refused), self.assertRaisesRegex(gitops.GitError, "no access"):
+            _cloudwork.publish(self.repo_path)
 
     def test_a_public_repo_is_launched_as_no_note_is_pushed_anywhere(self):
         github_says(self, "PUBLIC")

@@ -254,7 +254,7 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         raise SpawnError(f"--environment {environment!r} is not an environment id: letters, digits, _ and -, not starting with -")
     _check_agent(agent, ultracode)
     if cloud:
-        _check_cloud(agent, ultracode, model, effort, goal, prompt)
+        _check_cloud(agent, ultracode, goal, prompt)
     if agent == "claude" and not cloud:  # Pi's own configured default model stands unless one is given
         model, effort = model or config.get("model"), effort or config.get("effort")
     if not store.valid_name(name) or name in RESERVED:
@@ -290,7 +290,7 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         raise SpawnError(f"--start {start}: no such commit in {repo}")
     if cloud:
         return _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
-                            environment)
+                            environment, model, effort)
     path = worktree_path(repo, branch)
     if path.exists():
         raise SpawnError(f"{path} already exists; retire the old worker first")
@@ -447,21 +447,18 @@ def _start_claude(backend, name, label, path, brief, gate, ultracode, workflow_s
                   setup_log=record.get("setup_log"))
 
 
-def _check_cloud(agent, ultracode, model, effort, goal, prompt):
-    """What a cloud session can't take. `claude --cloud` documents no model, effort or settings, so none is passed silently."""
+def _check_cloud(agent, ultracode, goal, prompt):
+    """What a cloud session can't take, refused, never dropped silently."""
     if agent != "claude":
         raise SpawnError("--cloud runs Claude Code on the web, so it can't take --agent pi")
     if ultracode:
         raise SpawnError("--cloud can't take --ultracode: a cloud session takes no settings file from athena")
-    if model or effort:
-        raise SpawnError("--cloud can't take --model or --effort: `claude --cloud` has no documented way to set them, so the "
-                         "session runs on its own defaults")
     if not (goal or prompt):
         raise SpawnError("--cloud needs --goal (with --brief) or --prompt: a cloud session starts with its task")
 
 
 def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
-                 environment=None) -> dict:
+                 environment=None, model=None, effort=None) -> dict:
     """The branch pushed, then `claude --cloud` with the brief and goal as its task, on `environment` when one is given. Nothing local stays but its Rex window, `☁ <name>`
     in its repo's session, which shows the session: no worktree. It counts toward the cloud limit, not the local worker cap or this
     Mac's budget."""
@@ -480,7 +477,8 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     link = caps.get("cloudlink")
     linked = bool(link and environment and environment == link.link_environment())
     text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr, linked=linked, setup=setup)
-    record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title, "model": None, "effort": None,
+    record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title,
+              "model": model or config.get("model"), "effort": effort or config.get("effort"),
               "backend": None, "label": label_for(name, title, linear, branch), "cloud": True}
     record.update({key: value for key, value in (("goal", goal), ("first_prompt", prompt)) if value})  # a handover gives it again
     if linked:  # the session's own Claude only keeps the VM awake; the task is the first message of the Claude in its terminal
@@ -506,7 +504,8 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
         if linked:
             link.forget(name)  # a name used before: nothing of the earlier worker's link is the new one's
             store.write_text(link.task_file(name), task)
-        made = cloud.launch(repo, branch, text, environment=environment)
+        made = cloud.launch(repo, branch, text, environment=environment,
+                            **({} if linked else {"model": record["model"], "effort": record["effort"]}))  # a linked one's go to its runner's Claude
     except (cloud.CloudError, gitops.GitError, OSError) as exc:
         ledger.append("failed", name, reason=str(exc), cleaned=True)
         raise SpawnError(f"launch of {name} failed: {exc}")

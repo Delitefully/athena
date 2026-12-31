@@ -250,10 +250,12 @@ class Agent:
             self.sleep(0.5)
         return False
 
-    def ensure(self, cwd=None, task_file=None, label=None, branch=None, git_name=None, git_email=None) -> dict:
+    def ensure(self, cwd=None, task_file=None, label=None, branch=None, git_name=None, git_email=None, model=None,
+               effort=None) -> dict:
         """The terminal, running. Started on the task the first time, resumed after that; what waited is pasted in. A terminal
         that is already there is not touched: no key is pressed in it. What is committed in the checkout, a report among it, is
-        under the human's name, `git_name` and `git_email`: a VM's git is set up as Claude, which a repository may refuse."""
+        under the human's name, `git_name` and `git_email`: a VM's git is set up as Claude, which a repository may refuse. Claude runs on
+        `model` and `effort`, and again on those after a pause: with neither it takes a default of the VM's, which was Haiku."""
         self.ident()  # made before the lock below is taken: it takes the lock itself the first time
         with self._locked():
             state = self._read("terminal.json", {})
@@ -269,12 +271,14 @@ class Agent:
             task_file = task_file or state.get("task_file")
             resume = state.get("claude_session") if state.get("started") else None
             session = resume or str(uuid.uuid4())
+            model, effort = model or state.get("model"), effort or state.get("effort")
+            claude = CLAUDE + "".join(f" --{key} {shlex.quote(value)}" for key, value in (("model", model), ("effort", effort)) if value)
             if resume:  # its own conversation by id: the keeper's is in the same folder, and newer
-                line = f"{CLAUDE} --resume {session} || {CLAUDE}"
+                line = f"{claude} --resume {session} || {claude}"
             elif task_file:
-                line = f'{CLAUDE} --session-id {session} "$(cat {shlex.quote(task_file)})"'
+                line = f'{claude} --session-id {session} "$(cat {shlex.quote(task_file)})"'
             else:
-                line = f"{CLAUDE} --session-id {session}"
+                line = f"{claude} --session-id {session}"
             with open(self._path("start.sh"), "w") as f:
                 f.write(f"#!/bin/bash\n# written by athena's agent: the worker's Claude, as it runs on a laptop, with the session's own\n"
                         f"# environment (its proxy, certificates and git settings), which `athena-join` saved\n"
@@ -291,7 +295,8 @@ class Agent:
                                   ("status-right", " ctrl-b d: back to athena "), ("mouse", "on"), ("history-limit", "50000")):
                 self._tmux("set-option", "-t", SESSION, option, value)
             self._write("terminal.json", {"started": time.time(), "cwd": cwd, "task_file": task_file, "label": label,
-                                          "branch": branch or state.get("branch"), "claude_session": session})
+                                          "branch": branch or state.get("branch"), "claude_session": session,
+                                          "model": model, "effort": effort})
             ready = self._wait_ready()
             return {"terminal": "resumed" if resume else "started", "ready": ready, "pasted": self._settle(self._inbox()),
                     "runner": self.ident()}
@@ -364,6 +369,8 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("--branch")
     p.add_argument("--git-name")
     p.add_argument("--git-email")
+    p.add_argument("--model")
+    p.add_argument("--effort")
     sub.add_parser("release")
     sub.add_parser("status")
     args = parser.parse_args(argv)
@@ -394,7 +401,8 @@ def main(argv=None, agent=None) -> int:
         out = agent.deliver(args.seq, sys.stdin.read().strip("\n"))
         print("already there: nothing pasted" if out["dup"] else "passed on" if out["pasted"] else "kept until its turn at the prompt")
     elif args.verb == "ensure":
-        print(json.dumps(agent.ensure(args.cwd, args.task_file, args.label, args.branch, args.git_name, args.git_email)))
+        print(json.dumps(agent.ensure(args.cwd, args.task_file, args.label, args.branch, args.git_name, args.git_email,
+                                      args.model, args.effort)))
     elif args.verb == "release":
         agent.release()
         print("released")
