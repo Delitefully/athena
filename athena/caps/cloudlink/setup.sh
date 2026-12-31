@@ -1,8 +1,11 @@
 #!/bin/bash
 # The setup script of the Claude Code cloud environment whose sessions athena links to (docs/commands.md, "A linked cloud
-# worker"). Paste it into the environment's Setup script field at claude.ai/code. It runs as root before Claude starts, and
-# only what it writes to disk survives into a session, so it installs; it starts nothing. The join itself is not here: a
-# linked worker's session is handed join.sh and hold.sh in its first message and runs them itself.
+# worker"). Paste all of it into the environment's Setup script field at claude.ai/code.
+#
+# It runs as root before Claude starts, and only what it writes to disk survives into a session, so it starts nothing: it installs
+# Tailscale and the join script, and adds a SessionStart hook to the VM's own settings. Claude Code runs that hook at the start of
+# every session and each time a paused one wakes, and it puts the VM on its owner's tailnet in the background, as an ephemeral node
+# tagged tag:athena-cloud: the owner's athena can reach it over SSH, and it can reach nothing.
 #
 # The environment also needs: Network access "Limited" with tailscale.com, *.tailscale.com and *.tailscale.io allowed, and one
 # network secret for api.tailscale.com, path /api/v2/oauth/token, header Authorization, prefix Basic, value base64 of
@@ -13,5 +16,80 @@ export DEBIAN_FRONTEND=noninteractive
 		curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list &&
 		apt-get update -q -o Dir::Etc::sourcelist=sources.list.d/tailscale.list -o Dir::Etc::sourceparts=- &&
 		apt-get install -y -q tailscale
-) >/var/log/athena-setup.log 2>&1 || true
+) >/var/log/athena-setup.log 2>&1
+
+cat >/usr/local/bin/athena-join <<'JOIN'
+#!/bin/bash
+# Puts this VM on its owner's tailnet as an ephemeral node tagged tag:athena-cloud, reachable by athena on the owner's Mac
+# over SSH and able to reach nothing. Safe to run again: a VM that is on the tailnet is left alone.
+#
+# The credential that makes join keys is not in this VM. It is a network secret of the cloud environment: the session's
+# proxy adds it to the one token request below after that request has left. What comes back is a token good for an hour
+# that can only make keys for this tag, and from it a key that works once and expires in two minutes.
+mkdir -p /var/lib/athena /run/athena
+exec 9>/run/athena/join.lock
+flock -w 60 9 || exit 0
+sock=/run/athena/tailscaled.sock
+ts() { tailscale --socket=$sock "$@"; }
+if ts status --json 2>/dev/null | grep -q '"BackendState": *"Running"'; then
+	echo "already on the tailnet"
+	exit 0
+fi
+if ! pgrep -x tailscaled >/dev/null; then
+	setsid nohup tailscaled --tun=userspace-networking --state=mem: --statedir=/run/athena/ts --socket=$sock \
+		>/var/log/athena-tailscaled.log 2>&1 </dev/null &
+	for _ in $(seq 1 20); do ts status >/dev/null 2>&1 && break; [ -S $sock ] && break; sleep 0.5; done
+fi
+field() { python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1]) or "")' "$1" 2>/dev/null; }
+token=$(curl -sS -m 20 -X POST -d grant_type=client_credentials ${TS_OAUTH_CLIENT_ID:+-d client_id=$TS_OAUTH_CLIENT_ID} \
+	https://api.tailscale.com/api/v2/oauth/token | field access_token)
+if [ -z "$token" ]; then
+	echo "athena-join: no token came back: is the environment's network secret for api.tailscale.com set?" >&2
+	exit 1
+fi
+# The token and the key go from here to curl and tailscale in root-only files, never on a command line.
+(umask 077; printf 'Authorization: Bearer %s\n' "$token" >/run/athena/auth-header)
+unset token
+key=$(curl -sS -m 20 -X POST -H @/run/athena/auth-header -H 'Content-Type: application/json' \
+	-d '{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":true,"preauthorized":true,"tags":["tag:athena-cloud"]}}},"expirySeconds":120,"description":"athena cloud runner"}' \
+	https://login.tailscale.com/api/v2/tailnet/-/keys | field key)
+rm -f /run/athena/auth-header
+if [ -z "$key" ]; then
+	echo "athena-join: no join key came back" >&2
+	exit 1
+fi
+(umask 077; printf '%s' "$key" >/run/athena/join-key)
+unset key
+session=${CLAUDE_CODE_REMOTE_SESSION_ID:-$(hostname)}
+name="athena-$(printf '%s' "${session#*_}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-50)"
+ts up --auth-key=file:/run/athena/join-key --hostname="$name" --ssh --advertise-tags=tag:athena-cloud --timeout=40s
+code=$?
+rm -f /run/athena/join-key
+[ $code -eq 0 ] && echo "on the tailnet as $name"
+exit $code
+JOIN
+cat >/usr/local/bin/athena-link-start <<'START'
+#!/bin/bash
+# The SessionStart hook: the join in the background, so a session never waits for it.
+setsid nohup /usr/local/bin/athena-join >>/var/log/athena-join.log 2>&1 </dev/null &
+exit 0
+START
+chmod 755 /usr/local/bin/athena-join /usr/local/bin/athena-link-start
+
+python3 - <<'HOOK' >>/var/log/athena-setup.log 2>&1
+import json, os
+path = os.path.expanduser("~/.claude/settings.json")
+try:
+    with open(path) as f:
+        settings = json.load(f)
+except (OSError, ValueError):
+    settings = {}
+command = "/usr/local/bin/athena-link-start"
+starts = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
+if not any(hook.get("command") == command for entry in starts for hook in entry.get("hooks") or []):
+    starts.append({"hooks": [{"type": "command", "command": command, "timeout": 20}]})
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(settings, f, indent=2)
+HOOK
 exit 0
