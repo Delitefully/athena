@@ -11,7 +11,11 @@ it finds to the worker's status file, as the gate writes a local report, so stat
 as they read any report. A commit after the report means the worker is working again.
 
 Messages go through Claude Code's documented follow-up, `claude -p "<text>" --cloud <session>`. Claude Code documents no command to
-stop or archive a cloud session, so a retire records the worker retired and says where to archive it by hand.
+stop or archive a cloud session, only the menu at claude.ai/code, so a retire and a handover tell the session to stop and say where
+to archive it by hand (`left_running`).
+
+Its work items stay inside its checkout: the rule and its side branch are _cloudwork.py's, its events _cloudevents.py's, and
+continuing it on this Mac is `athena handover`'s.
 """
 import contextlib
 import fcntl
@@ -31,6 +35,7 @@ import threading
 import time
 
 from athena.cli import UserError
+from athena.caps import _cloudwork
 from athena.kernel import agents, bus, caps, config, gitops, ledger, store
 from athena.kernel.backend import BackendError, Place
 
@@ -80,14 +85,14 @@ def session_of(text):
 def task_text(name, branch, base, slug, brief_text, condition=None, prompt=None, no_pr=False) -> str:
     """The cloud session's first message: the brief itself (its file is on this Mac), the goal, and how to report from there."""
     report = ('ATHENA-REPORT {"status":"DONE|DONE_WITH_CONCERNS|IN_PROGRESS|BLOCKED|NEEDS_CONTEXT","verify":"<command> -> pass|fail",'
-              '"decisions":[],"concerns":[],"summary":"<a sentence or two>"}')
+              '"decisions":[],"concerns":[],"outside":[],"summary":"<a sentence or two>"}')
     pr = ("This work needs no PR: open none, and file DONE without one." if no_pr else
           f"Open a draft PR from {branch} into {base} with GitHub's REST API, as `gh pr` uses GraphQL, which this environment's "
           f"GitHub proxy refuses: `gh api repos/{slug}/pulls -f head={branch} -f base={base} -f title=\"...\" -f body=\"...\" "
           f"-F draft=true`.")
     parts = [f"You are athena worker {name}, running as a Claude Code cloud session.",
              f"Work only on the branch {branch}: commit there and push with `git push origin HEAD:{branch}`. Never push another branch.",
-             pr]
+             _cloudwork.rule(name), pr]
     if brief_text:
         parts.append(f"Your brief follows between the BRIEF lines; read it first.\nBRIEF\n{brief_text.strip()}\nBRIEF")
     if condition:
@@ -312,12 +317,17 @@ def read_report(repo, branch, needs_pr=False, pr_url=None) -> dict:
         report = {"status": str(found.get("status") or "").upper(), "pr": pr_url or "", "head": sha,
                   "verify": str(found.get("verify") or ""), "decisions": list(found.get("decisions") or []),
                   "concerns": list(found.get("concerns") or [])}
+        outside = found.get("outside") if isinstance(found.get("outside"), list) else []
+        report["concerns"] += [f"written outside its work folder: {path}" for path in outside]
         summary = str(found.get("summary") or "")[:hooks.SUMMARY_LIMIT]
         if at:
             return {"state": "working", "report": None, "last_report": report, "summary": summary, "sha": sha, "why": None}
         why = hooks.refusal("", report, None)
         if not why and report["status"] in hooks.DONE and needs_pr and not pr_url:
             why = f"{report['status']} needs an open PR for {branch}, and none was found"
+        if not why and report["status"] in hooks.DONE and outside:
+            why = (f"it left work outside its work folder: {', '.join(str(p) for p in outside[:5])}. It must move that into "
+                   f"{_cloudwork.FOLDER}/, or delete what was temporary, and report again")
         if why:
             return {"state": "idle-unreported", "report": None, "last_report": None, "summary": summary, "sha": sha, "why": why}
         settled, _ = hooks.next_state("working", {"hook_event_name": "Stop"}, {"report": report})
@@ -362,6 +372,8 @@ def look(name, worker, now=None) -> dict:
     if seen["report"]:
         data["last_summary"] = seen["summary"]
     with store.locked(f"locks/{name}.hook.lock"):
+        if not is_cloud(ledger.get(name)):  # handed over to this Mac since: its own hooks write this file now
+            return store.read_dict(target)
         store.write_json(target, data)
     if data["state"] != prev.get("state"):
         bus.emit("worker.state", name=name, before=prev.get("state"), state=data["state"])
@@ -386,10 +398,25 @@ def tick(ctx, now):
     return []
 
 
+STOP = ("Your chief of staff has retired you. Stop now: commit and push nothing more, on any branch, and start nothing new.")
+
+
+def left_running(worker) -> str:
+    """What to do about a session athena is done with. Claude Code documents archiving only in the menu at claude.ai/code: no command,
+    flag or API does it, so this says where."""
+    return ("Claude Code has no documented command to archive a cloud session, so it is still there, told to stop: archive it at "
+            f"{link_of(worker) or 'claude.ai/code'} (its menu, Archive)")
+
+
 def retire(name, worker, backend=None) -> dict:
-    """Recorded retired, then its Rex window closed; its branch is never touched. Claude Code documents no command that stops or
-    archives a cloud session."""
+    """Its session told to stop, so it pushes nothing more; recorded retired, then its Rex window closed. Its branches are never touched."""
     ledger.append("update", name, retiring=time.time())
+    stopped = None
+    if store.read_dict(store.path("workers", f"{name}.json")).get("state") == "working":  # one that reported has stopped by itself
+        try:
+            send(worker, STOP)
+        except CloudError as exc:
+            stopped = str(exc)
     try:
         from athena.caps.retire import _history
         _history(caps.CTX, worker, name)
@@ -399,7 +426,7 @@ def retire(name, worker, backend=None) -> dict:
         raise
     bus.emit("worker.retired", name=name)
     out = {"name": name, "cloud": True, "session_url": worker.get("session_url"), "branch": worker.get("branch"), "kept": [],
-           "removed": False}
+           "removed": False, "archive": left_running(worker), **({"stop_failed": stopped} if stopped else {})}
     if backend is not None:
         try:
             close_pane(backend, name)

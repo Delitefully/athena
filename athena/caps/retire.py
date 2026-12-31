@@ -9,6 +9,7 @@ wrong. What the world can't say goes on record as it is made: where the work wen
 """
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -299,8 +300,9 @@ def _run(args):
     out = retire(caps.CTX, args.name, args.force, args.keep_worktree)
     if out.get("cloud") and not args.json:
         print(f"{args.name} retired; its branch {out['branch']} stays on origin, untouched")
-        print("Claude Code has no documented command to stop or archive a cloud session, so it is still there: archive it at "
-              f"{out.get('session_url') or 'claude.ai/code'}")
+        if out.get("stop_failed"):
+            print(f"warning: it could not be told to stop, so it may push again: {out['stop_failed']}", file=sys.stderr)
+        print(out["archive"])
         return 0
     if args.json:
         print(json.dumps(out, indent=1))

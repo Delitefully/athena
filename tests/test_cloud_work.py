@@ -1,0 +1,185 @@
+"""A cloud worker's work folder (cloud/workdir.py), run as the cloud VM runs it: a clone of a real origin, a home and a small disk
+of its own. What is written inside is saved to the side branch, and what is written outside is refused or listed."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+from harness import ROOT, Case, git
+
+NAME, BRANCH, SIDE = "c", "t/c", "athena-work/c"
+
+
+class Vm(Case):
+    """`disk` stands for the VM's `/`: home at root/, the checkout at home/user/web, temp at tmp/."""
+    def setUp(self):
+        super().setUp()
+        self.repo_path = self.repo()
+        self.origin = self.repo_path.parent / "origin.git"
+        git(self.repo_path, "push", "-q", "origin", f"HEAD:refs/heads/{BRANCH}")
+        self.disk = self.tmp / "disk"
+        self.home, self.work = self.disk / "root", self.disk / "home" / "user" / "web"
+        for folder in (self.home, self.work.parent, self.disk / "tmp"):
+            folder.mkdir(parents=True)
+        git(self.tmp, "clone", "-q", "-b", BRANCH, str(self.origin), str(self.work))
+        for key, value in (("user.name", "cloud"), ("user.email", "cloud@localhost")):
+            git(self.work, "config", key, value)
+        (self.work / ".athena").mkdir()
+        shutil.copy(ROOT / "cloud" / "workdir.py", self.work / ".athena" / "workdir.py")
+        (self.work / ".athena" / "worker.json").write_text(json.dumps({"name": NAME, "branch": BRANCH, "side": SIDE}))
+
+    def run_it(self, *args, stdin=None, remote="true"):
+        env = {**os.environ, "HOME": str(self.home), "ATHENA_WORKDIR_TOP": str(self.disk), "CLAUDE_CODE_REMOTE": remote}
+        return subprocess.run([sys.executable, "-B", str(self.work / ".athena" / "workdir.py"), *args], cwd=self.work, env=env,
+                              input=stdin, capture_output=True, text=True)
+
+    def write(self, path, text="x\n"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def saved(self, path):
+        done = subprocess.run(["git", "-C", str(self.origin), "show", f"{SIDE}:{path}"], capture_output=True, text=True)
+        return done.stdout if done.returncode == 0 else None
+
+    def record(self):
+        return json.loads(self.saved(".athena/handover.json"))
+
+
+class Setup(Vm):
+    def test_the_folder_stays_out_of_the_diff(self):
+        self.assertEqual(self.run_it("setup").returncode, 0)
+        self.write(self.work / ".athena" / "notes.md")
+        self.assertEqual(git(self.work, "status", "--porcelain"), "")
+        git(self.work, "add", "-A")
+        self.assertEqual(git(self.work, "diff", "--cached", "--name-only"), "")
+
+    def test_the_hook_joins_the_settings_there_once(self):
+        self.write(self.home / ".claude" / "settings.json", json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": []}]}}))
+        self.run_it("setup")
+        self.run_it("setup")
+        settings = json.loads((self.home / ".claude" / "settings.json").read_text())
+        self.assertEqual((settings["model"], settings["hooks"]["Stop"]), ("x", [{"hooks": []}]))
+        self.assertEqual(len(settings["hooks"]["PreToolUse"]), 1)
+        self.assertIn("workdir.py' guard", settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+
+    def test_on_a_mac_it_changes_nothing(self):
+        out = self.run_it("setup", remote="")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertFalse((self.home / ".claude").exists())
+
+
+class Guard(Vm):
+    def ask(self, path, key="file_path"):
+        return self.run_it("guard", stdin=json.dumps({"cwd": str(self.work), "tool_name": "Write", "tool_input": {key: str(path)}}))
+
+    def test_inside_temporary_and_caches_pass(self):
+        for path in (self.work / "a.py", self.work / ".athena" / "n.md", "rel/b.py", self.disk / "tmp" / "x", self.home / ".cache" / "x"):
+            with self.subTest(path=str(path)):
+                self.assertEqual(self.ask(path).returncode, 0)
+
+    def test_anywhere_else_is_refused_with_where_to_write(self):
+        for path in (self.home / "notes.md", self.work.parent / "other" / "x.md", "../x.md", "~/plan.md",
+                     self.home / ".claude" / "plans" / "p.md"):
+            with self.subTest(path=str(path)):
+                out = self.ask(path)
+                self.assertEqual(out.returncode, 2)
+                self.assertIn(f"{self.work}/.athena/", out.stderr)
+        self.assertEqual(self.ask(self.home / "n.ipynb", key="notebook_path").returncode, 2)
+
+    def test_a_link_out_of_the_folder_is_no_way_out(self):
+        (self.work / "link").symlink_to(self.home)
+        self.assertEqual(self.ask(self.work / "link" / "x.md").returncode, 2)
+
+
+class Outside(Vm):
+    def test_it_lists_what_a_shell_wrote_and_no_cache_or_temp(self):
+        self.write(self.home / "before.md")
+        self.run_it("setup")
+        stray = self.write(self.home / "notes.md")
+        self.write(self.home / ".cache" / "pip" / "x")
+        self.write(self.home / ".claude" / "history.jsonl")
+        plan = self.write(self.home / ".claude" / "plans" / "p.md")
+        memory = self.write(self.home / ".claude" / "projects" / "w" / "memory" / "m.md")
+        self.write(self.home / ".claude" / "projects" / "w" / "t.jsonl")
+        self.write(self.disk / "tmp" / "scratch")
+        self.write(self.work / "src.py")
+        listed = [line.strip() for line in self.run_it("outside").stdout.splitlines() if line.startswith("  ")]
+        self.assertEqual(listed, sorted(str(p) for p in (stray, plan, memory)))
+
+    def test_another_checkout_is_one_line(self):
+        self.run_it("setup")
+        git(self.tmp, "clone", "-q", str(self.origin), str(self.work.parent / "second"))
+        self.assertIn(f"  {self.work.parent}/second/\n", self.run_it("outside").stdout)
+
+    def test_late_looks_back_to_the_clone(self):
+        stray = self.write(self.home / "notes.md")
+        self.run_it("setup", "--late")
+        self.assertIn(str(stray), self.run_it("outside").stdout)
+
+
+class Save(Vm):
+    def setUp(self):
+        super().setUp()
+        self.run_it("setup")
+
+    def test_it_goes_to_the_side_branch_and_the_pr_branch_is_untouched(self):
+        self.write(self.work / ".athena" / "deep" / "notes.md", "found it\n")
+        before = git(self.origin, "rev-parse", BRANCH)
+        out = self.run_it("save")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.saved(".athena/deep/notes.md"), "found it\n")
+        self.assertEqual((git(self.origin, "rev-parse", BRANCH), git(self.work, "status", "--porcelain")), (before, ""))
+        self.assertTrue(all(f.startswith(".athena/") for f in git(self.origin, "ls-tree", "-r", "--name-only", SIDE).splitlines()))
+        self.run_it("save")
+        self.assertEqual(git(self.origin, "rev-list", "--count", SIDE), "2")
+
+    def test_a_secret_is_left_out_and_said(self):
+        self.write(self.work / ".athena" / ".env", "KEY=1\n")
+        self.assertIn("reads as a secret: .athena/.env", self.run_it("save").stdout)
+        self.assertIsNone(self.saved(".athena/.env"))
+
+
+class Handover(Vm):
+    def setUp(self):
+        super().setUp()
+        self.run_it("setup")
+
+    def commit(self):
+        self.write(self.work / "fix.py")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "fix")
+
+    def test_uncommitted_and_unpushed_work_is_named_and_refused(self):
+        self.write(self.work / "fix.py")
+        out = self.run_it("handover", "n1")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("not committed: fix.py", out.stdout)
+        self.commit()
+        self.assertIn("push it", self.run_it("handover", "n1").stdout)
+        self.assertFalse(self.record()["ok"])
+
+    def test_once_all_is_pushed_the_record_says_so(self):
+        self.commit()
+        git(self.work, "push", "-q", "origin", f"HEAD:{BRANCH}")
+        self.write(self.work / ".athena" / "notes.md")
+        out = self.run_it("handover", "n1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        record = self.record()
+        self.assertEqual((record["nonce"], record["ok"], record["head"], record["outside"]),
+                         ("n1", True, git(self.origin, "rev-parse", BRANCH), []))
+        self.assertEqual(self.saved(".athena/notes.md"), "x\n")
+
+    def test_a_file_outside_stops_it_until_it_is_moved(self):
+        stray = self.write(self.home / "notes.md")
+        out = self.run_it("handover", "n1")
+        self.assertEqual((out.returncode, self.record()["ok"], self.record()["outside"]), (1, False, [str(stray)]))
+        stray.rename(self.work / ".athena" / "notes.md")
+        self.assertEqual(self.run_it("handover", "n1").returncode, 0)
+
+    def test_what_the_worker_calls_temporary_is_still_listed(self):
+        stray = self.write(self.home / "scratch.txt")
+        self.assertEqual(self.run_it("handover", "n1", "--rest-is-temporary").returncode, 0)
+        record = self.record()
+        self.assertEqual((record["ok"], record["final"], record["outside"]), (False, True, [str(stray)]))
