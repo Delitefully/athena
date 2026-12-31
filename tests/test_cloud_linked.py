@@ -59,6 +59,15 @@ class Launch(Linked):
             self.assertIn(words, task)
         self.assertNotIn("athena can't run here", task)
 
+    def test_the_keeper_rejoins_the_tailnet_before_it_passes_a_message_on(self):
+        """Seen live: woken by a message, a keeper told to "pass it on, then hold" never ran the join, and the runner stayed off
+        the tailnet. The join comes first on every wake, whatever woke it."""
+        text = cloudlink.keeper_text(NAME)
+        steps = text[text.index("Each time you are woken"):text.index("Never read, edit")]
+        self.assertIn("whatever woke you", steps)
+        self.assertLess(steps.index("Run `athena-join`"), steps.index("athena relay"))
+        self.assertLess(steps.index("athena relay"), steps.index("Run `athena-hold`"))
+
     def test_a_name_used_before_starts_with_a_clean_link(self):
         self.launch(environment=HOSTED)
         with cloudlink.link_for(NAME)._state() as state:
