@@ -118,8 +118,9 @@ class Moves(Handover):
         ledger.append("review", NAME, review={"verdict": "changes", "head": "abc"})
         added = self.cli("item", "add", "a question", "--worker", NAME)
         self.assertEqual(added.returncode, 0, added.stderr)
+        blocked = {"status": "BLOCKED", "verify": "x -> fail"}
         store.write_json(store.path("workers", f"{NAME}.json"),
-                         {"name": NAME, "state": "blocked", "ts": 1.0, "report": {"status": "BLOCKED", "verify": "x -> fail"}, "cloud_tip": "a"})
+                         {"name": NAME, "state": "blocked", "ts": 1.0, "report": blocked, "last_report": blocked, "cloud_tip": "a"})
         before, asked = ledger.get(NAME), (self.state / "needs-you.json").read_text()
         self.assertIn(f'"{NAME}"', asked)
         self.hand()
@@ -137,6 +138,13 @@ class Moves(Handover):
         self.assertIn("GOAL: Fix the thing.", store.path("briefs", f"{NAME}.md").read_text())
         self.assertEqual((self.state / "needs-you.json").read_text(), asked)
         self.assertFalse(status.collect([NAME])[0]["cloud"])
+
+    def test_a_report_the_watch_has_not_read_yet_comes_too(self):
+        self.in_vm("""git commit -q --allow-empty -m "athena report: BLOCKED" \\
+            -m 'ATHENA-REPORT {"status":"BLOCKED","verify":"make check -> fail","concerns":["needs a key"]}'""")
+        out, _ = self.hand()
+        self.assertEqual(store.read_dict(store.path("workers", f"{NAME}.json"))["last_report"]["concerns"], ["needs a key"])
+        self.assertIn("- concerns: ['needs a key']", (Path(out["path"]) / handover.SESSION).read_text())
 
     def test_its_goal_goes_out_again_as_a_local_goal(self):
         self.hand()
@@ -290,14 +298,15 @@ class Archive(Handover):
 
 class Failure(Handover):
     def test_a_claude_that_wont_start_puts_the_cloud_worker_back(self):
-        before, seen = ledger.get(NAME), store.read_dict(store.path("workers", f"{NAME}.json"))
+        before = ledger.get(NAME)
         with mock.patch.object(spawn, "_wait_started", side_effect=spawn.SpawnError("Claude did not start")):
             with self.assertRaisesRegex(UserError, "It is still a cloud worker"):
                 self.hand()
         now = ledger.get(NAME)
         for key in ("cloud", "session_url", "cloud_session", "path", "backend", "model", "space", "block", "cloud_pane", "state"):
             self.assertEqual(now.get(key), before.get(key), key)
-        self.assertEqual(store.read_dict(store.path("workers", f"{NAME}.json")), seen)
+        hook = store.read_dict(store.path("workers", f"{NAME}.json"))
+        self.assertEqual((hook["state"], hook["event"], hook["cloud_url"]), ("working", "cloud", URL))
         self.assertFalse(spawn.worktree_path(self.repo_path, BRANCH).exists())
 
     def test_a_local_branch_ahead_of_origins_is_never_moved_back(self):

@@ -17,6 +17,7 @@ QUIET_EVERY = 30
 QUIET_AFTER = 120  # seconds with nothing new
 KEPT = 400  # events
 OUTPUT_LINES = 4
+TOLD_LINES = 12  # a worker's first message carries its whole brief
 CALL_WIDTH = 200
 BOLD, DIM, RED, OFF = "\x1b[1m", "\x1b[2m", "\x1b[31m", "\x1b[0m"  # the terminal's own colours, so light and dark both read
 _CONTROL = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -60,7 +61,9 @@ def lines_of(event, width) -> list:
     """One event as terminal lines, an empty one before each thing said, told or called."""
     kind, text = event["kind"], plain(event["text"]).strip("\n")
     if kind == "told":
-        return ["", *(f"{BOLD}{line}{OFF}" for line in _wrapped("❯ ", "  ", text, width))]
+        lines = _wrapped("❯ ", "  ", text, width)
+        more = [f"{DIM}  … +{len(lines) - TOLD_LINES} lines{OFF}"] if len(lines) > TOLD_LINES else []
+        return ["", *(f"{BOLD}{line}{OFF}" for line in lines[:TOLD_LINES]), *more]
     if kind == "said":
         return ["", *_wrapped("⏺ ", "  ", text, width)]
     if kind == "call":

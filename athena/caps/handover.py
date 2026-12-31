@@ -16,7 +16,7 @@ from pathlib import Path
 
 from athena.caps import _cloudevents, _cloudwork
 from athena.cli import UserError
-from athena.kernel import agents, bus, caps, config, gitops, ledger, store
+from athena.kernel import agents, bus, caps, config, gitops, lab, ledger, store
 from athena.kernel.backend import BackendError
 
 SUMMARY = "continue a cloud worker on this Mac: its branch, work files, state and conversation"
@@ -261,6 +261,10 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         say(f"2. pushed: {branch} at {record['head'][:12]}")
         check_outside(name, record, temporary)
         say("3. nothing is left outside its work folder" + (f", {len(record['outside'])} confirmed temporary" if record.get("outside") else ""))
+        try:
+            cloud.look(name, worker)  # its last report, which the watch may not have read yet, comes with it
+        except (UserError, gitops.GitError, lab.Refused, OSError) as exc:
+            print(f"warning: its newest report commit was not read: {exc}", file=sys.stderr)
         out = _land(ctx, backend, name, worker, repo, branch, path, record, fresh, text, model, effort, setup, force, timeout, say)
         out["archive"] = cloud.left_running(worker)
         try:

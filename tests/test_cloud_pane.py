@@ -181,6 +181,11 @@ class Events(unittest.TestCase):
             self.assertIn(words, text)
         self.assertNotIn("evil", text)
 
+    def test_a_long_message_is_cut_so_the_work_shows(self):
+        lines = _cloudlive.lines_of({"kind": "told", "what": "message to Claude", "at": None, "text": "x\n" * 40}, 60)
+        self.assertEqual(len(lines), _cloudlive.TOLD_LINES + 2)
+        self.assertIn("+28 lines", lines[-1])
+
     def test_only_the_newest_lines_that_fit_are_shown(self):
         lines = _cloudlive.body(_cloudevents.parse(PAGE)["events"], 60, 3)
         self.assertEqual(len(lines), 3)
