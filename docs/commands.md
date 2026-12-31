@@ -45,7 +45,7 @@ athena spawn --agent pi --repo <path> --branch <branch> --name <name> --brief <f
 Runs the worker as a Claude Code cloud session (Claude Code on the web) instead of a local worktree and Claude:
 
 ```
-athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr] [--environment <id>]
+athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr] [--environment <id>] [--model <m>] [--effort <e>]
 ```
 
 - **Launch.** The mechanism is Claude Code's own `claude --cloud "<task>"`, which, as its docs say, clones the current
@@ -201,7 +201,7 @@ interactive Claude Code in tmux on the same VM, started by athena, and the sessi
 Mac.
 
 ```
-athena spawn --cloud --environment <the link environment> --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>"
+athena spawn --cloud --environment <the link environment> --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--model <m>] [--effort <e>]
 ```
 
 A worker is linked when its `--environment` is the one in `rex.cloud_link_environment`. What changes from a cloud worker

@@ -205,9 +205,9 @@ PERMISSION_MODE = "auto"  # a cloud session has no one at it to answer a permiss
 
 def launch_argv(text, environment=None, model=None, effort=None) -> list:
     """The command that makes the session: the task, the permission mode it starts in, its model and effort, then the cloud
-    environment it runs on, if one was named. `claude --cloud` takes `--model` and `--effort` (seen live on 2.1.358; its docs don't
-    say so), and without them a session runs on a default of Claude Code's own. Without `--permission-mode`, the session would start in the mode Claude Code picks for it (Accept edits),
-    where it stalls on a prompt no one is there to answer."""
+    environment it runs on, if one was named. `claude --cloud` takes `--model` and `--effort` (seen live on 2.1.358; its docs
+    don't say so), and without them a session runs on a default of Claude Code's own. Without `--permission-mode`, the session
+    would start in the mode Claude Code picks for it (Accept edits), where it stalls on a prompt no one is there to answer."""
     return [*_claude(), "--cloud", text, "--permission-mode", PERMISSION_MODE,
             *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
             *(["--environment", environment] if environment and not launch_settings(environment) else [])]
