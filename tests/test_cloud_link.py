@@ -12,7 +12,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from athena.caps import cloudlink
+from harness import Case
+
+from athena.caps import cloudlink, watch
+from athena.kernel import caps
 
 SESSION = "session_01AbCdEfGh2345JkLmNoPq"
 NODE = "athena-01abcdefgh2345jklmnopq"
@@ -406,10 +409,22 @@ class Tick(unittest.TestCase):
         cloudlink._tried.clear()
         with mock.patch.object(cloudlink, "home", lambda: Path(tempfile.mkdtemp())), mock.patch.object(cloudlink, "status", return_value=None), \
                 mock.patch.object(cloudlink, "up", side_effect=cloudlink.LinkError("offline")) as up:
-            cloudlink.tick({"name": "w1", "cloud_session": SESSION}, now=1000)
-            cloudlink.tick({"name": "w2", "cloud_session": SESSION}, now=1001)
-            cloudlink.tick({"name": "w1", "cloud_session": SESSION}, now=1000 + cloudlink.UP_RETRY + 1)
+            cloudlink.tend({"name": "w1", "cloud_session": SESSION}, now=1000)
+            cloudlink.tend({"name": "w2", "cloud_session": SESSION}, now=1001)
+            cloudlink.tend({"name": "w1", "cloud_session": SESSION}, now=1000 + cloudlink.UP_RETRY + 1)
         self.assertEqual(up.call_count, 2)
+
+
+class WatchRound(Case):
+    """The watch runs every loaded capability's `tick` each round. cloudlink's helper is `tend`, not `tick`, so a round with no
+    linked worker never tries to bring athena's tailnet node up."""
+    def test_a_watch_round_with_no_linked_worker_does_not_bring_the_tailnet_up(self):
+        cloudlink._tried.clear()
+        with mock.patch.object(cloudlink, "home", lambda: self.tmp / "link"), \
+                mock.patch.object(cloudlink, "status", return_value=None), \
+                mock.patch.object(cloudlink, "up") as up:
+            watch.step(caps.CTX, {}, 0, watch.Dedupe(None))
+        self.assertEqual(up.call_count, 0)
 
 
 class Forget(LinkCase):
