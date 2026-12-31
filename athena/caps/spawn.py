@@ -733,8 +733,8 @@ def _say_cloud(args, out):
               f"`athena send` can't reach it. Find it at claude.ai/code. It said: {out.get('said') or 'nothing'}")
     print(f"its report arrives as a commit on {out['branch']}; athena status {args.name} shows it")
     if out.get("cloud_pane"):
-        print(f"its Rex window: \"{caps.get('cloud').pane_label(args.name)}\" in {Path(out['repo']).name}'s session; Enter there "
-              "opens the session in your browser, w watches it live, q closes the pane")
+        print(f"its Rex window: \"{caps.get('cloud').pane_label(args.name)}\" in {Path(out['repo']).name}'s session shows it live; "
+              "Enter there opens it in your browser, c shows its status card, q closes the pane")
     if out.get("pane_warning"):
         print(f"warning: {out['pane_warning']}", file=sys.stderr)
     return 0
