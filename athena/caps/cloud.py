@@ -460,7 +460,7 @@ def tick(ctx, now):
         _revive_pane(ctx, worker, now)
         if _link() and _link().linked(worker):  # a backstop for a window that was closed: its reader lives in the pane
             try:
-                _link().tick(worker)
+                _link().tend(worker)
             except Exception:
                 pass
         try:

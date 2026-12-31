@@ -747,7 +747,7 @@ def follow(name, stop=None):
         stop.wait(RETRY)
 
 
-def tick(worker, now=None):
+def tend(worker, now=None):
     """The watch's own look, a backstop for a window that was closed: what is queued goes out, what was posted comes in, and a
     runner that stays away is woken. It never holds the watch up: with athena's own node down it tries to bring it up only once
     in a while, and gives up on the rest until then."""
