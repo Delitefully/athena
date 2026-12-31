@@ -108,6 +108,32 @@ class Node(unittest.TestCase):
         self.assertIn("--auth-key=file:/k/secret", argv)
         self.assertIn("--advertise-tags=tag:athena-hq", argv)
 
+    def test_a_node_taken_down_on_purpose_stays_down_until_it_is_brought_up(self):
+        """Every use of the link brings athena's node up when it finds it down. One taken down with `cloud-link down` is left
+        down, and says how to bring it back, so a drop made on purpose is a drop."""
+        home = Path(tempfile.mkdtemp())
+        with mock.patch.object(cloudlink, "home", lambda: home), mock.patch.object(cloudlink, "_ts", return_value=(0, "")), \
+                mock.patch.object(cloudlink.os, "kill"), mock.patch.object(cloudlink, "up") as up:
+            cloudlink.down()
+            with self.assertRaisesRegex(cloudlink.LinkError, "taken down.*athena cloud-link up"):
+                cloudlink.node_of({"name": "w1", "cloud_session": SESSION})
+            self.assertEqual(up.call_count, 0)
+            cloudlink.rise()
+            up.return_value = status(peer())
+            with mock.patch.object(cloudlink, "run_dir", lambda: home):
+                self.assertEqual(cloudlink.node_of({"name": "w1", "cloud_session": SESSION})["ip"], "100.64.0.7")
+            self.assertEqual(up.call_count, 2)
+
+    def test_a_daemon_that_does_not_answer_is_not_started_a_second_time(self):
+        """Seen coming: this Mac asleep or its daemon stopped, a caller that takes silence for absence would start another."""
+        home = Path(tempfile.mkdtemp())
+        (home / "tailscaled.pid").write_text(str(os.getpid()))  # a process that is alive
+        with mock.patch.object(cloudlink, "home", lambda: home), mock.patch.object(cloudlink, "status", return_value=None), \
+                mock.patch.object(cloudlink.subprocess, "Popen") as popen, mock.patch.object(cloudlink.store, "locked", mock.MagicMock()):
+            with self.assertRaisesRegex(cloudlink.LinkError, "not answering"):
+                cloudlink.up()
+        self.assertEqual(popen.call_count, 0)
+
     def test_down_stops_the_daemon_it_started(self):
         home = Path(tempfile.mkdtemp())
         (home / "tailscaled.pid").write_text("4242")

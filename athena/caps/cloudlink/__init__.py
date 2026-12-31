@@ -172,6 +172,8 @@ def up() -> dict:
         now = status()
         if now and now.get("BackendState") == "Running":
             return now
+        if now is None and _daemon_alive():  # there, and silent (this Mac just woke, say): never a second one on its socket
+            raise LinkError("athena's Tailscale is running and not answering; trying again shortly")
         if now is None:
             log = open(home() / "tailscaled.log", "ab")
             try:
@@ -197,8 +199,28 @@ def up() -> dict:
         return now
 
 
+def _daemon_alive() -> bool:
+    try:
+        os.kill(int((home() / "tailscaled.pid").read_text().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _down_mark() -> Path:
+    return home() / "down"
+
+
+def rise():
+    """`cloud-link up`: a node taken down on purpose may come up again."""
+    _down_mark().unlink(missing_ok=True)
+    return up()
+
+
 def down() -> bool:
-    """athena's node off the tailnet, and the daemon this athena started stopped. False when there was none."""
+    """athena's node off the tailnet, and the daemon this athena started stopped, until `cloud-link up`: nothing that uses the
+    link brings it back by itself. False when there was no daemon."""
+    store.write_text(_down_mark(), str(time.time()))
     _ts("logout")
     record = home() / "tailscaled.pid"
     try:
@@ -218,6 +240,8 @@ def node_of(worker, bring_up=True) -> dict:
     name = node_name(worker.get("cloud_session") or worker.get("session_url"))
     if not name:
         raise LinkError(f"{worker.get('name')} has no cloud session on record, so its runner can't be named")
+    if _down_mark().exists():
+        raise LinkError("athena's own tailnet node was taken down (athena cloud-link down); `athena cloud-link up` brings it back")
     now = up() if bring_up else status()
     node = find_node(now, name)
     if not node:
@@ -766,7 +790,7 @@ def _configure(p):
 
 def _run(args):
     if args.action == "up":
-        now = up()
+        now = rise()
         print(f"athena's Tailscale is up as {(now.get('Self') or {}).get('HostName')}, shields up: it takes no connection")
         return 0
     if args.action == "down":
