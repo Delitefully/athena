@@ -250,7 +250,15 @@ and a join key that works once and expires in two minutes; what either can do is
 in the VM can ask for another, the worker's Claude included: the secret hides the value, not the use, which is why the tag has
 no access.
 
-**What it is not.** The session at claude.ai/code, its events and `claude -p --cloud` show and reach the keeper, not the
+**Measured** on two throwaway workers ([the live run](research/cloud-stream.md#the-live-run)): a key typed in the window was
+painted back in 91 ms (median; p95 100 ms); a worker's message reached this side in 175 ms (p95 212 ms); a send was taken by
+the runner in about 340 ms; and after an idle pause, one `athena send` woke the VM and had the worker's answer on screen 32 s
+later, with nobody helping.
+
+**What it is not.** A node that a pause killed stays in the tailnet's list, offline, until Tailscale removes it; only a retire
+removes one at once. A runner can read the names of the devices allowed to reach it, though it can open no connection to them.
+The window's fallback under a stopped stream is the status card. The Mac asleep, Rex restarted and a network drop were not
+tried. The session at claude.ai/code, its events and `claude -p --cloud` show and reach the keeper, not the
 worker; the worker's transcript is a file on the VM. Running a second Claude on the session's sign-in is documented nowhere
 and can stop working without notice. The keeper costs one short model call about every nine minutes while it holds.
 

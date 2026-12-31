@@ -7,10 +7,8 @@ cloud sessions on the probe repository `Delitefully/cloud-worker-probe` (private
 (Limited, with Tailscale's domains allowed). Six rounds of diagnostic scripts that the sessions ran and pushed back as files.
 Every claim is marked **T** tested live here, **D** documented, or **I** inferred.
 
-**Not shown yet: the link itself, end to end.** The runner's side was run in a real VM and the Mac's side is unit-tested, but
-the two have not met: the automatic permission check in the session that did this work refused to let it join the owner's
-tailnet on relayed approval, so the live run and every end-to-end number (key to screen from the Mac, message latency, sleep and
-wake, the node leaving) wait for the owner to run or allow it. See [What is not shown](#what-is-not-shown).
+**The link was then run end to end** on two throwaway workers: [The live run](#the-live-run) has the numbers. From this Mac,
+a key typed into the worker's window was painted back in 91 ms (median; p95 100 ms).
 
 The requirement, as raised during the spike: the worker's Rex window shows the real Claude Code terminal UI running on
 the cloud runner, interactive (typing, Esc, shift+tab, slash commands, permission prompts), at SSH speed (aim under
@@ -109,8 +107,7 @@ athena: send, report, status ─────────────────
                                                 └───────┘                └─ the session's headless Claude = the keeper
 ```
 
-- **The worker** is `claude --permission-mode auto` in a tmux session on the runner, started by athena's agent from the
-  SessionStart hook. It is the same program as a local worker, so `--model`, `--effort`, `/goal`, slash commands,
+- **The worker** is `claude --permission-mode auto` in a tmux session on the runner, started by athena's agent over SSH. It is the same program as a local worker, so `--model`, `--effort`, `/goal`, slash commands,
   shift+tab and permission prompts all exist (T for the prompt, auto mode, `/status`; the rest follows from it being the
   ordinary CLI, I).
 - **The Rex window** attaches to that tmux session through the channel. With a mesh network this is literally
@@ -161,7 +158,7 @@ Limited. Two limits matter here:
   listed host and the proxy will sign it. So the key must be worth little to whoever can use it: scoped to "mint a
   one-use, short-lived, tagged join key" (A) or "connect as a runner" (B), nothing else.
 - **It is HTTP headers only.** A mesh join key is not a header, so for A the secret is the mesh's API credential, and
-  the agent asks the mesh's API for a join key that expires in a minute and can be used once. That join key is inside
+  the agent asks the mesh's API for a join key that expires in two minutes and can be used once. That join key is inside
   the VM for a moment; what it grants is a node that can be reached by the Mac and can reach nothing.
 
 Environment variables are the wrong place: "Anyone who uses the environment can read the values", and so can every
@@ -170,7 +167,7 @@ and `with-network-secrets <command>` exists for its requests (D); it was not on 
 environment has no secrets (T).
 
 What the demo must show: the worker's Claude looks for the key in its environment, the VM's files and the process list
-and finds nothing, and the stream still connects. Not shown yet.
+and finds nothing, and the stream still connects. Shown in [The live run](#the-live-run), as a search by root on the runner.
 
 Running the worker's Claude as another user was the other way to keep a key from it, and it does not work: a user that is
 not root could read neither a value in a root process's environment nor a root-only file (T, with a made-up value), but
@@ -203,25 +200,43 @@ accepting a card, and athena uses it from then on.
   path, signs the request outside the VM. With the token it asks for a key that is tagged, ephemeral, good once and for two
   minutes, from a second host name of the same API that carries no secret, so its own `Authorization` header stands.
 
+## The live run
+
+Two workers, `cs-poc` and `cs-poc2`, launched with `athena spawn --cloud --environment <athena-cloud>` on the probe repository,
+on a scratch state folder (T, all of it; times UTC, 31 December):
+
+| What | Result |
+|---|---|
+| Launch to the runner on the tailnet and its terminal up | 11:28:45 to about 11:29:50, and 11:49:30 to 11:50:22: under a minute |
+| The window | Rex's `☁ cs-poc` window showed the runner's Claude Code screen, with tmux's line under it (`☁ cs-poc … ctrl-b d: back to athena`) |
+| The work | Each worker's Claude did its brief, pushed to its branch and ran `athena report`; `athena status` showed DONE with head and verify within seconds |
+| **Key to screen, from the Mac** | 50 of 50 keys: **median 90.8 ms, p95 99.8 ms**, min 89.5, max 169.5 |
+| **Worker to HQ** (an entry posted on the runner until this side had read it) | 30 of 30: **median 174.9 ms, p95 212.2 ms**, max 214.2; clocks 68 ms apart, corrected |
+| One command to the runner and its answer, over the shared connection | 30 of 30: median 257.3 ms, p95 275.2 ms |
+| **HQ to worker** (`send` until the runner had taken the message) | 3 of 3: 321, 344, 350 ms |
+| The key, looked for as root on the runner | No `tskey-client-`, `tskey-auth-` or `tskey-api-` in any process's environment, on any command line, or in any file but Tailscale's own log of the search command itself |
+| **Idle pause and wake, nobody helping** (`cs-poc2`) | Keeper let go 11:51:18; runner unreachable 11:56:05; `athena send` at 11:56:06 went by `claude -p --cloud` and woke the VM (booted 11:56:06); the keeper joined the tailnet, passed the message on and held; link up and the worker's Claude back in its own conversation 29 s after the send; its answer on screen at 32 s. The message was on screen once, the queue empty |
+| Held messages across a pause (`cs-poc`) | Four messages taken while nothing could be pasted went in after the wake in order, each once (`"pasted": 4`) |
+| Retire | The runner's node was gone from the tailnet's peers within 6 s, and its Rex window closed |
+
+Three things the live run found that no unit test had, each fixed with a test: tmux names the start script, not Claude, as
+the terminal's program, so "is Claude at its prompt" never held and messages waited (a mark the start script keeps while Claude
+runs replaced it); the first keeper, woken by a message, passed it on and never rejoined the tailnet (its instructions now put
+the join first on every wake, which is what `cs-poc2` proved); and a command whose output was not UTF-8 crashed the link.
+
 ## What is not shown
 
-The live run. The session doing this work was refused, by its automatic permission check, the step that joins the owner's
-tailnet from his Mac (`athena cloud-link up`), first as unauthorized access and, after the approval was relayed to it, as
-undermining oversight; and before that the step that put a start-up hook into the cloud environment (dropped from the
-design: the join now travels in the keeper's first message). The owner's approvals had reached the session through
-another session, which that check does not count. So these are still to be run, by the owner or with his own word in that
-session, and none of their numbers exists yet:
-
-- a worker launched with `athena spawn --cloud --environment <athena-cloud>` joining the tailnet, and its window showing
-  Claude Code's screen over SSH and tmux, typed into from the Mac;
-- key to screen from the Mac, and messages both ways (`athena cloud-link measure`), median and p95;
-- the key looked for from the worker's Claude and not found;
-- a drop, a VM pause and a wake, with the window reconnecting and a queued message arriving once;
-- the node leaving the tailnet at retire.
-
-What was run, in a real VM and without the tailnet: the runner's agent, whole (round 6 below). Expected speed, not
-measured: 7 ms key to screen on the VM (T), plus a relay hop each way, the VM 16 ms from its nearest relay region and this
-Mac 9 ms from its own (T): an estimate of 60 to 80 ms.
+- The Mac asleep and awake again, Rex restarted, and a network drop made on purpose: none was run. The window's reconnect loop
+  and the queues are the same code the pause and wake exercised, but that is an inference.
+- `HQ to worker` has three samples, and each is a real line typed into the worker's terminal.
+- The fallback view under a stopped stream is the status card, not the session's events view from the cloud-handover work.
+- **A node that a pause killed lingers.** The node of before a pause stays in the tailnet's list, offline, until Tailscale
+  removes ephemeral nodes by itself; two were still listed half an hour later. Only a retire removes a node at once.
+- **A runner can see the names of the devices allowed to reach it.** `tailscale status` on the runner listed the owner's own
+  devices, since they may connect to it. It can open no connection to them (the access rules' own tests hold that), but their
+  names are readable by the worker's Claude.
+- The session that did this work was first refused the tailnet steps by its automatic permission check; it ran them only
+  after it was told the owner had changed his settings to allow them.
 
 ## Evidence
 
@@ -440,8 +455,8 @@ Sources: [cloud environments](https://code.claude.com/docs/en/cloud-environments
 [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web.md),
 [self-hosted environments](https://code.claude.com/docs/en/self-hosted-environments.md).
 
-Left behind: two probe sessions (to archive at claude.ai/code); the branches `probe/stream-spike` and two
-`claude/stream-spike-…` on the probe repository; the athena-cloud environment, with its network secret; on the tailnet, two
+Left behind: four probe sessions (to archive at claude.ai/code); the branches `probe/stream-spike`, `probe/stream-poc`,
+`probe/stream-poc2` and their `claude/…` and `athena-work/…` companions on the probe repository; the athena-cloud environment, with its network secret; on the tailnet, two
 tags, two OAuth clients scoped to auth keys for them, and the access rules described in
 [docs/commands.md](../commands.md#a-linked-cloud-worker-athena-cloud-link), with the rules file as it was kept beside the new
-one outside any repository. No node of athena's has joined the tailnet.
+one outside any repository. athena's own node was logged out and its daemon stopped after the run.
