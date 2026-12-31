@@ -18,8 +18,16 @@ PROMPT = "\u276f \n\u2500\u2500\u2500\u2500\n  \u23f5\u23f5 auto mode on (shift+
 
 class FakeTmux:
     """Answers the tmux and git calls the agent makes, and keeps what it was asked."""
-    def __init__(self, session=False, screen=PROMPT, command="claude"):
-        self.session, self.screen, self.command, self.calls, self.during_paste = session, screen, command, [], None
+    def __init__(self, session=False, screen=PROMPT, home=None):
+        self.session, self.screen, self.home, self.calls, self.during_paste = session, screen, home, [], None
+
+    def claude(self, running):
+        """What the start script does: a mark for as long as its Claude runs."""
+        mark = os.path.join(self.home, "claude.running")
+        if running:
+            open(mark, "w").close()
+        elif os.path.exists(mark):
+            os.remove(mark)
 
     def __call__(self, argv, input=None):
         self.calls.append((list(argv), input))
@@ -30,11 +38,10 @@ class FakeTmux:
             return (0 if self.session else 1), ""
         if verb == "new-session":
             self.session = True
+            self.claude(True)
             return 0, ""
         if verb == "capture-pane":
             return 0, self.screen
-        if verb == "display-message":
-            return 0, self.command + "\n"
         if verb == "load-buffer" and self.during_paste:
             self.during_paste()
         if verb == "kill-session":
@@ -54,7 +61,7 @@ class FakeTmux:
 class Base(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.tmux = FakeTmux()
+        self.tmux = FakeTmux(home=self.dir)
         self.agent = self.make()
 
     def make(self, **more):
@@ -106,6 +113,7 @@ class Deliver(Base):
     def setUp(self):
         super().setUp()
         self.tmux.session = True
+        self.tmux.claude(True)
 
     def test_a_message_is_pasted_into_the_terminal_and_submitted(self):
         out = self.agent.deliver(1, "hello\nworld")
@@ -140,7 +148,7 @@ class Deliver(Base):
 
     def test_it_is_not_pasted_into_a_shell_after_claude_has_exited(self):
         """The terminal falls back to a root shell when Claude exits: a message there would be run as a command."""
-        self.tmux.command = "bash"
+        self.tmux.claude(False)
         self.assertFalse(self.agent.deliver(1, "please run `rm -rf build` and retry")["pasted"])
         self.assertEqual(self.tmux.pasted(), [])
 
@@ -157,10 +165,10 @@ class Deliver(Base):
         self.assertTrue(self.agent.deliver(1, "hello")["pasted"])
 
     def test_settle_pastes_what_waited_once_the_prompt_is_back(self):
-        self.tmux.command = "bash"
+        self.tmux.claude(False)
         self.agent.deliver(1, "held")
         self.assertEqual(self.agent.settle(), 0)
-        self.tmux.command = "claude"
+        self.tmux.claude(True)
         self.assertEqual(self.agent.settle(), 1)
         self.assertEqual(self.tmux.pasted(), ["held"])
         self.assertEqual(self.agent.settle(), 0)
@@ -213,6 +221,16 @@ class Ensure(Base):
         self.assertEqual(out["terminal"], "resumed")
         self.assertIn(f"--resume {started}", self.script())
         self.assertNotIn("--continue", self.script())
+
+    def test_the_start_script_marks_claude_as_running_and_unmarks_it_when_it_exits(self):
+        """Seen on a real runner: tmux names the start script (bash) as the pane's program, never claude, so that can't tell
+        Claude from the shell it leaves behind. The script's own mark can."""
+        self.agent.ensure(cwd=self.dir)
+        script = self.script()
+        mark = f"{self.dir}/claude.running"
+        self.assertLess(script.index(f"touch {mark}"), script.index("claude --permission-mode"))
+        self.assertLess(script.index("claude --permission-mode"), script.index(f"rm -f {mark}"))
+        self.assertLess(script.index(f"rm -f {mark}"), script.index("exec bash -l"))
 
     def test_the_worker_starts_with_the_sessions_own_environment(self):
         """The proxy, its certificates and git's settings are the session's: the join saves them, the terminal starts with them."""
@@ -339,20 +357,22 @@ class Shim(Base):
 
     def test_outbox_also_pastes_what_waited(self):
         """With the window attached nothing else would: the reader's own channel is what comes by."""
-        self.tmux.session, self.tmux.command = True, "bash"
+        self.tmux.session = True
         self.agent.deliver(1, "held")
-        self.tmux.command = "claude"
+        self.tmux.claude(True)
         self.call("outbox")
         self.assertEqual(self.tmux.pasted(), ["held"])
 
     def test_deliver_reads_its_message_as_json_on_standard_input(self):
         self.tmux.session = True
+        self.tmux.claude(True)
         code, said = self.call("deliver", stdin=json.dumps({"seq": 1, "text": "hi"}))
         self.assertEqual(json.loads(said)["ack"], 1)
         self.assertEqual(self.tmux.pasted(), ["hi"])
 
     def test_the_keeper_passes_on_a_message_that_came_the_old_way(self):
         self.tmux.session = True
+        self.tmux.claude(True)
         code, said = self.call("relay", "1", stdin="line one\nline two\n")
         self.assertEqual(code, 0)
         self.assertEqual(self.tmux.pasted(), ["line one\nline two"])

@@ -139,7 +139,7 @@ def ssh_argv(node, command, tty=False, home=None) -> list:
 
 def _ts(*args, timeout=20):
     try:
-        done = subprocess.run(["tailscale", f"--socket={run_dir()}/tailscaled.sock", *args], capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(["tailscale", f"--socket={run_dir()}/tailscaled.sock", *args], capture_output=True, text=True, errors="replace", timeout=timeout)
     except FileNotFoundError:
         raise LinkError("tailscale is not installed here: the link to cloud workers needs its `tailscale` and `tailscaled`")
     except subprocess.TimeoutExpired:
@@ -233,7 +233,7 @@ def run_on(worker, command, input=None, timeout=SSH_TIMEOUT, node=None):
     """(exit code, what it printed) of a command on the worker's runner. A runner that can't be found or reached is exit 255."""
     try:
         node = node or node_of(worker)
-        done = subprocess.run(ssh_argv(node, command), input=input, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(ssh_argv(node, command), input=input, capture_output=True, text=True, errors="replace", timeout=timeout)
     except LinkError as exc:
         return 255, str(exc)
     except subprocess.TimeoutExpired:
@@ -547,7 +547,7 @@ def follow(name, stop=None):
         try:
             node = node_of({**worker, "name": name})
             argv = ssh_argv(node, ["python3", AGENT, "outbox", "--after", str(link.read()["in_cursor"]), "--follow"])
-            with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+            with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace") as proc:
                 for line in proc.stdout:
                     link.take_lines(line)
                     if stop.is_set():
@@ -695,7 +695,7 @@ def measure_messages(name, worker, count=20, sends=3) -> dict:
     arrived, lock = {}, threading.Lock()
     last = (_last_json(run_on(worker, ["python3", AGENT, "status"], node=node)[1]) or {}).get("out_last", 0)
     reader = subprocess.Popen(ssh_argv(node, ["python3", AGENT, "outbox", "--after", str(last), "--follow"]), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
 
     def read():
         for line in reader.stdout:

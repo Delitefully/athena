@@ -42,7 +42,7 @@ def _run(argv, input=None):
     if argv and argv[0] == "tmux":  # UTF-8 whatever the locale says: without it the screen is drawn in underscores
         argv = ["tmux", "-u", *argv[1:]]
     try:
-        done = subprocess.run(argv, input=input, capture_output=True, text=True, timeout=60)
+        done = subprocess.run(argv, input=input, capture_output=True, text=True, errors="replace", timeout=60)
     except FileNotFoundError:
         return 127, f"{argv[0]}: not found"
     except subprocess.TimeoutExpired:
@@ -153,12 +153,11 @@ class Agent:
         return self._tmux("capture-pane", "-p", "-t", SESSION)[1]
 
     def at_prompt(self) -> bool:
-        """Whether a paste now lands in Claude's input: Claude is what runs in the terminal (not the shell left when it exits),
-        and the foot of its screen is its own status line, which a dialog replaces. Text higher up, such as a file on screen,
-        is not looked at."""
-        if not self.has_terminal():
-            return False
-        if self._tmux("display-message", "-p", "-t", SESSION, "#{pane_current_command}")[1].strip() != "claude":
+        """Whether a paste now lands in Claude's input: Claude is what runs in the terminal (not the shell left when it exits:
+        the start script keeps a mark for as long as its Claude runs, since tmux names the script, not Claude, as the pane's
+        program), and the foot of its screen is its own status line, which a dialog replaces. Text higher up, such as a file
+        on screen, is not looked at."""
+        if not self.has_terminal() or not os.path.exists(self._path("claude.running")):
             return False
         foot = "\n".join([line for line in self.screen().splitlines() if line.strip()][-4:])
         return any(mark in foot for mark in READY)
@@ -249,8 +248,11 @@ class Agent:
                 f.write(f"#!/bin/bash\n# written by athena's agent: the worker's Claude, as it runs on a laptop, with the session's own\n"
                         f"# environment (its proxy, certificates and git settings), which `athena-join` saved\n"
                         f"[ -r {self._path('session-env')} ] && . {self._path('session-env')}\n"
-                        f"cd {shlex.quote(cwd)}\nexport TERM=xterm-256color LANG=${{LANG:-C.UTF-8}}\n{line}\nexec bash -l\n")
+                        f"cd {shlex.quote(cwd)}\nexport TERM=xterm-256color LANG=${{LANG:-C.UTF-8}}\n"
+                        f"touch {self._path('claude.running')}\n{line}\nrm -f {self._path('claude.running')}\nexec bash -l\n")
             os.chmod(self._path("start.sh"), 0o755)
+            with contextlib.suppress(OSError):  # a mark left by a pause: this start makes its own
+                os.remove(self._path("claude.running"))
             self._tmux("new-session", "-d", "-s", SESSION, "-x", "200", "-y", "50", "-c", cwd, self._path("start.sh"))
             label = label or state.get("label")
             for option, value in (("status", "on"), ("status-left-length", "60"), ("status-right-length", "60"),
