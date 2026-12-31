@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -453,6 +454,37 @@ class CommitsAsTheHuman(Base):
             if not running:
                 self.assertLess(asked.index(["git", "-C", self.dir, "config", "user.email", "ada@example.com"]),
                                 next(i for i, argv in enumerate(asked) if argv[1] == "new-session"))
+
+
+class EnvironmentSetup(unittest.TestCase):
+    """The script pasted into the cloud environment: the VM joins by a hook of its own, and no model is asked to do it."""
+    def setUp(self):
+        self.script = (Path(cloudlink.__file__).parent / "setup.sh").read_text()
+
+    def part(self, mark):
+        return self.script.split(f"<<'{mark}'", 1)[1].split("\n", 1)[1].split(f"\n{mark}\n", 1)[0] + "\n"
+
+    def test_every_part_of_it_parses(self):
+        for text in (self.script, self.part("JOIN"), self.part("START")):
+            done = subprocess.run(["bash", "-n"], input=text, capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+    def test_the_hook_joins_the_settings_there_once(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / ".claude" / "settings.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": []}]}}))
+            for _ in range(2):
+                subprocess.run([sys.executable, "-c", self.part("HOOK")], env={**os.environ, "HOME": home}, check=True)
+            held = json.loads(path.read_text())
+        self.assertEqual((held["model"], held["hooks"]["Stop"]), ("x", [{"hooks": []}]))
+        self.assertEqual([hook["command"] for entry in held["hooks"]["SessionStart"] for hook in entry["hooks"]],
+                         ["/usr/local/bin/athena-link-start"])
+
+    def test_no_key_and_nothing_of_the_sessions_environment_is_written_down(self):
+        self.assertNotIn("export -p", self.script)
+        self.assertNotIn("env >", self.script)
+        self.assertNotRegex(self.script, r"tskey-|Basic [A-Za-z0-9+/=]{12}")
 
 
 if __name__ == "__main__":
