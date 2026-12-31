@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **A cloud worker can move to this Mac.** `athena handover <w>` has it push everything and stop, makes its worktree and window as
+  spawn does, and goes on there under the same name, with its brief, goal, ticket, reviews, reports, items and work files. Its
+  conversation comes along with `claude --teleport`, or a new one starts from a summary. See `docs/commands.md`.
+- **A cloud worker's work items stay in its checkout.** What belongs in no PR goes in `.athena/`, out of the diff and saved to a
+  side branch, `athena-work/<name>`. A hook in its VM refuses writes elsewhere, and a check catches what a shell wrote: a DONE with
+  files outside is not accepted, and a handover waits until they are moved in or confirmed temporary. As that branch is as
+  public as its repository, `spawn --cloud` and `handover` refuse a public one unless given `--allow-public-workdir`.
+- **A cloud worker's window shows it working.** It opens on the session's conversation, live, under a short header, on every
+  account; `c` shows the status card, `w` the live view. `w` no longer tries to attach, which Claude Code doesn't support. The tab
+  has no Python icon any more.
+- **Retiring a cloud worker that is still working tells its session to stop,** so it pushes nothing more.
+
 ## 1.1.0
 
 After updating, run `athena services install` once: it adds the job that stops runaway processes.

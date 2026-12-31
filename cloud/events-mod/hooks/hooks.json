@@ -1,0 +1,4 @@
+{
+  "description": "Answers athena's reader: each prompt is a request for a page of a cloud session's events, and never reaches a model.",
+  "modules": ["./register.ts"]
+}

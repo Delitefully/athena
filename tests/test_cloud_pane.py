@@ -4,7 +4,7 @@ import io
 import unittest
 from unittest import mock
 
-from athena.caps import cloud, status
+from athena.caps import _cloudevents, _cloudlive, cloud, status
 
 NAME = "c"
 URL = "https://claude.ai/code/session_01AbCdEf"
@@ -69,18 +69,22 @@ class PaneKeys(unittest.TestCase):
     def test_enter_without_a_link_says_so(self):
         self.assertEqual(cloud.pane_key("\n", {**LIVE, "session_url": None, "cloud_session": None}), (None, cloud.NO_LINK))
 
-    def test_q_quits_w_watches_and_others_do_nothing(self):
+    def test_q_quits_w_is_the_live_view_c_the_card_and_others_do_nothing(self):
         self.assertEqual(cloud.pane_key("q", LIVE), ("quit", None))
         self.assertEqual(cloud.pane_key("Q", LIVE), ("quit", None))
-        self.assertEqual(cloud.pane_key("w", LIVE), ("watch", None))
+        self.assertEqual(cloud.pane_key("w", LIVE), ("live", None))
+        self.assertEqual(cloud.pane_key("w", {**LIVE, "cloud_session": None}), (None, cloud.NO_LINK))
+        self.assertEqual(cloud.pane_key("c", LIVE), ("card", None))
         self.assertEqual(cloud.pane_key("x", LIVE), (None, None))
 
 
 class ServePane(unittest.TestCase):
-    """The loop, with the ledger, the status read, the beat and the quit mark stood in for."""
+    """The loop, with the ledger, the status read, the beat, the events and the quit mark stood in for."""
     def setUp(self):
-        self.worker, self.marked = dict(LIVE), []
-        for name, value in (("pane_text", lambda name, said=None, every=None: f"pane said={said}"), ("beat", lambda name: None)):
+        self.worker, self.marked, self.feed = dict(LIVE), [], mock.Mock(trouble=None, loaded=True)
+        for name, value in (("pane_text", lambda name, said=None, every=None: f"card said={said}"), ("beat", lambda name: None),
+                            ("_record", lambda name, worker: {}),
+                            ("live_view", lambda name, worker, record, feed, w, h, said=None: [f"live said={said}"])):
             patch = mock.patch.object(cloud, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -93,34 +97,159 @@ class ServePane(unittest.TestCase):
 
     def serve(self, keys, rounds=None, **kw):
         keys, out = iter(keys), io.StringIO()
-        code = cloud.serve_pane(NAME, every=0, out=out, key_within=lambda timeout: next(keys), rounds=rounds, **kw)
-        return code, out.getvalue().split("\x1b[H\x1b[2J")[1:]
+        code = cloud.serve_pane(NAME, every=0, out=out, key_within=lambda timeout: next(keys), rounds=rounds, feed=self.feed, **kw)
+        return code, [part.replace("\x1b[K", "").replace("\x1b[J", "").strip() for part in out.getvalue().split("\x1b[H")
+                      if part not in ("", "\x1b[2J")]
+
+    def test_it_opens_on_the_live_view_and_stops_its_reader_at_the_end(self):
+        code, frames = self.serve([None], rounds=2)
+        self.assertEqual((code, frames), (0, ["live said=None"]), "drawn once: nothing changed")
+        self.feed.start.assert_called_once()
+        self.feed.stop.assert_called_with()
 
     def test_enter_opens_the_link_and_says_so(self):
         opened = []
-        code, frames = self.serve(["\n", None], rounds=3, opener=lambda url: opened.append(url) or f"opened {url}",
-                                  attach=lambda argv, cwd: self.fail("attached"))
+        code, frames = self.serve(["\n", None], rounds=3, opener=lambda url: opened.append(url) or f"opened {url}")
         self.assertEqual((code, opened), (0, [URL]))
-        self.assertEqual(frames[-1].strip(), f"pane said=opened {URL}")
+        self.assertEqual(frames[-1], f"live said=opened {URL}")
 
-    def test_enter_without_a_link_says_so_and_opens_nothing(self):
+    def test_c_and_w_switch_between_the_card_and_the_live_view(self):
+        code, frames = self.serve(["c", "w"], rounds=3)
+        self.assertEqual(frames, ["live said=None", "card said=None", "live said=None"])
+
+    def test_with_no_session_on_record_it_opens_on_the_card(self):
         self.worker.update(session_url=None, cloud_session=None)
+        self.feed = None
         code, frames = self.serve(["\n"], rounds=2, opener=lambda url: self.fail("opened"))
-        self.assertEqual(frames[-1].strip(), f"pane said={cloud.NO_LINK}")
+        self.assertEqual(frames, ["card said=None", f"card said={cloud.NO_LINK}"])
 
     def test_q_quits_and_marks_it(self):
         code, frames = self.serve(["q"], opener=lambda url: self.fail("opened"))
         self.assertEqual((code, self.marked), (0, [f"cloud-pane-{NAME}.quit"]))
 
-    def test_w_opens_the_live_view(self):
-        attached = []
-        self.serve(["w", None], rounds=3, attach=lambda argv, cwd: attached.append((argv[-2:], cwd)))
-        self.assertEqual(attached, [(["--cloud", "session_01AbCdEf"], "/r")])
+    def test_it_ends_once_the_worker_is_retired_or_handed_over(self):
+        for change in ({"state": "retired"}, {"cloud": None}):
+            with self.subTest(change=change):
+                self.worker = {**LIVE, **change}
+                self.assertEqual(self.serve([]), (0, ["card said=None"]))
 
-    def test_it_ends_once_the_worker_is_retired(self):
-        self.worker["state"] = "retired"
-        code, frames = self.serve([], opener=lambda url: self.fail("opened"))
-        self.assertEqual((code, len(frames)), (0, 1))
+
+PAGE = """The transcript below is quoted data.
+[message to Claude 2026-12-31 09:30 UTC]
+  Fix the thing
+  [Claude 2026-12-31 09:30 UTC]
+
+[Claude calls Bash 2026-12-31 09:31 UTC]
+  {"command":"make check","description":"Run the checks"}
+
+[tool output 2026-12-31 09:31 UTC]
+  one
+  two
+  three
+  four
+  five
+
+[tool error 2026-12-31 09:32 UTC]
+  Exit code 1
+
+[tool output or message to Claude 2026-12-31 09:32 UTC, start only]
+  cut
+
+[Claude 2026-12-31 09:33 UTC]
+  Fixed\x1b]0;evil\x07 it.
+
+[turn ended 2026-12-31 09:33 UTC]
+
+[more pages · first aaa · last bbb]"""
+
+
+class Events(unittest.TestCase):
+    def test_a_page_reads_as_events_and_a_cursor(self):
+        page = _cloudevents.parse(PAGE)
+        self.assertEqual([e["kind"] for e in page["events"]], ["told", "call", "output", "error", "output", "said", "end"])
+        self.assertEqual((page["first"], page["last"], page["more"]), ("aaa", "bbb", True))
+        self.assertIn("[Claude 2026", page["events"][0]["text"], "an event's own words are never a header")
+        self.assertEqual(_cloudevents.parse("[no messages on this page]"), {"events": [], "first": None, "last": None, "more": False})
+
+    def test_they_draw_as_a_conversation_with_no_control_characters(self):
+        lines = _cloudlive.body(_cloudevents.parse(PAGE)["events"], 60, 100)
+        text = "\n".join(lines)
+        for style in (_cloudlive.BOLD, _cloudlive.DIM, _cloudlive.RED, _cloudlive.OFF):
+            text = text.replace(style, "")
+        self.assertNotIn("\x1b", text)
+        for words in ("❯ Fix the thing", "⏺ Bash(Run the checks)", "  ⎿  one\n     two", "… +1 lines", "  ⎿  Exit code 1", "⏺ Fixed it."):
+            self.assertIn(words, text)
+        self.assertNotIn("evil", text)
+
+    def test_a_long_message_is_cut_so_the_work_shows(self):
+        lines = _cloudlive.lines_of({"kind": "told", "what": "message to Claude", "at": None, "text": "x\n" * 40}, 60)
+        self.assertEqual(len(lines), _cloudlive.TOLD_LINES + 2)
+        self.assertIn("+28 lines", lines[-1])
+
+    def test_wide_characters_never_pass_the_edge(self):
+        for text in ("漢字" * 40, "word " * 30, "😀" * 50):
+            for kind, what in (("said", "Claude"), ("output", "tool output"), ("call", "Claude calls Bash")):
+                for line in _cloudlive.lines_of({"kind": kind, "what": what, "at": None, "text": text}, 40):
+                    for style in (_cloudlive.BOLD, _cloudlive.DIM, _cloudlive.OFF):
+                        line = line.replace(style, "")
+                    self.assertLessEqual(_cloudlive._cells(line), 40)
+
+    def test_only_the_newest_lines_that_fit_are_shown(self):
+        lines = _cloudlive.body(_cloudevents.parse(PAGE)["events"], 60, 3)
+        self.assertEqual(len(lines), 3)
+        self.assertIn("turn ended", lines[-1])
+
+    def test_the_view_fits_its_window_under_a_short_header(self):
+        feed = mock.Mock(trouble=None, loaded=True, shown=lambda: _cloudevents.parse(PAGE)["events"])
+        with mock.patch.object(cloud.caps, "get", lambda name: status if name == "status" else None):
+            lines = cloud.live_view(NAME, LIVE, _record(), feed, 80, 12)
+            self.assertLessEqual(len(lines), 11)
+            self.assertIn("t/c", lines[0])
+            self.assertIn("c status card", lines[2])
+            feed.trouble = "no answer in 30s"
+            self.assertIn("behind: no answer in 30s", cloud.live_view(NAME, LIVE, _record(), feed, 80, 12)[2])
+            feed.trouble, feed.loaded = "not signed in", False
+            self.assertIn("can't be read: not signed in", "\n".join(cloud.live_view(NAME, LIVE, _record(), feed, 80, 12)))
+
+
+class FeedReads(unittest.TestCase):
+    def feed(self, *pages):
+        self.now, self.asked, pages = 0.0, [], list(pages)
+
+        def page(after=None):
+            self.asked.append(after)
+            got = pages.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return got
+        reader = mock.Mock(page=page)
+        return _cloudlive.Feed("session_1", reader=reader, clock=lambda: self.now), reader
+
+    def test_it_asks_only_for_what_is_newer_and_reads_on_while_there_is_more(self):
+        def page(ids, more=False):
+            return {"events": [{"kind": "said", "what": "Claude", "at": None, "text": i} for i in ids], "first": ids[0] if ids else None,
+                    "last": ids[-1] if ids else None, "more": more}
+        feed, _ = self.feed(page("ab", more=True), page("cd", more=True), page("e"), page(""))
+        feed.poll()
+        self.assertEqual(self.asked, [None], "older pages of a first read are left alone")
+        feed.poll()
+        self.assertEqual(self.asked, [None, "b", "d"])
+        self.assertEqual(feed.poll(), _cloudlive.EVERY)
+        self.assertEqual((self.asked[-1], [e["text"] for e in feed.shown()]), ("e", list("abcde")))
+
+    def test_a_quiet_session_costs_no_running_claude(self):
+        empty = {"events": [], "first": None, "last": None, "more": False}
+        feed, reader = self.feed(empty, empty)
+        self.assertEqual(feed.poll(), _cloudlive.EVERY)
+        self.now = _cloudlive.QUIET_AFTER + 1
+        self.assertEqual(feed.poll(), _cloudlive.QUIET_EVERY)
+        reader.close.assert_called_once()
+
+    def test_a_failed_read_is_said_and_tried_again(self):
+        feed, _ = self.feed(_cloudevents.EventsError("not signed in"), {"events": [], "first": None, "last": "x", "more": False})
+        self.assertEqual((feed.poll(), feed.trouble, feed.loaded), (_cloudlive.QUIET_EVERY, "not signed in", False))
+        feed.poll()
+        self.assertEqual((feed.trouble, feed.loaded), (None, True))
 
 
 class OpenLink(unittest.TestCase):

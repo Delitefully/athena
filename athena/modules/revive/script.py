@@ -20,7 +20,7 @@ class NotLaunch(ValueError):
 def _without_resume(flags) -> list:
     out, words = [], iter(flags)
     for word in words:
-        if word == "--resume":
+        if word in ("--resume", "--teleport"):  # a teleported cloud session is a conversation of its own here from its first start on
             next(words, None)
         elif not word.startswith("--resume="):
             out.append(word)

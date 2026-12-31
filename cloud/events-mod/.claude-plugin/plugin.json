@@ -1,0 +1,5 @@
+{
+  "name": "athena-cloud-events",
+  "version": "0.1.0",
+  "description": "Reads a cloud session's events for athena. Loaded only by athena's own reader (athena/caps/_cloudevents.py), through --plugin-dir."
+}

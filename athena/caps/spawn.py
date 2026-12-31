@@ -9,6 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
+from athena.caps import _cloudwork
 from athena.cli import UserError
 from athena.kernel import agents, budget, bus, caps, config, gitops, ledger, sandbox, store
 from athena.kernel.backend import BackendError
@@ -33,10 +34,11 @@ def label_for(name, title=None, linear=None, branch=None) -> str:
     return (" ".join(words).strip(" :·|—–-") or name)[:48]
 
 
-def _check_capacity(name, force, cloud=False):
-    """Local workers count toward max_workers and hard_cap; cloud ones, which use nothing of this Mac, toward cloud_workers alone."""
+def _check_capacity(name, force, cloud=False, moving=False):
+    """Local workers count toward max_workers and hard_cap; cloud ones, which use nothing of this Mac, toward cloud_workers alone.
+    `moving`: a live cloud worker becoming a local one."""
     live = ledger.live()
-    if name in [w["name"] for w in live]:
+    if name in [w["name"] for w in live] and not moving:
         raise SpawnError(f"{name} is already live")
     if cloud:
         limit = int(config.rex("cloud_workers"))
@@ -243,9 +245,11 @@ def _wait_started(backend, record, timeout):
 def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, linear=None, title=None, model=None,
           effort=None, force=False, setup=True, ultracode=False, workflow_size=None, brief_check=True, gate=True,
           fetch=True, timeout=120.0, system_prompt=None, force_budget=False, agent="claude", no_pr=False,
-          start=None, cloud=False, environment=None) -> dict:
+          start=None, cloud=False, environment=None, allow_public_workdir=False) -> dict:
     repo = Path(os.path.expanduser(str(repo))).resolve()
     agent = agent or "claude"
+    if allow_public_workdir and not cloud:
+        raise SpawnError("--allow-public-workdir needs --cloud: a local worker's notes are never pushed")
     if environment is not None and not cloud:
         raise SpawnError("--environment needs --cloud: it names the Claude Code cloud environment a cloud session runs on")
     if environment is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", environment):
@@ -263,19 +267,7 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         raise SpawnError("--workflow-size needs --ultracode")
     if goal and not brief_path:
         raise SpawnError("--goal needs --brief")
-    elsewhere = store.state_elsewhere()
-    if elsewhere:
-        raise SpawnError(f"{store.state_dir()} is empty and state lives at {elsewhere}: set ATHENA_STATE_DIR, or move it first")
-    if config.unusable():
-        raise SpawnError(f"{config.config_file()} does not parse and there is no good copy: fix it first")
-    sandbox.require(SpawnError)
-    limits = caps.get("limits")
-    until = limits.parked() if limits and agent == "claude" else None  # Claude's account's limit: Pi runs on its own provider
-    if until and not force_budget:
-        raise SpawnError(f"a usage limit holds until {time.strftime('%H:%M', time.localtime(until))}, so no launch (--force-budget goes past it)")
-    missing = ledger.lost()
-    if missing:
-        raise SpawnError(f"the ledger has lost {', '.join(sorted(missing))}: `athena doctor --fix` restores them. No launch until then")
+    check_launch(agent, force_budget)
     skipped = None
     if brief_path:
         try:
@@ -291,31 +283,20 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         skipped = found or None
     if goal and brief_path and not cloud:
         goal_for(agent, goal, store.path("briefs", f"{name}.md"), no_pr)  # the path it is sent with: a launch never stops at its length
-    held = [] if cloud else budget.over(3 if ultracode else 1)  # a cloud worker runs on Anthropic's machines, not this Mac
-    if held and not force_budget:
-        raise SpawnError("this Mac has no room for another worker: " + "; ".join(held) + " (--force-budget goes past it)")
-    try:
-        pre = gitops.preflight(repo, fetch=fetch)
-    except gitops.GitError as exc:  # a git that hangs or won't run: said, before anything is made
-        raise SpawnError(f"preflight failed for {repo}: {exc}")
-    if pre:
-        raise SpawnError(f"preflight failed for {repo}: " + "; ".join(pre))
+    if not cloud:  # a cloud worker runs on Anthropic's machines, not this Mac
+        check_room(3 if ultracode else 1, force_budget)
+    check_repo(repo, fetch)
     if start and any(gitops.ok(repo, "show-ref", "--verify", "--quiet", ref) for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")):
         raise SpawnError(f"--start is for a new branch, and {branch} is there already, here or on origin")
     if start and not gitops.ok(repo, "rev-parse", "--verify", "--quiet", f"{start}^{{commit}}"):
         raise SpawnError(f"--start {start}: no such commit in {repo}")
     if cloud:
         return _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
-                            environment)
-    path = config.path("worktree_root") / repo.name / gitops.slug(branch)
+                            environment, allow_public_workdir)
+    path = worktree_path(repo, branch)
     if path.exists():
         raise SpawnError(f"{path} already exists; retire the old worker first")
-    backend = ctx.backend
-    try:
-        if not backend.up():
-            raise SpawnError(f"the {backend.name} server is not running")
-    except BackendError as exc:
-        raise SpawnError(f"the {backend.name} server did not answer ({exc}), so no launch")
+    backend = check_backend(ctx)
     label = label_for(name, title, linear, branch)
     record = {"repo": str(repo), "branch": branch, "path": os.path.join(os.path.realpath(path.parent), path.name),
               "linear": linear, "title": title, "model": model, "effort": effort, "backend": backend.name,
@@ -334,12 +315,7 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         _check_capacity(name, force)
         ledger.append("spawn", name, **record)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        made = gitops.add_worktree(repo, branch, path, **({"start": start} if start else {}))
-        record.update(path=os.path.realpath(path), made_worktree=True, **({"worktree_made": _made_words(made)} if made else {}))
-        ledger.append("update", name, path=record["path"], **({"worktree_made": record["worktree_made"]} if made else {}))
-        if setup and (not made or made["setup"]):
-            record["setup_log"] = _run_setup(repo, path, name)
+        made = make_worktree(name, repo, branch, path, record, start, setup)
         brief = store.ensure("briefs") / f"{name}.md"
         if brief_path:
             store.write_text(brief, with_preferences(Path(os.path.expanduser(str(brief_path))).read_text()))
@@ -356,6 +332,72 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
         _fail(ctx, name, record, exc)
         raise
     text = (goal_for(agent, goal, brief, no_pr) if goal else prompt) or ""
+    result = give_goal(backend, name, record, text, outcome, why)
+    if not result["pending"]:
+        bus.emit("worker.spawned", name=name)
+    return result
+
+
+def check_launch(agent="claude", force_budget=False):
+    """What refuses any launch, whatever is launched."""
+    elsewhere = store.state_elsewhere()
+    if elsewhere:
+        raise SpawnError(f"{store.state_dir()} is empty and state lives at {elsewhere}: set ATHENA_STATE_DIR, or move it first")
+    if config.unusable():
+        raise SpawnError(f"{config.config_file()} does not parse and there is no good copy: fix it first")
+    sandbox.require(SpawnError)
+    limits = caps.get("limits")
+    until = limits.parked() if limits and agent == "claude" else None  # Claude's account's limit: Pi runs on its own provider
+    if until and not force_budget:
+        raise SpawnError(f"a usage limit holds until {time.strftime('%H:%M', time.localtime(until))}, so no launch (--force-budget goes past it)")
+    missing = ledger.lost()
+    if missing:
+        raise SpawnError(f"the ledger has lost {', '.join(sorted(missing))}: `athena doctor --fix` restores them. No launch until then")
+
+
+def check_room(weight=1, force_budget=False):
+    held = budget.over(weight)
+    if held and not force_budget:
+        raise SpawnError("this Mac has no room for another worker: " + "; ".join(held) + " (--force-budget goes past it)")
+
+
+def check_repo(repo, fetch=True):
+    try:
+        pre = gitops.preflight(repo, fetch=fetch)
+    except gitops.GitError as exc:  # a git that hangs or won't run: said, before anything is made
+        raise SpawnError(f"preflight failed for {repo}: {exc}")
+    if pre:
+        raise SpawnError(f"preflight failed for {repo}: " + "; ".join(pre))
+
+
+def check_backend(ctx):
+    """The backend, once its server answers."""
+    backend = ctx.backend
+    try:
+        if not backend.up():
+            raise SpawnError(f"the {backend.name} server is not running")
+    except BackendError as exc:
+        raise SpawnError(f"the {backend.name} server did not answer ({exc}), so no launch")
+    return backend
+
+
+def worktree_path(repo, branch) -> Path:
+    return config.path("worktree_root") / Path(repo).name / gitops.slug(branch)
+
+
+def make_worktree(name, repo, branch, path, record, start=None, setup=True):
+    """A local worker's worktree, on record as it is made, then its repo's setup. Returns what gitops.add_worktree did."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    made = gitops.add_worktree(repo, branch, path, **({"start": start} if start else {}))
+    record.update(path=os.path.realpath(path), made_worktree=True, **({"worktree_made": _made_words(made)} if made else {}))
+    ledger.append("update", name, path=record["path"], **({"worktree_made": record["worktree_made"]} if made else {}))
+    if setup and (not made or made["setup"]):
+        record["setup_log"] = _run_setup(repo, path, name)
+    return made
+
+
+def give_goal(backend, name, record, text, outcome, why) -> dict:
+    """The end of a launch, once its Claude is up (`outcome` ready) or stopped at a prompt (pending): its first goal goes out, or waits."""
     if outcome == "pending" and record.get("trust_skipped"):
         why = f"{why}; folder trust was not written: {record['trust_skipped']}"
     if outcome == "pending":
@@ -365,7 +407,6 @@ def spawn(ctx, repo, branch, name, brief_path=None, goal=None, prompt=None, line
     result = {"name": name, **record, "pending": False}
     if text:
         result["prompt"] = _deliver(backend, {**record, "name": name}, text)
-    bus.emit("worker.spawned", name=name)
     return result
 
 
@@ -385,9 +426,12 @@ def _start_pi(backend, name, label, path, brief, gate, repo, model, effort, syst
                   pi_session=record["pi_session"], setup_log=record.get("setup_log"))
 
 
-def _start_claude(backend, name, label, path, brief, gate, ultracode, workflow_size, repo, model, effort, system_prompt, record):
+def _start_claude(backend, name, label, path, brief, gate, ultracode, workflow_size, repo, model, effort, system_prompt, record,
+                  extra=(), once=(), keep_status=False):
+    """`extra`: more of Claude's flags, kept for its later starts. `once`: flags for this start alone. `keep_status`: its status file
+    is a worker's that goes on, not an old one's of the same name."""
     settings = settings_for(name, brief, gate, ultracode, workflow_size, repo)
-    record["claude_args"] = claude_args(name, model, effort, settings, system_prompt)
+    record["claude_args"] = [*claude_args(name, model, effort, settings, system_prompt), *extra]
     trust = _ensure_trust(path)
     if trust.get("error"):
         raise SpawnError(f"could not mark {path} trusted: {trust['error']}")
@@ -395,11 +439,11 @@ def _start_claude(backend, name, label, path, brief, gate, ultracode, workflow_s
         record["trust_skipped"] = trust["why"]
         ledger.append("update", name, trust_skipped=trust["why"])
     old = store.path("workers", f"{name}.json")
-    if old.exists():
+    if old.exists() and not keep_status:
         os.replace(old, old.with_name(f"{name}.json.prev"))
     if progress := caps.get("progress"):  # and its band starts from nothing
         progress.fresh(name)
-    place = agents.start(backend, name, label, path, record["claude_args"], claude_env(name, repo), repo=repo)
+    place = agents.start(backend, name, label, path, [*record["claude_args"], *once], claude_env(name, repo), repo=repo)
     record.update(space=place.space, window=place.window, block=place.block)
     ledger.append("update", name, space=place.space, window=place.window, block=place.block, claude_args=record["claude_args"],
                   setup_log=record.get("setup_log"))
@@ -419,7 +463,7 @@ def _check_cloud(agent, ultracode, model, effort, goal, prompt):
 
 
 def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, title, force, no_pr, start, skipped,
-                 environment=None) -> dict:
+                 environment=None, allow_public_workdir=False) -> dict:
     """The branch pushed, then `claude --cloud` with the brief and goal as its task, on `environment` when one is given. Nothing local stays but its Rex window, `☁ <name>`
     in its repo's session, which shows the session: no worktree. It counts toward the cloud limit, not the local worker cap or this
     Mac's budget."""
@@ -429,13 +473,17 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     slug = gitops.github_slug(repo)
     if not slug:
         raise SpawnError(f"--cloud needs {repo.name}'s origin on GitHub: a cloud session clones it from there")
+    _cloudwork.check_private(repo, allow_public_workdir)
     brief_text = with_preferences(Path(os.path.expanduser(str(brief_path))).read_text()) if brief_path else ""
     base = gitops.default_branch(repo)
     text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr)
     record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title, "model": None, "effort": None,
               "backend": None, "label": label_for(name, title, linear, branch), "cloud": True}
+    record.update({key: value for key, value in (("goal", goal), ("first_prompt", prompt)) if value})  # a handover gives it again
     if no_pr:
         record["no_pr"] = True
+    if allow_public_workdir:
+        record["public_workdir"] = True
     if environment:
         record["environment"] = environment
     if skipped:
@@ -447,6 +495,7 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
         if brief_path:
             store.write_text(store.ensure("briefs") / f"{name}.md", brief_text)
         record["start"] = cloud.push_branch(repo, branch, start)
+        _cloudwork.publish(repo, name, branch)
         old = store.path("workers", f"{name}.json")
         if old.exists():
             os.replace(old, old.with_name(f"{name}.json.prev"))
@@ -624,6 +673,8 @@ def _configure(p):
     p.add_argument("--environment", metavar="ID",
                    help="with --cloud: the Claude Code cloud environment its session runs on, passed to `claude --cloud "
                         "--environment` as written; only self-hosted ccpool_... ids work")
+    p.add_argument("--allow-public-workdir", action="store_true",
+                   help="with --cloud on a public repository: launch although the worker's .athena/ notes will be public there")
     p.add_argument("--slack-thread", metavar="CHANNEL:TS",
                    help="link the worker to this Slack thread, whose root's status reaction athena then keeps (athena thread)")
     p.add_argument("--json", action="store_true")
@@ -653,7 +704,7 @@ def _run(args):
                 args.model, args.effort, args.force, not args.no_setup, args.ultracode, args.workflow_size,
                 not args.skip_brief_check, not args.no_gate, not args.no_fetch, args.timeout,
                 force_budget=args.force_budget, agent=args.agent, no_pr=args.no_pr, start=args.start, cloud=args.cloud,
-                environment=args.environment)
+                environment=args.environment, allow_public_workdir=args.allow_public_workdir)
     if threads:
         try:
             threads.link(f"worker:{args.name}", *thread)
@@ -689,8 +740,8 @@ def _say_cloud(args, out):
               f"`athena send` can't reach it. Find it at claude.ai/code. It said: {out.get('said') or 'nothing'}")
     print(f"its report arrives as a commit on {out['branch']}; athena status {args.name} shows it")
     if out.get("cloud_pane"):
-        print(f"its Rex window: \"{caps.get('cloud').pane_label(args.name)}\" in {Path(out['repo']).name}'s session; Enter there "
-              "opens the session in your browser, w watches it live, q closes the pane")
+        print(f"its Rex window: \"{caps.get('cloud').pane_label(args.name)}\" in {Path(out['repo']).name}'s session shows it live; "
+              "Enter there opens it in your browser, c shows its status card, q closes the pane")
     if out.get("pane_warning"):
         print(f"warning: {out['pane_warning']}", file=sys.stderr)
     return 0

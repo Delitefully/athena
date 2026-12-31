@@ -45,7 +45,7 @@ athena spawn --agent pi --repo <path> --branch <branch> --name <name> --brief <f
 Runs the worker as a Claude Code cloud session (Claude Code on the web) instead of a local worktree and Claude:
 
 ```
-athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr] [--environment <id>]
+athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>" [--start <ref>] [--no-pr] [--environment <id>] [--allow-public-workdir]
 ```
 
 - **Launch.** The mechanism is Claude Code's own `claude --cloud "<task>"`, which, as its docs say, clones the current
@@ -66,9 +66,9 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   itself refuses the flag without `--cloud`, and an id that is empty, starts with `-` or has anything but letters, digits,
   `_` and `-`, before it makes anything.
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
-  in words, and how to work from there: commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
+  in words, and how to work from there: keep every work item in its work folder (below), commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
-- **Refusals.** An origin that isn't on GitHub. `--agent pi`, `--ultracode`, `--model` and `--effort`: `claude --cloud`
+- **Refusals.** An origin that isn't on GitHub. A public repository, unless `--allow-public-workdir` (see **Its work folder**). `--agent pi`, `--ultracode`, `--model` and `--effort`: `claude --cloud`
   documents no way to pass them, so they are refused rather than dropped. A goal or prompt is required. A `claude --cloud`
   that exits non-zero fails the launch, and a session that says the branch is not on GitHub is refused too.
 - **Ledger.** `cloud: true`, `session_url` and `cloud_session`, `environment` when one was given, and `path` empty. `claude --cloud` prints `Created cloud
@@ -82,7 +82,7 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   [docs/configuration.md](configuration.md#worker-caps).
 - **Reports.** athena doesn't run in the cloud, so there is no Stop hook and no `athena report`. The worker files its report
   as the last commit on its branch, an empty one: `git commit --allow-empty -m "athena report: DONE" -m 'ATHENA-REPORT
-  {"status":"DONE","verify":"make check -> pass","decisions":[],"concerns":[],"summary":"..."}'`, then pushes it. Each watch
+  {"status":"DONE","verify":"make check -> pass","decisions":[],"concerns":[],"outside":[],"summary":"..."}'`, then pushes it. Each watch
   loop fetches the branch, at most once a minute, and writes what it finds to `workers/<name>.json` as the gate writes a
   local report: `head` is the report commit, and `pr` the branch's open PR. A DONE is held to the gate's rules: VERIFY
   passing, and an open PR unless the worker was launched with `--no-pr`. One that fails them shows as `idle-unreported`, with
@@ -92,27 +92,46 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
 - **Messages.** `athena send <w> "<text>"` and `athena nudge` go through Claude Code's documented follow-up, `claude -p
   "<text>" --cloud <session>`. A slash command, `athena keys` and `athena screen` are refused: there is no terminal here.
   HQ's SendMessage doesn't reach a cloud session. `athena amend <w> --no-pr` works; a new condition is sent with `athena send`.
+- **Its work folder.** Every work item of a cloud worker (notes, reports, scripts, screenshots, drafts) stays inside its
+  checkout. What belongs in no PR goes in `.athena/` there, which ignores itself, so it never enters the PR's diff. Only
+  temporary files (`/tmp`) and tool caches may be elsewhere. The first message says so and has the worker run
+  `.athena/workdir.py setup` (`cloud/workdir.py` in athena), which spawn puts on the worker's own side branch,
+  `athena-work/<name>`:
+  - **A guard.** Claude Code reads no settings of athena's in a cloud session: `--settings` given with `--cloud` is dropped,
+    and of a repo's settings only its committed `.claude/settings.json` is read. So `setup` adds a `PreToolUse` hook to the
+    VM's own `~/.claude/settings.json`, which refuses Write, Edit and NotebookEdit outside the checkout, temp and caches. It
+    works at once.
+  - **A check.** A shell command gets past that hook, so `workdir.py save` and `handover` also list the files changed outside
+    since the start, another repository or a folder with many as one entry. The system's folders, where installs go (`/usr`,
+    `/etc`, `/var`, `/opt`), are not looked at. The report carries what is left in `"outside"`: a DONE with any is not accepted, and in another report
+    each is a concern. `athena handover` refuses until they are moved in or confirmed temporary.
+  - **The side branch.** `workdir.py save` pushes `.athena/` to `athena-work/<name>`, with nothing else on it, so no CI runs.
+    It is a branch and not another kind of ref because the cloud's GitHub proxy refuses a push to any other. Files whose names
+    read as secrets, links and repositories inside it are left out and named. athena never deletes the branch.
+  - **Never on a public repo.** The side branch is as public as its repository, so spawn asks GitHub first (`gh repo view`) and
+    refuses `--cloud` on a public one, or on one it can't tell about, before it pushes or starts anything. `athena handover`
+    asks again. `--allow-public-workdir` goes past it, on either, for work whose notes may be public; the ledger keeps the
+    choice as `public_workdir`, so a later handover doesn't ask. Private and internal repositories need nothing.
 - **Its Rex window.** Spawn opens a window named `☁ <name>` in the repo's Rex session, beside its local workers', running
-  `athena cloud-pane <name>`, a small TUI. It shows the worker's name, branch, state (as `athena status <w>` has it), its last
-  report in one line (status and summary, with verify and concerns below), and the session's claude.ai link, redrawn every 5 s.
-  Its keys, read one at a time:
+  `athena cloud-pane <name>`. It opens on the session live: a short header (state, branch, last report, keys), then the
+  conversation as Claude Code draws one, its newest at the bottom. Its keys, read one at a time:
   - **Enter** opens the session's claude.ai/code link in the browser (macOS `open`). A worker whose launch printed no link
     says so in the pane instead; find the session at claude.ai/code.
-  - **w** opens Claude Code's live view of the session here, `claude --cloud <session>`, which shows it working and takes
-    what you type; quitting that view comes back to the TUI, and the session runs on.
+  - **c** shows the status card: name, branch, state (as `athena status <w>` has it), the last report with its verify and
+    concerns, and the link, redrawn every 5 s. **w** goes back to the live view. A worker with no session on record opens on
+    the card.
   - **q** ends the pane. The watch and the doctor then leave its window be: neither brings it back, and the doctor no
     longer counts it. Running `athena cloud-pane <w>` again, in that window or any terminal, shows it and hands it back to
     their care.
 
-  Two things to know before pressing **w**:
-  - While the live view is open, this Mac is attached to the session, and the session can ask to run tools here (commands,
-    hooks, local files). It asks first. That ends the isolation described under **Warning** for as long as you watch, which
-    is why the view opens only when asked, not by default. It is also a local `claude` process per window.
-  - Attaching to an existing cloud session is not open to every account yet. Where it isn't, Claude Code says so in the
-    pane (`Attaching to an existing cloud session is not enabled for your account`), and any key brings the TUI back.
-    `claude --teleport` is no substitute: it pulls a local copy of the session that diverges from the cloud one.
+  The live view only reads. Claude Code can't attach a terminal to a running cloud session (`claude --cloud <session>` without
+  `-p` answers `Attaching to an existing cloud session is not enabled for your account`), so the pane reads the session's
+  events: a headless `claude -p` with a small mod (`cloud/events-mod`) calls Claude Code's own events tool and drops the
+  prompt, so no model runs and a read costs nothing but the request. It asks every 3 s for what is newer than the last event
+  it has; after two quiet minutes it ends that `claude` and asks every 30 s. To say something to the worker, use `athena send`.
+  A shell stays in front of the pane's program, as Rex draws a tab's icon from the foreground one.
 
-  `athena cloud-pane <w> --once` prints the pane once. The window is only a view: closing it never retires the worker, and
+  `athena cloud-pane <w> --once` prints the status card once. The window is only a view: closing it never retires the worker, and
   the worker's place in Rex is kept apart from a local worker's (`cloud_pane` in the ledger), so `send`, the watch's
   close-means-retire and revive's relaunch never take it for a Claude here. After a Rex restart, which keeps the window but
   drops what it ran, the pane stops beating, and the watch opens it again in a new window within about two minutes
@@ -121,9 +140,46 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   window that is gone is the doctor's: `cloud-pane:<name>` fails, and its repair opens it again. If Rex is down at spawn,
   the session is launched all the same, and spawn says the doctor will make the window. `athena sessions` counts a repo
   session holding only cloud windows as a worker's, never an orphan to close.
-- **Retire.** Claude Code documents no command to stop or archive a cloud session. `athena retire <w>` records the worker
-  retired, closes its Rex window (and the repo's session, if that was its last window), never touches its branch, and
-  prints the session's link to archive it by hand.
+- **Retire.** `athena retire <w>` tells a session that is still working to stop and push nothing more, records the worker
+  retired, closes its Rex window (and the repo's session, if that was its last window), and never touches its branches. Claude
+  Code documents no command, flag or API that archives a cloud session, only the menu at claude.ai/code, so it prints the
+  session's link to archive it there.
+- **On this Mac instead.** [`athena handover <w>`](#athena-handover-worker) continues it as a local worker.
+
+## `athena handover <worker>`
+
+Continues a live cloud worker as an ordinary local worker, on the same branch, under the same name:
+
+```
+athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] [--goal "<condition>"] [--model <m>] [--effort <e>] [--allow-public-workdir]
+```
+
+1. **Asks it to push,** unless the repository is public (see [its work folder](#athena-spawn---cloud)). `claude -p --cloud` tells the cloud worker to commit and push everything (a WIP commit is fine), move
+   its work items into `.athena/`, and stop. The message carries the setup too, so a worker launched before there was a work
+   folder can be handed over.
+2. **Waits for the push,** up to `--push-timeout` seconds (900). The worker runs `workdir.py handover <id>`, which checks that
+   nothing is uncommitted, unpushed or stashed, and puts a record of that on its side branch. The wait ends when the record is
+   there and origin's branch is at the commit it names. If it never comes, the command says what it saw (the branch still where
+   it was, what is not committed, a push after the record) and gives the session's link.
+3. **Refuses while a file would be lost:** one outside its work folder, or one inside it that git ignores or whose name reads
+   as a secret. The worker moves it into `.athena/`, or you confirm what is temporary with `--temporary <path>`, once per path
+   the refusal names. Caches are skipped, and ignored build output (`dist`, `build`, `target`) is only named.
+4. **Makes the local side** with `athena spawn`'s own steps: the worktree at `<worktree_root>/<repo>/<slug>`, the repo's setup,
+   settings, hooks, report gate, folder trust and Rex window. `.athena/` is put back in the worktree, ignored there too. The
+   local worker cap and this Mac's budget apply (`--force`, `--force-budget`).
+5. **Flips the ledger entry** from cloud to local. It is the same entry, so its name, brief, goal, ticket, Slack thread, review
+   rounds, reports, timebox and the items with `--worker` stay. `from_cloud` records the session it came from.
+6. **Brings the conversation** with `claude --teleport <session>`, run in the new worktree. A teleported conversation would keep
+   the system prompt the cloud recorded, so it starts with `--system-prompt-snapshot off`, and the worker rules hold. If teleport
+   fails (it needs a claude.ai sign-in on the session's own account), or with `--fresh`, a new conversation starts from the
+   brief and a summary made from the session's events and last report. Either way its goal goes out again as a local `/goal`. The
+   summary and a note of what changed are beside its brief, `briefs/<name>.cloud-session.md` and `briefs/<name>.handover.md`.
+7. **Leaves the cloud session.** Its cloud window closes and its link is printed, to archive by hand (see **Retire** above).
+   It was told to stop, so only the local copy pushes.
+
+A failure before step 6 is through removes what was made here and leaves the worker the cloud worker it was; `athena send <w>
+"carry on"` puts it back to work. `athena retire` treats a handed-over worker as any local one, so it asks about the work files in
+`.athena/`, which git ignores, before it lets the worktree go; `--force` copies them to the trash first.
 
 ## `athena spawn --start <ref>`
 

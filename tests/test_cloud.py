@@ -5,12 +5,16 @@ import contextlib
 import io
 import json
 import os
+import re
+import shlex
+import sys
+import textwrap
 import time
 from unittest import mock
 
 from harness import Case, git, spawn_record
 
-from athena.caps import board, cloud, retire, sessions, spawn, status, watch
+from athena.caps import _cloudevents, _cloudwork, board, cloud, install, retire, sessions, spawn, status, watch
 from athena.caps.dash.state import fold_ledger
 from athena.cli import UserError
 from athena.kernel import caps, config, gitops, ledger, store
@@ -26,6 +30,35 @@ GOAL = "C is done when the thing is fixed, make check passes, and a report is fi
 def _report_message(status="DONE", verify="make check -> pass", **more):
     body = {"status": status, "verify": verify, "decisions": [], "concerns": [], "summary": "fixed it", **more}
     return ["-m", f"athena report: {status}", "-m", "ATHENA-REPORT " + json.dumps(body)]
+
+
+def github_says(case, visibility):
+    """`gh repo view` answers with this visibility, or fails when it is None."""
+    script = case.stubs / "gh"
+    answer = f"echo {visibility}" if visibility else "echo 'not signed in' >&2; exit 1"
+    script.write_text(f'#!/bin/sh\necho "gh $*" >> "$ATHENA_WORLD_CALLS"\n[ "$1 $2" = "repo view" ] && {{ {answer}; }}\nexit 0\n')
+    script.chmod(0o755)
+
+
+def frames(shown) -> list:
+    """What a pane drew, one text per redraw, its styles aside."""
+    return [re.sub(r"\x1b\[[0-9;]*[mKJ]", "", part) for part in shown.getvalue().split("\x1b[H") if part and part != "\x1b[2J"]
+
+
+class FakeFeed:
+    trouble, loaded = None, True
+
+    def __init__(self):
+        self.started = self.stopped = 0
+
+    def shown(self):
+        return [{"kind": "call", "what": "Claude calls Bash", "at": "2026-12-31 09:30", "text": '{"command":"make check"}'}]
+
+    def start(self):
+        self.started += 1
+
+    def stop(self, wait=5):
+        self.stopped += wait > 0
 
 
 class Cloud(Case):
@@ -54,6 +87,7 @@ class Cloud(Case):
         config.reset()
         self.brief = self.tmp / "brief.md"
         self.brief.write_text(BRIEF)
+        github_says(self, "PRIVATE")
         self.github = mock.patch.object(gitops, "github_slug", return_value="acme/web")
         self.github.start()
         self.addCleanup(self.github.stop)
@@ -436,14 +470,15 @@ class Panes(Cloud):
         """[(space, window, label, argv)] of every window running a cloud pane."""
         return [(space, block["window"], found["windows"].get(block["window"]), block["argv"])
                 for space, found in self.fake()["spaces"].items() for block in found["blocks"].values()
-                if "cloud-pane" in block["argv"]]
+                if "cloud-pane" in " ".join(block["argv"])]
 
     def test_spawn_makes_its_window_with_a_cloud_mark_in_its_repos_session(self):
         out = self.launch()
         [(space, window, label, argv)] = self.pane_windows()
         self.assertEqual(label, f"\u2601 {NAME}")
-        self.assertEqual(argv[-2:], ["cloud-pane", NAME])
-        self.assertIn(f"ATHENA_STATE_DIR={store.state_dir()}", argv)
+        self.assertEqual(argv[:2], ["/bin/sh", "-c"], "a shell in front, so the tab shows no Python icon")
+        self.assertTrue(argv[2].endswith(f"cloud-pane {NAME}; exit $?"), argv[2])
+        self.assertIn(f"ATHENA_STATE_DIR={store.state_dir()}", shlex.split(argv[2]))
         self.assertEqual(self.fake()["spaces"][space]["label"], self.repo_path.name, "the repo's own session")
         pane = ledger.get(NAME)["cloud_pane"]
         self.assertEqual((pane["space"], pane["window"]), (space, window))
@@ -473,7 +508,7 @@ class Panes(Cloud):
         out = self.cli("cloud-pane", NAME, "--once")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         for words in (f"\u2601 {NAME}  cloud session", f"branch   {BRANCH}", "state    working", "report   none yet",
-                      f"session  {URL}", "Enter open in browser", "w watch live here", "q quit", "every 5s"):
+                      f"session  {URL}", "Enter open in browser", "w live view", "q quit", "every 5s"):
             self.assertIn(words, out.stdout)
 
     def test_the_pane_shows_the_report_once_it_lands(self):
@@ -492,34 +527,47 @@ class Panes(Cloud):
         def meanwhile(timeout):
             store.write_json(target, {**store.read_dict(target), "state": "idle-unreported", "summary": "stuck on a test"})
             return None
+        ledger.append("update", NAME, cloud_session=None)  # nothing to show live: it opens on the card
         self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=meanwhile, rounds=2), 0)
-        first, second = shown.getvalue().split("\x1b[H\x1b[2J")[1:]
+        first, second = frames(shown)
         self.assertIn("working", first)
         self.assertNotIn("stuck on a test", first)
         self.assertIn("idle-unreported", second)
         self.assertIn("stuck on a test", second)
         self.assertTrue(store.path("run", f"cloud-pane-{NAME}.beat").exists())
 
+    def test_it_opens_on_the_session_live_with_the_status_on_top(self):
+        self.launch()
+        shown, feed = io.StringIO(), FakeFeed()
+        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: None, feed=feed, rounds=2)
+        text = frames(shown)[0]
+        for words in (f"\u2601 {NAME}", "working", BRANCH, "report  none yet", "c status card", "make check"):
+            self.assertIn(words, text)
+        self.assertEqual((feed.started, feed.stopped), (1, 1), "its reader never outlives the pane")
+
     def test_enter_opens_the_session_link_in_the_browser(self):
         self.launch()
         opened, keys, shown = [], iter(["\n", None]), io.StringIO()
-        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys),
-                         opener=lambda url: opened.append(url) or f"opened {url}",
-                         attach=lambda argv, cwd: self.fail("attached"), rounds=3)
+        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys), feed=FakeFeed(),
+                         opener=lambda url: opened.append(url) or f"opened {url}", rounds=3)
         self.assertEqual(opened, [URL])
-        self.assertIn(f"opened {URL}", shown.getvalue().split("\x1b[H\x1b[2J")[-1])
+        self.assertIn(f"opened {URL}", frames(shown)[-1])
 
-    def test_w_opens_the_live_session_and_quitting_it_comes_back(self):
+    def test_c_shows_the_card_and_w_the_live_view_again(self):
         self.launch()
-        attached, keys = [], iter(["w", None])
-        cloud.serve_pane(NAME, every=0, out=io.StringIO(), key_within=lambda timeout: next(keys),
-                         opener=lambda url: self.fail("opened"), attach=lambda argv, cwd: attached.append((argv, cwd)), rounds=3)
-        self.assertEqual(attached, [([os.environ["ATHENA_CLAUDE"], "--cloud", "session_01AbCdEf"], str(self.repo_path))])
+        keys, shown, feed = iter(["c", "w", None]), io.StringIO(), FakeFeed()
+        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys), feed=feed, rounds=3)
+        live, card, again = frames(shown)
+        self.assertIn("make check", live)
+        self.assertIn(f"session  {URL}", card)
+        self.assertNotIn("make check", card)
+        self.assertIn("make check", again)
+        self.assertEqual(feed.started, 2)
 
     def test_q_ends_the_pane_and_the_watch_and_doctor_leave_it_closed(self):
         self.launch()
         keys = iter(["q"])
-        self.assertEqual(cloud.serve_pane(NAME, every=0, out=io.StringIO(), key_within=lambda timeout: next(keys)), 0)
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=io.StringIO(), key_within=lambda timeout: next(keys), feed=FakeFeed()), 0)
         self.assertTrue(cloud.pane_quit(NAME))
         now = time.time() + 3600
         self.assertIsNone(cloud.pane_trouble(caps.CTX.backend, NAME, ledger.get(NAME), now))
@@ -531,7 +579,7 @@ class Panes(Cloud):
         self.launch()
         retire.retire(caps.CTX, NAME)
         shown = io.StringIO()
-        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda t: self.fail("waited")), 0)
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda t: self.fail("waited"), feed=FakeFeed()), 0)
         self.assertIn(f"{NAME} is retired", shown.getvalue())
 
     def test_retire_closes_its_window(self):
@@ -686,3 +734,136 @@ class Marks(Cloud):
         out = self.cli("config", "show")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertRegex(out.stdout, r"cloud_workers\D+40")
+
+
+class EventsReader(Case):
+    """`_cloudevents.Reader` against a stand-in for `claude -p` that answers as cloud/events-mod does: the page in a file, `ok` as the result."""
+    def setUp(self):
+        super().setUp()
+        self.asked = self.tmp / "asked"
+        fake = self.stubs / "fake-claude"
+        fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f"""\
+            import json, sys
+            log = open({str(self.asked)!r}, "a")
+            log.write(json.dumps(sys.argv[1:]) + "\\n")
+            for line in sys.stdin:
+                request = json.loads(json.loads(line)["message"]["content"])
+                log.write(json.dumps(request["ask"]) + "\\n")
+                log.flush()
+                print("not json")
+                print(json.dumps({{"type": "system", "subtype": "init"}}))
+                if request["ask"]["session_id"] == "gone":
+                    said = "error: Session not found"
+                else:
+                    open(request["out"], "w").write("[Claude 2026-12-31 09:30 UTC]\\n  hi\\n\\n[no more pages \\u00b7 first a \\u00b7 last b]")
+                    said = "ok"
+                print(json.dumps({{"type": "result", "result": "Prompt dropped by a hook: " + said}}), flush=True)
+            """))
+        fake.chmod(0o755)
+        os.environ["ATHENA_CLAUDE"] = str(fake)
+        config.reset()
+
+    def log(self) -> list:
+        return [json.loads(line) for line in self.asked.read_text().splitlines()]
+
+    def test_one_claude_answers_read_after_read_and_ends_with_the_reader(self):
+        with _cloudevents.Reader("s1") as reader:
+            page = reader.page()
+            self.assertEqual(([e["text"] for e in page["events"]], page["last"]), (["hi"], "b"))
+            reader.page(after="b", limit=5)
+            proc, place = reader.proc, reader.place
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(os.path.exists(place))
+        argv, first, second = self.log()
+        self.assertEqual((argv[0], argv[argv.index("--plugin-dir") + 1]), ("-p", str(_cloudevents.MOD)))
+        self.assertEqual((first, second), ({"session_id": "s1", "limit": 100}, {"session_id": "s1", "limit": 5, "after_id": "b"}))
+
+    def test_a_refusal_is_said_and_leaves_no_claude_running(self):
+        reader = _cloudevents.Reader("gone")
+        with self.assertRaisesRegex(_cloudevents.EventsError, "^Session not found$"):
+            reader.page()
+        self.assertIsNone(reader.proc)
+
+    def test_a_claude_that_ends_without_an_answer_is_said(self):
+        os.environ["ATHENA_CLAUDE"] = "true"
+        config.reset()
+        with self.assertRaisesRegex(_cloudevents.EventsError, "ended without an answer|Broken pipe"):
+            _cloudevents.newest("s1")
+
+    def test_the_mod_and_the_helper_ship_with_a_release(self):
+        self.assertIn("cloud", install.releases.SHIP)
+        manifest = json.loads((_cloudevents.MOD / "hooks" / "hooks.json").read_text())
+        for module in manifest["modules"]:
+            self.assertTrue((_cloudevents.MOD / "hooks" / module).is_file(), module)
+        self.assertTrue(_cloudwork.HELPER.is_file())
+
+
+class PublicRepos(Cloud):
+    """A cloud worker's notes are pushed to a branch of the repository, so a public one is refused before anything is made."""
+    def refs(self):
+        return gitops.git(self.origin, "for-each-ref", "--format=%(refname)").splitlines()
+
+    def test_a_public_repo_is_refused_with_nothing_pushed_started_or_recorded(self):
+        github_says(self, "PUBLIC")
+        before = self.refs()
+        with self.assertRaisesRegex(UserError, "acme/web is a public repository.*nothing was started.*--allow-public-workdir"):
+            self.launch()
+        self.assertEqual((self.refs(), self.said(), ledger.get(NAME)), (before, "", None))
+
+    def test_a_private_or_internal_one_is_launched(self):
+        for name, visibility in (("p", "PRIVATE"), ("i", "INTERNAL")):
+            github_says(self, visibility)
+            self.launch(name=name, branch=f"t/{name}")
+            self.assertIn(f"refs/heads/athena-work/{name}", self.refs())
+            self.assertNotIn("public_workdir", ledger.get(name))
+        self.assertIn("gh repo view acme/web --json visibility --jq .visibility", self.world_calls())
+
+    def test_one_that_cant_be_told_is_refused_as_a_public_one(self):
+        for answer in (None, "", "WHATEVER"):
+            github_says(self, answer)
+            with self.subTest(answer=answer), self.assertRaisesRegex(UserError, "could not tell whether acme/web is public"):
+                self.launch()
+        self.assertEqual((self.said(), ledger.get(NAME)), ("", None))
+
+    def test_the_flag_launches_there_and_is_kept_on_record(self):
+        github_says(self, "PUBLIC")
+        self.launch(allow_public_workdir=True)
+        self.assertTrue(ledger.get(NAME)["public_workdir"])
+
+    def test_the_flag_is_for_cloud_workers_alone(self):
+        with self.assertRaisesRegex(UserError, "--allow-public-workdir needs --cloud"):
+            spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1, allow_public_workdir=True)
+        github_says(self, "PUBLIC")
+        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+        self.assertEqual(ledger.get("l")["state"], "live", "a local worker on a public repo is launched as before")
+
+
+class WorkFolder(Cloud):
+    def test_spawn_puts_the_helper_on_a_side_branch_and_says_the_rule(self):
+        self.launch()
+        files = gitops.git(self.origin, "ls-tree", "-r", "--name-only", f"athena-work/{NAME}").splitlines()
+        self.assertEqual(files, [".athena/workdir.py", ".athena/worker.json"])
+        log = self.said()
+        for words in ("Keep every work item", f"git fetch -q origin athena-work/{NAME}", "workdir.py setup", "workdir.py save", '"outside":[]'):
+            self.assertIn(words, log)
+
+    def test_a_later_worker_of_the_name_keeps_what_is_on_the_side_branch(self):
+        self.launch()
+        first = gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}")
+        _cloudwork.publish(self.repo_path, NAME, BRANCH)
+        self.assertEqual(gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}"), first, "nothing new: no commit")
+        _cloudwork.publish(self.repo_path, NAME, "t/other")
+        self.assertEqual(gitops.git(self.origin, "rev-parse", f"athena-work/{NAME}^"), first)
+
+    def test_a_done_with_files_outside_the_folder_is_not_accepted(self):
+        self.launch(no_pr=True)
+        self.push_commits(_report_message(outside=["/root/notes.md"]))
+        seen = cloud.look(NAME, ledger.get(NAME))
+        self.assertEqual((seen["state"], seen["report"]), ("idle-unreported", None))
+        self.assertIn("/root/notes.md", seen["summary"])
+
+    def test_a_blocked_one_lists_them_as_a_concern(self):
+        self.launch(no_pr=True)
+        self.push_commits(_report_message("BLOCKED", outside=["/root/notes.md"]))
+        seen = cloud.look(NAME, ledger.get(NAME))
+        self.assertEqual(seen["report"]["concerns"], ["written outside its work folder: /root/notes.md"])

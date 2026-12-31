@@ -49,6 +49,7 @@ keep running.
 | `athena/modules/` | Optional modules shipped with athena (`clamshell`, `revive`), loaded like capabilities when on. |
 | `prompts/` | `hq.md` and `worker.md`, appended to HQ's and each worker's system prompt; `worker-pi.md`, a Pi worker's. |
 | `plugin/` | The plugin HQ loads: the `athena` skill (`plugin/skills/athena/SKILL.md`, HQ's procedures) and `never-ask.md`. |
+| `cloud/` | What cloud workers need beside `claude --cloud`: `workdir.py`, which runs in the worker's VM and keeps its work items in its checkout, and `events-mod/`, the mod athena's reader of a cloud session's events loads. |
 | `worker-plugin/` | The plugin each worker loads: a Claude Code mod that draws the worker's progress band. |
 | `pi-extension/` | `athena.ts`, the Pi extension a Pi worker loads with `-e`: its hooks, report gate and inbox. |
 | `menubar/` | The menu bar app, in Swift, built on the Mac by `menubar/build.sh`. |
@@ -434,6 +435,11 @@ their pushed branch, with no worktree or hooks here. Their ledger record has `cl
 doctor check) and `sessions` read it. The capability's `tick` fetches each one's branch and
 writes the report commit it finds to `workers/<name>.json`, so status, the watch and the dash read it as a gate's report.
 `send` and `retire` take their own path for them ([docs/commands.md](docs/commands.md#athena-spawn---cloud)).
+
+Three helpers beside it are no capabilities, so their names start with `_`: `_cloudwork.py` (the work folder `.athena/` and its
+side branch `athena-work/<name>`), `_cloudevents.py` (reads a session's events through a headless `claude` and no model call) and
+`_cloudlive.py` (draws them in the window). `athena handover` (`athena/caps/handover.py`) turns a cloud worker into a local one with
+spawn's own steps, one ledger entry throughout ([docs/commands.md](docs/commands.md#athena-handover-worker)).
 
 ## Doctor and services
 
