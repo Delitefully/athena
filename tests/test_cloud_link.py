@@ -73,6 +73,12 @@ class Ssh(unittest.TestCase):
         self.assertEqual(argv[-2:], ["root@100.64.0.7", "athena status"])
         self.assertNotIn("-tt", argv)
 
+    def test_nothing_of_this_mac_is_forwarded_to_the_runner(self):
+        """Whatever ~/.ssh/config says for all hosts: no agent, no port, no X11 goes to a machine the worker's Claude is root on."""
+        text = " ".join(cloudlink.ssh_argv(self.node, ["true"], home=Path("/s")))
+        self.assertIn("ForwardAgent=no", text)
+        self.assertIn("ClearAllForwardings=yes", text)
+
     def test_a_terminal_is_asked_for_when_it_is_the_pane(self):
         argv = cloudlink.ssh_argv(self.node, ["tmux", "attach", "-t", "athena"], tty=True, home=Path("/s"))
         self.assertIn("-tt", argv)
@@ -262,6 +268,19 @@ class Receive(LinkCase):
         self.assertEqual([e["seq"] for e in again.receive()], [2, 3])
         self.assertEqual([text.split(": ", 1)[1] for text in self.to_hq], ["a", "b", "c"])
 
+    def test_a_report_this_side_already_has_is_not_announced_again(self):
+        """Filed while the link was down, a report came as a commit on the branch first; its copy in the outbox comes later."""
+        self.link.on_report = lambda report, summary: False
+        self.runner.entries = [{"seq": 1, "kind": "report", "report": {"status": "DONE", "verify": "x -> pass"}, "ts": 1.0}]
+        self.link.receive()
+        self.assertEqual(self.to_hq, [])
+
+    def test_what_the_runner_wrote_reaches_hq_without_its_control_characters(self):
+        self.runner.entries = [{"seq": 1, "kind": "msg", "text": "hello\x1b]52;c;ZXZpbA==\x07 there\x1b[2J", "ts": 1.0}]
+        self.link.receive()
+        self.assertNotRegex(self.to_hq[0], r"[\x00-\x08\x0b-\x1f\x7f]")
+        self.assertIn("hello", self.to_hq[0])
+
     def test_a_timing_probe_is_taken_and_tells_no_one(self):
         self.runner.entries = [{"seq": 1, "kind": "probe", "text": "latency probe 0", "ts": 1.0}]
         self.assertEqual(len(self.link.receive()), 1)
@@ -269,6 +288,54 @@ class Receive(LinkCase):
 
     def test_lines_that_are_not_entries_are_skipped(self):
         self.assertEqual(self.link.take_lines("Warning: something\n" + json.dumps({"seq": 1, "kind": "msg", "text": "a"}) + "\n\n{bad"), 1)
+
+
+class Wake(LinkCase):
+    """A runner that stays off the tailnet was paused: its keeper stopped holding. Nobody has to notice: the session is woken."""
+    def test_a_runner_missing_for_a_moment_is_only_waited_for(self):
+        self.link.missing("not on the tailnet yet", now=1000)
+        self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER - 1)
+        self.assertEqual((self.fallbacks, self.to_hq), ([], []))
+
+    def test_one_missing_past_the_threshold_is_woken_through_its_session_and_hq_is_told_once(self):
+        self.link.missing("not on the tailnet yet", now=1000)
+        self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER)
+        self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER + 30)
+        self.assertEqual(len(self.fallbacks), 1)
+        self.assertIn("athena-join", self.fallbacks[0])
+        self.assertNotIn("athena send #", self.fallbacks[0], "a wake is no message for the worker's terminal")
+        self.assertEqual(len(self.to_hq), 1)
+        self.assertIn("w1", self.to_hq[0])
+        self.assertIn("woke", self.to_hq[0])
+
+    def test_it_is_woken_again_if_it_stays_away(self):
+        for at in (0, cloudlink.WAKE_AFTER, cloudlink.WAKE_AFTER + cloudlink.WAKE_EVERY):
+            self.link.missing("gone", now=1000 + at)
+        self.assertEqual(len(self.fallbacks), 2)
+
+    def test_once_it_is_back_the_count_starts_over(self):
+        self.link.missing("gone", now=1000)
+        self.link.found()
+        self.link.missing("gone", now=1000 + cloudlink.WAKE_AFTER + 1)
+        self.assertEqual(self.fallbacks, [])
+
+    def test_a_wake_that_cannot_be_sent_is_not_fatal(self):
+        self.link.fallback = mock.Mock(side_effect=RuntimeError("claude is not signed in"))
+        self.link.missing("gone", now=1000)
+        self.link.missing("gone", now=1000 + cloudlink.WAKE_AFTER)
+        self.assertIn("could not be woken", self.to_hq[0])
+
+
+class Tick(unittest.TestCase):
+    """The watch's own look must never stall the watch: this Mac offline is no reason to wait a minute per worker."""
+    def test_with_athenas_node_down_it_tries_to_bring_it_up_once_in_a_while_not_every_time(self):
+        cloudlink._tried.clear()
+        with mock.patch.object(cloudlink, "home", lambda: Path(tempfile.mkdtemp())), mock.patch.object(cloudlink, "status", return_value=None), \
+                mock.patch.object(cloudlink, "up", side_effect=cloudlink.LinkError("offline")) as up:
+            cloudlink.tick({"name": "w1", "cloud_session": SESSION}, now=1000)
+            cloudlink.tick({"name": "w2", "cloud_session": SESSION}, now=1001)
+            cloudlink.tick({"name": "w1", "cloud_session": SESSION}, now=1000 + cloudlink.UP_RETRY + 1)
+        self.assertEqual(up.call_count, 2)
 
 
 class Forget(LinkCase):

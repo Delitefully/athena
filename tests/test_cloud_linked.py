@@ -173,6 +173,35 @@ class Messages(Linked):
         self.assertEqual((seen["state"], seen["report"]), ("working", None))
         self.assertEqual(seen["last_report"]["status"], "DONE")
 
+    def test_a_report_that_arrived_while_the_branch_could_not_be_read_is_not_flipped_back(self):
+        """Seen in review: with no head on record, the next look took any tip for "moved on" and a DONE read as working."""
+        real = gitops.git
+
+        def git(repo, *argv, **kw):
+            if argv and argv[0] == "ls-remote":
+                raise gitops.GitError("offline")
+            return real(repo, *argv, **kw)
+        with mock.patch.object(cloud, "_open_pr", return_value=URL):
+            with mock.patch.object(gitops, "git", git):
+                cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it")
+            seen = cloud.look(NAME, self.worker)
+            self.assertEqual((seen["state"], seen["report"]["head"]), ("done", gitops.git(self.origin, "rev-parse", f"refs/heads/{BRANCH}")))
+            self.push_commits(["-m", "more work"])
+            self.assertEqual(cloud.look(NAME, self.worker)["state"], "working")
+
+    def test_the_same_report_twice_is_recorded_once(self):
+        with mock.patch.object(cloud, "_open_pr", return_value=URL):
+            self.assertIsNot(cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it"), False)
+            self.assertIs(cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it"), False)
+
+    def test_what_the_runner_wrote_is_stored_without_control_characters(self):
+        report = {**self.REPORT, "concerns": ["slow\x1b]0;evil\x07"], "decisions": ["a\x1b[31mred"]}
+        with mock.patch.object(cloud, "_open_pr", return_value=URL):
+            cloudlink.record_report(NAME, self.worker, report, "fixed\x1b[2J it")
+        seen = store.read_dict(store.path("workers", f"{NAME}.json"))
+        self.assertNotRegex(json.dumps(seen, ensure_ascii=False), r"\x1b|\x07")
+        self.assertEqual(seen["report"]["concerns"], ["slow"])
+
     def test_a_done_over_the_link_is_held_to_the_gates_rules(self):
         with mock.patch.object(cloud, "_open_pr", return_value=None):
             cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it")
@@ -274,3 +303,14 @@ class Fallback(Linked):
         with mock.patch.object(cloudlink, "leave", return_value="left"), mock.patch.object(cloudlink, "run_on", return_value=(255, "")):
             retire.retire(caps.CTX, NAME)
         self.assertIn(f"{NAME} is retired", view(None))
+
+
+class Handover(Linked):
+    def test_a_linked_worker_is_not_handed_over_and_says_why(self):
+        """Its conversation is in a terminal on its runner; the session a handover would bring over is the keeper's."""
+        from athena.caps import handover
+        self.launch(environment=HOSTED)
+        with self.assertRaisesRegex(UserError, "linked cloud worker.*keeper"):
+            handover.handover(caps.CTX, NAME)
+        self.assertEqual(ledger.get(NAME)["state"], "live")
+        self.assertTrue(ledger.get(NAME)["cloud"])

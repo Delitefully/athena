@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from athena.cli import UserError
+from athena.caps._cloudlive import plain
 from athena.kernel import bus, caps, config, gitops, inbox, ledger, store
 
 SUMMARY = "a cloud worker's live terminal and instant messages, over the owner's tailnet (spawn --cloud --environment)"
@@ -47,6 +48,12 @@ RETRY = 3  # seconds between tries while the stream is down
 WAIT = 5  # how often the status view is redrawn while detached
 SENDER = "athena-cloud"
 SSH_TIMEOUT = 25
+WAKE_AFTER = 90  # seconds a runner may be off the tailnet before its session is woken: a join after a launch takes under a minute
+WAKE_EVERY = 300  # and how long until it is woken again, if it stays away
+UP_RETRY = 300  # how often the watch's own look tries to bring athena's node up while it is down
+WAKE = ("athena wake: this machine was paused, or is off its owner's tailnet. Do your steps again now, in order: run "
+        "`athena-join`, then `athena-hold` again and again for as long as it prints `holding`.")
+_tried = {}
 
 
 class LinkError(UserError):
@@ -129,6 +136,7 @@ def ssh_argv(node, command, tty=False, home=None) -> list:
     options = ["ProxyCommand=tailscale " + shlex.quote(f"--socket={home}/tailscaled.sock") + " nc %h %p", "StrictHostKeyChecking=yes",
                f"UserKnownHostsFile={path('known_hosts-' + node['name'])}", "ControlMaster=auto", f"ControlPath={path('cm-%C')}",
                "ControlPersist=120", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=2", "BatchMode=yes",
+               "ForwardAgent=no", "ClearAllForwardings=yes",  # nothing of this Mac goes to a machine the worker's Claude is root on
                "LogLevel=ERROR"]
     return ["ssh", *(part for option in options for part in ("-o", option)), *(["-tt"] if tty else []),
             f"root@{node['ip']}", shlex.join(command)]
@@ -149,7 +157,7 @@ def _ts(*args, timeout=20):
 
 def status():
     """What athena's Tailscale says, or None when it isn't running."""
-    code, said = _ts("status", "--json")
+    code, said = _ts("status", "--json", timeout=5)
     try:
         return json.loads(said) if said.lstrip().startswith("{") else None
     except ValueError:
@@ -334,11 +342,38 @@ class Link:
         with self._state() as state:
             if state["up"] is not is_up:
                 state.update(up=is_up, since=time.time())
-            lines = (why or "").strip().splitlines()
+            lines = plain(why or "").strip().splitlines()
             state["why"] = None if is_up or not lines else lines[-1][:160]
 
     def pending(self) -> list:
         return list(self.read()["queue"])
+
+    def missing(self, why, now=None):
+        """The runner is not on the tailnet. For a moment that is a launch or a wake under way; past WAKE_AFTER its VM was
+        paused (its keeper stopped holding), so its session is woken, which a message does, and HQ is told: once, and again
+        every WAKE_EVERY while it stays away."""
+        now = time.time() if now is None else now
+        with self._state() as state:
+            since = state.get("missing_since") or now
+            state["missing_since"] = since
+            due = now - since >= WAKE_AFTER and now - (state.get("woke") or 0) >= WAKE_EVERY
+            if due:
+                state["woke"] = now
+        if not due:
+            return
+        away = f"cloud worker {self.name}'s runner has been off the tailnet for {int(now - since)}s"
+        try:
+            if not self.fallback:
+                raise LinkError("it has no session to wake it through")
+            self.fallback(WAKE)
+            self.to_hq(f"{away}: woke its session so it joins again ({plain(why)[:120]})")
+        except Exception as exc:
+            self.to_hq(f"{away} and could not be woken ({exc}): look at its session")
+
+    def found(self):
+        with self._state() as state:
+            state["missing_since"] = None
+            state["woke"] = None
 
     def forget(self):
         """The record gone: a worker retired, or a name about to be used again. A new worker starts from nothing."""
@@ -415,13 +450,16 @@ class Link:
     def _handle(self, entry):
         if entry.get("kind") == "report" and isinstance(entry.get("report"), dict):
             report = entry["report"]
-            summary = str(report.get("summary") or "")
+            summary = plain(report.get("summary") or "")
+            new = True
             try:
-                self.on_report(report, summary)
+                new = self.on_report(report, summary) is not False  # False: this side has it already, from the branch
             finally:
-                self.to_hq(f"cloud worker {self.name} filed {report.get('status')}: {summary or report.get('verify') or 'no summary'}")
+                if new:
+                    self.to_hq(f"cloud worker {self.name} filed {plain(report.get('status'))}: "
+                               f"{summary or plain(report.get('verify')) or 'no summary'}")
         elif entry.get("kind") == "msg":
-            self.to_hq(f"message from cloud worker {self.name}: {entry.get('text') or ''}")
+            self.to_hq(f"message from cloud worker {self.name}: {plain(entry.get('text'))}")
 
     def words(self) -> str:
         """The link in a line, for status and the pane: which way messages go now."""
@@ -480,18 +518,27 @@ def tell_hq(text):
 
 
 def record_report(name, worker, report, summary):
-    """A report that came over the link, written to the worker's status file as the gate writes a local one."""
+    """A report that came over the link, written to the worker's status file as the gate writes a local one. What the runner
+    wrote is kept without its control characters: it is drawn on the status card. False when this side has that report
+    already (it was filed with the link down, and came as a commit on the branch first)."""
     hooks = caps.get("hooks")
-    full = {"status": str(report.get("status") or "").upper(), "pr": "", "head": "", "verify": str(report.get("verify") or ""),
-            "decisions": list(report.get("decisions") or []), "concerns": list(report.get("concerns") or [])}
+    summary = plain(summary)
+    full = {"status": plain(report.get("status")).upper(), "pr": "", "head": "", "verify": plain(report.get("verify")),
+            "decisions": [plain(entry) for entry in report.get("decisions") or []],
+            "concerns": [plain(entry) for entry in report.get("concerns") or []]}
+    same = ("status", "verify", "decisions", "concerns")
+    had = store.read_dict(store.path("workers", f"{name}.json")).get("report") or {}
+    if had and all(had.get(key) == full[key] for key in same):
+        return False
     repo, branch = worker.get("repo"), worker.get("branch")
-    try:
-        if repo and branch:
-            full["head"] = gitops.git(repo, "ls-remote", "origin", f"refs/heads/{branch}", check=False, timeout=30).split("\t")[0]
-            cloud = caps.get("cloud")
-            full["pr"] = (cloud._open_pr(worker) if cloud else None) or ""
-    except Exception:  # the report stands without them
-        pass
+    cloud = caps.get("cloud")
+    for key, read in (("head", lambda: gitops.git(repo, "ls-remote", "origin", f"refs/heads/{branch}", check=False, timeout=30).split("\t")[0]),
+                      ("pr", lambda: (cloud._open_pr(worker) if cloud else None) or "")):
+        try:  # each by itself: the report stands without either, and one that can't be read doesn't cost the other
+            if repo and branch:
+                full[key] = read()
+        except Exception:
+            pass
     why = hooks.refusal("", full, None) if hooks else None  # the gate's own rules, as a report commit is held to them
     if not why and full["status"] in ("DONE", "DONE_WITH_CONCERNS") and not worker.get("no_pr") and repo and gitops.github_slug(repo) \
             and not full["pr"]:
@@ -508,6 +555,7 @@ def record_report(name, worker, report, summary):
         store.write_json(target, data)
     if state != prev.get("state"):
         bus.emit("worker.state", name=name, before=prev.get("state"), state=state)
+    return True
 
 
 # Bringing the runner's side up
@@ -522,7 +570,13 @@ def ensure(name, worker=None, link=None) -> dict:
     its task the first time, resumed after a pause), and anything queued sent."""
     worker = {**(worker or ledger.get(name) or {}), "name": name}
     link = link or link_for(name, worker)
-    node = node_of(worker)
+    try:
+        node = node_of(worker)
+    except LinkError as exc:
+        if "not on the tailnet" in str(exc):  # this side is up and the runner is not there: past a threshold, wake it
+            link.missing(str(exc))
+        raise
+    link.found()
     source = AGENT_SOURCE.read_text()
     digest = hashlib.sha256(source.encode()).hexdigest()[:16]
     state = link.read()
@@ -622,9 +676,28 @@ def follow(name, stop=None):
         stop.wait(RETRY)
 
 
-def tick(worker):
-    """The watch's own look, a backstop for a window that was closed: what is queued goes out, what was posted comes in."""
+def tick(worker, now=None):
+    """The watch's own look, a backstop for a window that was closed: what is queued goes out, what was posted comes in, and a
+    runner that stays away is woken. It never holds the watch up: with athena's own node down it tries to bring it up only once
+    in a while, and gives up on the rest until then."""
+    now = time.time() if now is None else now
+    here = status()
+    if not here or here.get("BackendState") != "Running":
+        if _down_mark().exists() or now - _tried.get("up", 0) < UP_RETRY:
+            return
+        _tried["up"] = now
+        try:
+            up()
+        except LinkError:
+            return
     link = link_for(worker["name"], worker)
+    try:
+        node_of({**worker, "name": worker["name"]}, bring_up=False)
+    except LinkError as exc:
+        if "not on the tailnet" in str(exc):
+            link.missing(str(exc), now)
+        return
+    link.found()
     link.flush()
     link.receive()
 

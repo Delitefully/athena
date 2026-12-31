@@ -418,7 +418,11 @@ def look(name, worker, now=None) -> dict:
     seen, pr_url = read_report(repo, branch), None
     if prev.get("link_report") and not seen["report"] and not seen["last_report"]:  # its report came over the link, not as a commit
         data = {**prev, "cloud_tip": tip}
-        if tip != (prev.get("report") or {}).get("head"):  # the branch moved on since: it works again, as after a report commit
+        head = (prev.get("report") or {}).get("head")
+        if not head and prev.get("report"):  # the branch couldn't be read as the report arrived: this is the commit it stands at
+            data["report"] = {**prev["report"], "head": tip}
+            data["last_report"] = {**(prev.get("last_report") or prev["report"]), "head": tip}
+        elif tip != head:  # the branch moved on since: it works again, as after a report commit
             data.update(state="working", report=None, link_report=None, ts=now or time.time())
         with store.locked(f"locks/{name}.hook.lock"):
             store.write_json(target, data)

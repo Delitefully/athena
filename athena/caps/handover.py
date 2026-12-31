@@ -255,6 +255,11 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         if not worker.get("cloud"):
             raise HandoverError(f"{name} is not a cloud worker: it runs here already")
         worker = {**worker, "name": name}
+        link = ctx.cap("cloudlink")
+        if link and link.linked(worker):
+            raise HandoverError(f"{name} is a linked cloud worker: its conversation is in a terminal on its runner, and the session a "
+                                f"handover would bring over is its keeper's, which did none of the work. Its window is that terminal "
+                                f"already; to go on here, retire it and spawn a local worker on {worker.get('branch')}")
         if not worker.get("cloud_session"):
             raise HandoverError(f"{name} has no cloud session on record, so it can't be asked to push")
         repo, branch = Path(worker["repo"]), worker["branch"]
