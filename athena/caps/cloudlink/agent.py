@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""athena's program on a cloud worker's runner. athena copies this one file there over SSH and runs it; the worker's Claude runs
+it too, as `athena report` and `athena msg`. Standard library only, and nothing from the rest of athena: it has to run alone.
+
+It keeps three things in its folder (/var/lib/athena), each change under one lock, as several callers come at once (the link,
+the keeper passing a message on, the worker's own commands):
+
+- the worker's terminal: one tmux session, `athena`, running Claude Code as it runs on a laptop. `ensure` starts it on the task
+  the first time, under a session id of its own, and resumes that id after that, which is every time the VM comes back from a
+  pause with its files but nothing running;
+- messages in: `deliver` pastes one into that terminal. Each has a number. A number already taken is answered as a duplicate
+  and pasted by no one, and a number that came ahead of the one before it waits for it, so the sender may retry freely and the
+  order holds whichever way each arrived. Nothing is pasted unless Claude is at its prompt or working: not into a dialog, and
+  not into the shell left behind when Claude exits; what waits goes in, in order, when the prompt is back;
+- messages out: `report` and `msg` append to outbox.jsonl, numbered; `outbox --after N` gives what came after N, so the reader
+  keeps its own place and nothing is read twice or missed across a dropped connection. When nobody has read for a while the
+  link is down, and a report then also goes the old way, as a commit on the worker's branch.
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+
+HOME = os.environ.get("ATHENA_AGENT_DIR", "/var/lib/athena")
+SESSION = "athena"
+READER_QUIET = 150  # seconds without a read of the outbox after which the link counts as down: the watch alone reads once a minute
+READY = ("auto mode on", "? for shortcuts", "bypass permissions on", "accept edits on", "plan mode on", "manual mode on")
+FIRST_RUN = ("Choose the text style", "Press Enter to continue")  # a new VM's Claude shows these once, before any prompt
+STATUSES = ("DONE", "DONE_WITH_CONCERNS", "IN_PROGRESS", "NEEDS_CONTEXT", "BLOCKED")
+PASSING = ("DONE", "DONE_WITH_CONCERNS")
+CLAUDE = "claude --permission-mode auto"
+
+
+def _run(argv, input=None):
+    """(exit code, what it printed) of a command; a missing one is exit 127."""
+    if argv and argv[0] == "tmux":  # UTF-8 whatever the locale says: without it the screen is drawn in underscores
+        argv = ["tmux", "-u", *argv[1:]]
+    try:
+        done = subprocess.run(argv, input=input, capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return 127, f"{argv[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, f"{argv[0]}: timed out"
+    return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+class Agent:
+    def __init__(self, home=HOME, run=_run, sleep=time.sleep):
+        self.home, self.run, self.sleep = home, run, sleep
+        os.makedirs(home, exist_ok=True)
+
+    def _path(self, name):
+        return os.path.join(self.home, name)
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with open(self._path("lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def _read(self, name, default):
+        try:
+            with open(self._path(name)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return default
+
+    def _write(self, name, data):
+        tmp = self._path(name + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._path(name))
+
+    # Messages out: the worker to HQ
+
+    def _entries(self):
+        try:
+            with open(self._path("outbox.jsonl")) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return []
+        entries = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:  # a line torn by a pause mid-write: it was never acknowledged, so it is not there
+                continue
+            if isinstance(entry, dict) and isinstance(entry.get("seq"), int):
+                entries.append(entry)
+        return entries
+
+    def post(self, kind, body) -> dict:
+        """One more numbered entry in the outbox."""
+        with self._locked():
+            entries = self._entries()
+            entry = {"seq": (entries[-1]["seq"] if entries else 0) + 1, "kind": kind, **body, "ts": time.time()}
+            with open(self._path("outbox.jsonl"), "a+") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell():  # after a torn last line, start a line of its own
+                    f.seek(f.tell() - 1)
+                    if f.read(1) != "\n":
+                        f.write("\n")
+                f.write(json.dumps(entry) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            return entry
+
+    def outbox(self, after=0) -> list:
+        return [entry for entry in self._entries() if entry["seq"] > after]
+
+    def touch_reader(self):
+        """HQ's side just read the outbox: the link is up."""
+        with open(self._path("reader"), "w") as f:
+            f.write(str(time.time()))
+
+    def reader_recent(self) -> bool:
+        try:
+            return time.time() - os.path.getmtime(self._path("reader")) < READER_QUIET
+        except OSError:
+            return False
+
+    def commit_report(self, report) -> str:
+        """The report as the last commit on the worker's branch, the way a cloud worker without the link files it."""
+        state = self._read("terminal.json", {})
+        cwd, branch = state.get("cwd") or _repo_dir(), state.get("branch")
+        if not branch:
+            return "the link to HQ is down and this runner was not told its branch, so the report waits in the outbox"
+        code, said = self.run(["git", "-C", cwd, "commit", "--allow-empty", "-m", f"athena report: {report['status']}", "-m",
+                               "ATHENA-REPORT " + json.dumps(report)])
+        if code == 0:
+            code, said = self.run(["git", "-C", cwd, "push", "origin", f"HEAD:{branch}"])
+        if code != 0:
+            return f"the link to HQ is down and the report commit could not be pushed ({said.strip()[-160:]}): it waits in the outbox"
+        return f"the link to HQ is down, so the report also went as a commit on {branch}"
+
+    # The worker's terminal
+
+    def _tmux(self, *argv, input=None):
+        return self.run(["tmux", *argv], input)
+
+    def has_terminal(self) -> bool:
+        return self._tmux("has-session", "-t", SESSION)[0] == 0
+
+    def screen(self) -> str:
+        return self._tmux("capture-pane", "-p", "-t", SESSION)[1]
+
+    def at_prompt(self) -> bool:
+        """Whether a paste now lands in Claude's input: Claude is what runs in the terminal (not the shell left when it exits),
+        and the foot of its screen is its own status line, which a dialog replaces. Text higher up, such as a file on screen,
+        is not looked at."""
+        if not self.has_terminal():
+            return False
+        if self._tmux("display-message", "-p", "-t", SESSION, "#{pane_current_command}")[1].strip() != "claude":
+            return False
+        foot = "\n".join([line for line in self.screen().splitlines() if line.strip()][-4:])
+        return any(mark in foot for mark in READY)
+
+    def _paste(self, text):
+        self._tmux("load-buffer", "-b", "athena", "-", input=text)
+        self._tmux("paste-buffer", "-p", "-d", "-b", "athena", "-t", SESSION)
+        self.sleep(0.3)  # the paste lands before the key that submits it
+        self._tmux("send-keys", "-t", SESSION, "Enter")
+
+    def _inbox(self):
+        state = self._read("inbox.json", {})
+        return {"cursor": int(state.get("cursor") or 0), "ahead": dict(state.get("ahead") or {}), "waiting": list(state.get("waiting") or [])}
+
+    def _settle(self, state) -> int:
+        """What waits, pasted in order, if Claude is at its prompt now. How many went in."""
+        if not state["waiting"] or not self.at_prompt():
+            return 0
+        waiting = sorted(state["waiting"], key=lambda item: item["seq"])
+        for at, item in enumerate(waiting):
+            self._paste(item["text"])
+            state["waiting"] = waiting[at + 1:]
+            self._write("inbox.json", state)  # each one recorded as it goes: a pause mid-way repeats none
+            if state["waiting"]:
+                self.sleep(0.5)
+        return len(waiting)
+
+    def settle(self) -> int:
+        with self._locked():
+            return self._settle(self._inbox())
+
+    def deliver(self, seq, text) -> dict:
+        """A message from HQ for the terminal, taken once. `pasted` says whether it is in the terminal already; when it is not,
+        it is kept here and goes in when its turn comes and the prompt is there."""
+        with self._locked():
+            state = self._inbox()
+            if seq <= state["cursor"] or str(seq) in state["ahead"]:
+                return {"ack": seq, "dup": True, "pasted": False}
+            if seq > state["cursor"] + 1:  # the one before it is still on its way: this one waits for it
+                state["ahead"][str(seq)] = text
+                self._write("inbox.json", state)
+                return {"ack": seq, "dup": False, "pasted": False, "after": state["cursor"] + 1}
+            state["waiting"].append({"seq": seq, "text": text})
+            state["cursor"] = seq
+            while str(state["cursor"] + 1) in state["ahead"]:
+                state["cursor"] += 1
+                state["waiting"].append({"seq": state["cursor"], "text": state["ahead"].pop(str(state["cursor"]))})
+            self._write("inbox.json", state)
+            self._settle(state)
+            return {"ack": seq, "dup": False, "pasted": not any(item["seq"] == seq for item in state["waiting"])}
+
+    def _wait_ready(self, tries=80) -> bool:
+        """Until a Claude that was just started is at its prompt, stepping through what a new VM shows first (the theme, the
+        security notes) and answering the folder trust prompt. Only ever for a terminal this call started."""
+        for _ in range(tries):
+            seen = self.screen()
+            if "rust this folder" in seen:
+                self._tmux("send-keys", "-t", SESSION, "Down")
+                self._tmux("send-keys", "-t", SESSION, "Enter")
+            elif any(mark in seen for mark in FIRST_RUN):
+                self._tmux("send-keys", "-t", SESSION, "Enter")
+            elif self.at_prompt():
+                return True
+            self.sleep(0.5)
+        return False
+
+    def ensure(self, cwd=None, task_file=None, label=None, branch=None) -> dict:
+        """The terminal, running. Started on the task the first time, resumed after that; what waited is pasted in. A terminal
+        that is already there is not touched: no key is pressed in it."""
+        with self._locked():
+            state = self._read("terminal.json", {})
+            if self.has_terminal():
+                if branch and state.get("branch") != branch:
+                    self._write("terminal.json", {**state, "branch": branch})
+                went = self._settle(self._inbox())
+                return {"terminal": "running", "ready": self.at_prompt(), "pasted": went}
+            cwd = cwd or state.get("cwd") or _repo_dir()
+            task_file = task_file or state.get("task_file")
+            resume = state.get("claude_session") if state.get("started") else None
+            session = resume or str(uuid.uuid4())
+            if resume:  # its own conversation by id: the keeper's is in the same folder, and newer
+                line = f"{CLAUDE} --resume {session} || {CLAUDE}"
+            elif task_file:
+                line = f'{CLAUDE} --session-id {session} "$(cat {shlex.quote(task_file)})"'
+            else:
+                line = f"{CLAUDE} --session-id {session}"
+            with open(self._path("start.sh"), "w") as f:
+                f.write(f"#!/bin/bash\n# written by athena's agent: the worker's Claude, as it runs on a laptop, with the session's own\n"
+                        f"# environment (its proxy, certificates and git settings), which `athena-join` saved\n"
+                        f"[ -r {self._path('session-env')} ] && . {self._path('session-env')}\n"
+                        f"cd {shlex.quote(cwd)}\nexport TERM=xterm-256color LANG=${{LANG:-C.UTF-8}}\n{line}\nexec bash -l\n")
+            os.chmod(self._path("start.sh"), 0o755)
+            self._tmux("new-session", "-d", "-s", SESSION, "-x", "200", "-y", "50", "-c", cwd, self._path("start.sh"))
+            label = label or state.get("label")
+            for option, value in (("status", "on"), ("status-left-length", "60"), ("status-right-length", "60"),
+                                  ("status-left", f" \u2601 {label or 'cloud worker'} "),
+                                  ("status-right", " ctrl-b d: back to athena "), ("mouse", "on"), ("history-limit", "50000")):
+                self._tmux("set-option", "-t", SESSION, option, value)
+            self._write("terminal.json", {"started": time.time(), "cwd": cwd, "task_file": task_file, "label": label,
+                                          "branch": branch or state.get("branch"), "claude_session": session})
+            ready = self._wait_ready()
+            return {"terminal": "resumed" if resume else "started", "ready": ready, "pasted": self._settle(self._inbox())}
+
+    def release(self):
+        """athena lets the keeper go: its `athena-hold` sees this file and ends."""
+        with open(self._path("release"), "w") as f:
+            f.write(str(time.time()))
+
+    def status(self) -> dict:
+        inbox = self._inbox()
+        entries = self._entries()
+        return {"terminal": self.has_terminal(), "in_cursor": inbox["cursor"], "waiting": len(inbox["waiting"]) + len(inbox["ahead"]),
+                "out_last": entries[-1]["seq"] if entries else 0, "released": os.path.exists(self._path("release")),
+                "now": time.time()}
+
+
+def _repo_dir() -> str:
+    """Where the session cloned the repository: the one folder under /home/user that is a git checkout."""
+    root = "/home/user"
+    try:
+        for entry in sorted(os.listdir(root)):
+            if os.path.isdir(os.path.join(root, entry, ".git")):
+                return os.path.join(root, entry)
+    except OSError:
+        pass
+    return os.getcwd()
+
+
+def _report(agent, args) -> int:
+    """`athena report`, as on a laptop: the same flags, held to the same first rule, and on its way to HQ at once."""
+    if args.status not in STATUSES:
+        print(f"not filed: --status is one of {', '.join(STATUSES)}")
+        return 1
+    if args.status in PASSING and not (args.verify or "").rstrip().endswith("-> pass"):
+        print(f"not filed: a {args.status} needs --verify \"<command> -> pass\"")
+        return 1
+    report = {"status": args.status, "verify": args.verify or "", "decisions": args.decision or [], "concerns": args.concern or [],
+              "summary": args.summary or ""}
+    entry = agent.post("report", {"report": report})
+    how = "on its way to HQ" if agent.reader_recent() else agent.commit_report(report)
+    print(f"report filed: {args.status} (#{entry['seq']}; {how}), verify {report['verify'] or 'none'}. "
+          "End your turn with a short plain summary.")
+    return 0
+
+
+def main(argv=None, agent=None) -> int:
+    parser = argparse.ArgumentParser(prog="athena", description="athena on a cloud worker's runner")
+    sub = parser.add_subparsers(dest="verb", required=True)
+    p = sub.add_parser("report", help="file your report with HQ")
+    p.add_argument("--status", required=True)
+    p.add_argument("--verify")
+    p.add_argument("--decision", action="append")
+    p.add_argument("--concern", action="append")
+    p.add_argument("--summary")
+    p = sub.add_parser("msg", help="a message to HQ, now")
+    p.add_argument("text", nargs="+")
+    p = sub.add_parser("probe", help="an entry HQ's side reads and tells no one: for timing the link")
+    p.add_argument("text", nargs="+")
+    p = sub.add_parser("outbox")
+    p.add_argument("--after", type=int, default=0)
+    p.add_argument("--follow", action="store_true")
+    sub.add_parser("deliver")
+    p = sub.add_parser("relay", help="pass on a message that came through the session, its text on standard input")
+    p.add_argument("seq", type=int)
+    p = sub.add_parser("ensure")
+    p.add_argument("--cwd")
+    p.add_argument("--task-file")
+    p.add_argument("--label")
+    p.add_argument("--branch")
+    sub.add_parser("release")
+    sub.add_parser("status")
+    args = parser.parse_args(argv)
+    agent = agent or Agent()
+    if args.verb == "report":
+        return _report(agent, args)
+    if args.verb in ("msg", "probe"):
+        entry = agent.post(args.verb, {"text": " ".join(args.text)})
+        print(f"sent to HQ (#{entry['seq']})" if args.verb == "msg" else f"#{entry['seq']}")
+    elif args.verb == "outbox":
+        after, tended = args.after, None
+        while True:
+            if tended is None or time.monotonic() - tended >= 2:  # this reader is also what comes by: it marks the link up and pastes what waited
+                agent.touch_reader()
+                agent.settle()
+                tended = time.monotonic()
+            for entry in agent.outbox(after):
+                print(json.dumps(entry), flush=True)
+                after = entry["seq"]
+            if not args.follow:
+                break
+            time.sleep(0.1)
+    elif args.verb == "deliver":
+        message = json.load(sys.stdin)
+        print(json.dumps(agent.deliver(int(message["seq"]), str(message["text"]))))
+    elif args.verb == "relay":
+        out = agent.deliver(args.seq, sys.stdin.read().strip("\n"))
+        print("already there: nothing pasted" if out["dup"] else "passed on" if out["pasted"] else "kept until its turn at the prompt")
+    elif args.verb == "ensure":
+        print(json.dumps(agent.ensure(args.cwd, args.task_file, args.label, args.branch)))
+    elif args.verb == "release":
+        agent.release()
+        print("released")
+    elif args.verb == "status":
+        print(json.dumps(agent.status()))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:  # the reader hung up: a follow ends with its connection
+        sys.exit(0)

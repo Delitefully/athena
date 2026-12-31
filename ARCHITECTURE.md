@@ -441,6 +441,13 @@ side branch `athena-work/<name>`), `_cloudevents.py` (reads a session's events t
 `_cloudlive.py` (draws them in the window). `athena handover` (`athena/caps/handover.py`) turns a cloud worker into a local one with
 spawn's own steps, one ledger entry throughout ([docs/commands.md](docs/commands.md#athena-handover-worker)).
 
+A **linked** cloud worker (`link: tailnet` in its record, `athena/caps/cloudlink`) is one launched into the environment named
+by `rex.cloud_link_environment`. Its session's own Claude only keeps the VM awake and joins it to the owner's tailnet; the
+worker is a second Claude Code in tmux there. The capability's `agent.py` is the one file that runs on the runner (athena
+copies it over SSH); the rest runs here: athena's own Tailscale in userspace mode, the SSH command, a numbered and
+acknowledged queue each way with its record in `run/cloudlink-<name>.json`, and the window's attach, fall back and reconnect
+([docs/commands.md](docs/commands.md#a-linked-cloud-worker-athena-cloud-link)).
+
 ## Doctor and services
 
 Files: `athena/caps/doctor.py`, `athena/caps/services.py`.

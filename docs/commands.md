@@ -59,12 +59,14 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   at once and says so. One that keeps running after letting go of its terminal is killed 10 s later, with anything it
   started; the launch stands if it had printed its session link. Nothing stays on this Mac but its Rex window (below): no
   worktree, no branch, no settings file.
-- **Environment.** `--environment <id>` runs the session on that Claude Code cloud environment: spawn passes it to
-  `claude --cloud "<task>" --permission-mode auto --environment <id>` as written. Only self-hosted environment ids
-  (`ccpool_…`) work: Claude Code (2.1.x) refuses any other id, including the id of a claude.ai environment, before it makes a session, and that fails the
-  launch. Without the flag, no `--environment` is passed and the session runs on the account's default environment. Spawn
-  itself refuses the flag without `--cloud`, and an id that is empty, starts with `-` or has anything but letters, digits,
-  `_` and `-`, before it makes anything.
+- **Environment.** `--environment <id>` runs the session on that Claude Code cloud environment. A self-hosted id
+  (`ccpool_…`) is passed to `claude --cloud "<task>" --permission-mode auto --environment <id>` as written. Claude Code (2.1.x)
+  refuses an Anthropic-hosted id (`env_…`) on that flag, so for one of those spawn writes `remote.defaultEnvironmentId` into the
+  throwaway launch folder's `.claude/settings.local.json`, which is what the CLI reads for a launch, and passes no flag; the
+  folder is removed with the launch. Without the flag the session runs on the account's default environment. Spawn itself
+  refuses the flag without `--cloud`, and an id that is empty, starts with `-` or has anything but letters, digits, `_` and
+  `-`, before it makes anything. The environment named by `rex.cloud_link_environment` makes a
+  [linked cloud worker](#a-linked-cloud-worker-athena-cloud-link).
 - **Task.** The session's first message is the brief's text (its file is on this Mac, out of the session's reach), the goal
   in words, and how to work from there: keep every work item in its work folder (below), commit and push to `<branch>` only, open the draft PR with `gh api` (the cloud's
   GitHub proxy refuses `gh pr`, which uses GraphQL), and report as below.
@@ -180,6 +182,77 @@ athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] 
 A failure before step 6 is through removes what was made here and leaves the worker the cloud worker it was; `athena send <w>
 "carry on"` puts it back to work. `athena retire` treats a handed-over worker as any local one, so it asks about the work files in
 `.athena/`, which git ignores, before it lets the worktree go; `--force` copies them to the trash first.
+
+## A linked cloud worker, `athena cloud-link`
+
+A cloud session has no terminal: its Claude runs headless, so there is no screen to attach to
+([docs/research/cloud-stream.md](research/cloud-stream.md)). A **linked** cloud worker has one all the same. It is a second,
+interactive Claude Code in tmux on the same VM, started by athena, and the session's own Claude only keeps the VM awake (the
+*keeper*). The VM joins your Tailscale tailnet, and so does athena, each on its own outbound connection: nothing listens on this
+Mac.
+
+```
+athena spawn --cloud --environment <the link environment> --repo <path> --branch <branch> --name <name> --brief <file> --goal "<condition>"
+```
+
+A worker is linked when its `--environment` is the one in `rex.cloud_link_environment`. What changes from a cloud worker
+without the link:
+
+- **Its Rex window is its terminal.** `athena cloud-pane <name>` runs `ssh -tt root@<runner> tmux -u attach`: Claude Code's
+  own screen, typed into as on a laptop (Esc, shift+tab, slash commands, permission prompts). tmux's status line names the
+  worker. **ctrl-b d** detaches to the status view described above, where any key goes back in, **Enter** opens the session in
+  the browser and **q** quits.
+- **When the stream stops, the window says so.** It shows `stream stopped (ssh exit N): reconnecting every 3s` over the status
+  view, and attaches again as soon as the runner answers. tmux repaints the screen as it is then, so nothing is shown twice.
+- **`athena send <w> "<text>"` is pasted into that terminal at once**, over the same SSH connection (kept open and shared). Each
+  message has a number and is acknowledged. With the link down it stays queued, goes the session's way meanwhile (`claude -p
+  --cloud`, where the keeper passes it on with `athena relay <n>`), and is sent again when the link is back; the runner pastes
+  a number once, however it arrived. `athena keys` and `athena screen` are still refused.
+- **The worker reports with `athena report`, and asks with `athena msg "<text>"`, on the runner.** Both append to a numbered
+  outbox there. The worker's window reads it over an open SSH channel and tells HQ's inbox as each entry arrives; it keeps the
+  number of the last entry it took, so a dropped connection loses nothing and repeats nothing. With the window closed, the
+  watch reads the outbox once a minute instead. A report that came this way is recorded like a local one, with the branch's
+  head and its open PR looked up when it arrives.
+- **`athena status <w>` and the pane name the path in use**: `link: tailnet, up since 12:01:07; nothing queued`, or `link:
+  tailnet, down since … (why); 2 queued; messages go by `claude -p --cloud` and reports by the branch meanwhile`.
+- **Idle, sleep and wake.** Anthropic pauses a VM about five minutes after its session goes idle, and everything running in it
+  stops; its files stay. The keeper holds a command open (`athena-hold`) so that doesn't happen under a working worker. When a
+  VM does pause, the next message wakes it: the keeper joins the tailnet again as a new node, the window finds the newest
+  node of that name, and the agent starts the worker's Claude with `--continue`, so its conversation goes on.
+- **Retire.** `athena retire <w>` also lets the keeper go and logs the runner out of the tailnet, so its node is gone at once
+  rather than when an ephemeral node times out.
+
+`athena cloud-link status [<w>]` prints athena's own Tailscale state and each linked worker's link; `athena cloud-link up` and
+`down` start and stop athena's node; `athena cloud-link ensure <w>` brings a worker's terminal up without opening its window;
+`athena cloud-link measure <w> [--count N]` types N keys into the live terminal from this Mac and times each until the runner
+has painted it back, and times messages both ways (median and p95).
+
+**What it needs, once.**
+
+1. In the tailnet's access rules: the tags `tag:athena-cloud` (a runner) and `tag:athena-hq` (athena here); a grant from
+   `tag:athena-hq` to `tag:athena-cloud` on `tcp:22`; an SSH rule accepting `root` on `tag:athena-cloud` from `tag:athena-hq`
+   (and from your own user, if you want to SSH in from your other devices); and **no rule whose source covers the runners**.
+   The default policy's allow-all has `"src": ["*"]`, which does cover them: make it `"src": ["autogroup:member"]`, which is
+   your own devices. A `tests` block that denies `tag:athena-cloud` everything keeps it that way on every save.
+2. Two OAuth clients scoped to auth keys, one per tag. The `tag:athena-hq` one's secret goes in
+   `~/.config/athena/tailscale-hq.secret`, mode 0600 (`rex.cloud_link_secret` names another place).
+3. A Claude Code cloud environment at claude.ai/code: network access **Limited** with `tailscale.com`, `*.tailscale.com` and
+   `*.tailscale.io` allowed; the setup script in `athena/caps/cloudlink/setup.sh`, which only installs Tailscale; and one
+   **network secret** for `api.tailscale.com`, path `/api/v2/oauth/token`, header `Authorization`, prefix `Basic`, value the
+   base64 of `<client id>:<client secret>` of the `tag:athena-cloud` client. Its id (`env_…`) goes in
+   `rex.cloud_link_environment`. Environments can only be edited there, not from the CLI.
+4. `tailscale` and `tailscaled` on this Mac's PATH. athena runs its own in userspace mode under its state directory: no root,
+   no system VPN, and your own Tailscale, if you run one, is not touched.
+
+**Where the key is.** The `tag:athena-cloud` credential is never in the VM: Anthropic's proxy adds it to the one token request
+after that request has left. What the VM does hold, briefly, is a token good for an hour that can only make keys for that tag,
+and a join key that works once and expires in two minutes; what either can do is add a node that reaches nothing. Any process
+in the VM can ask for another, the worker's Claude included: the secret hides the value, not the use, which is why the tag has
+no access.
+
+**What it is not.** The session at claude.ai/code, its events and `claude -p --cloud` show and reach the keeper, not the
+worker; the worker's transcript is a file on the VM. Running a second Claude on the session's sign-in is documented nowhere
+and can stop working without notice. The keeper costs one short model call about every nine minutes while it holds.
 
 ## `athena spawn --start <ref>`
 

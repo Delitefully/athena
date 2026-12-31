@@ -68,6 +68,7 @@ def row(worker, hook, alive, stat=None, seen=None) -> dict:
                     "its goal may not have arrived: resume --resend" if worker.get("goal_unconfirmed") else None)),
             "athena_review": worker.get("review"), "ultracode": bool(worker.get("ultracode")), "agent": agents.agent_of(worker),
             "cloud": bool(worker.get("cloud")), "session_url": worker.get("session_url"), "environment": worker.get("environment"),
+            "link": worker.get("link"),
             "background": background, "urgency": URGENCY.get(state, 3)}
 
 
@@ -161,6 +162,9 @@ def _detail(r) -> list:
              if r.get("cloud") else
              f"  session {(r.get('session') or {}).get('id') or '-'}  path {r.get('path')}")
     lines = [_line(r), where]
+    link = caps.get("cloudlink") if r.get("link") else None
+    if link:
+        lines.append(f"  link: {link.words_for(r['name'], r)}")
     if r.get("summary"):
         lines.append(f"  last words: {r['summary']}")
     for key in ("status", "pr", "head", "verify"):

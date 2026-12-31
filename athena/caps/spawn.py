@@ -476,10 +476,15 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     _cloudwork.check_private(repo, allow_public_workdir)
     brief_text = with_preferences(Path(os.path.expanduser(str(brief_path))).read_text()) if brief_path else ""
     base = gitops.default_branch(repo)
-    text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr)
+    link = caps.get("cloudlink")
+    linked = bool(link and environment and environment == link.link_environment())
+    text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr, linked=linked)
     record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title, "model": None, "effort": None,
               "backend": None, "label": label_for(name, title, linear, branch), "cloud": True}
     record.update({key: value for key, value in (("goal", goal), ("first_prompt", prompt)) if value})  # a handover gives it again
+    if linked:  # the session's own Claude only keeps the VM awake; the task is the first message of the Claude in its terminal
+        record["link"] = "tailnet"
+        task, text = text, link.keeper_text(name)
     if no_pr:
         record["no_pr"] = True
     if allow_public_workdir:
@@ -499,6 +504,9 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
         old = store.path("workers", f"{name}.json")
         if old.exists():
             os.replace(old, old.with_name(f"{name}.json.prev"))
+        if linked:
+            link.forget(name)  # a name used before: nothing of the earlier worker's link is the new one's
+            store.write_text(link.task_file(name), task)
         made = cloud.launch(repo, branch, text, environment=environment)
     except (cloud.CloudError, gitops.GitError, OSError) as exc:
         ledger.append("failed", name, reason=str(exc), cleaned=True)
@@ -671,8 +679,10 @@ def _configure(p):
     p.add_argument("--cloud", action="store_true",
                    help="run it as a Claude Code cloud session on the branch, pushed first, instead of a local worktree and window")
     p.add_argument("--environment", metavar="ID",
-                   help="with --cloud: the Claude Code cloud environment its session runs on, passed to `claude --cloud "
-                        "--environment` as written; only self-hosted ccpool_... ids work")
+                   help="with --cloud: the Claude Code cloud environment its session runs on. A self-hosted id (ccpool_...) is "
+                        "passed to `claude --cloud --environment`; an Anthropic-hosted one (env_...) is set as the launch folder's "
+                        "default. The one named by rex.cloud_link_environment makes a linked worker: its live terminal in its "
+                        "window, over the tailnet")
     p.add_argument("--allow-public-workdir", action="store_true",
                    help="with --cloud on a public repository: launch although the worker's .athena/ notes will be public there")
     p.add_argument("--slack-thread", metavar="CHANNEL:TS",

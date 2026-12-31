@@ -55,12 +55,17 @@ def broadcast(backend, text) -> dict:
     return out
 
 
+def all_sent(outcomes) -> bool:
+    """Whether every worker got it: "sent", or "sent" with how (a linked cloud worker's message can go more than one way)."""
+    return all(str(outcome) == "sent" or str(outcome).startswith("sent ") for outcome in outcomes.values())
+
+
 def _run(args):
     if args.all:
         outcomes = broadcast(caps.CTX.backend, args.text or args.name)
         for name, outcome in sorted(outcomes.items()):
             print(f"{name:<16} {outcome}")
-        return 0 if all(o == "sent" for o in outcomes.values()) else 3
+        return 0 if all_sent(outcomes) else 3
     if args.text is None:
         raise UserError("athena send <worker> <text>, or send --all <text>")
     record = record_of(args.name)

@@ -1,0 +1,175 @@
+"""A linked cloud worker (`athena spawn --cloud --environment <the link environment>`): how its launch, its messages, its status
+and its retire differ from a cloud worker without the tailnet link. Claude and the runner are stood in for."""
+import json
+from unittest import mock
+
+from test_cloud import BRANCH, GOAL, NAME, URL, Cloud
+
+from athena.caps import cloud, cloudlink, retire, status
+from athena.kernel import caps, gitops, ledger, store
+
+HOSTED = "env_01AbCdEf"
+
+
+class Linked(Cloud):
+    def setUp(self):
+        super().setUp()
+        fake = self.stubs / "fake-claude"
+        fake.write_text(fake.read_text().replace(
+            'for a in "$@"', '[ -f .claude/settings.local.json ] && echo "settings $(cat .claude/settings.local.json)" >> "$CLOUD_LOG"\n'
+                             'for a in "$@"', 1))
+        self.write_config(rex={"cloud_link_environment": HOSTED})
+
+    def first_message(self) -> str:
+        said = self.said()
+        return said.split("arg --cloud\narg ", 1)[1].split("\narg --permission-mode", 1)[0]
+
+
+class Environment(Linked):
+    def test_an_anthropic_hosted_environment_is_picked_by_the_launch_folders_settings(self):
+        """`claude --cloud --environment` takes only self-hosted ids; a hosted one is the folder's remote.defaultEnvironmentId."""
+        self.write_config(rex={"cloud_link_environment": None})
+        out = self.launch(environment=HOSTED)
+        self.assertIn('settings {"remote": {"defaultEnvironmentId": "%s"}}' % HOSTED, self.said())
+        self.assertNotIn("arg --environment", self.said())
+        self.assertEqual(out["environment"], HOSTED)
+        self.assertNotIn("link", ledger.get(NAME))
+
+    def test_a_self_hosted_environment_still_goes_by_flag(self):
+        self.launch(environment="ccpool_01AbCdEf")
+        self.assertIn("arg --environment\narg ccpool_01AbCdEf", self.said())
+        self.assertNotIn("settings ", self.said())
+
+    def test_the_folder_the_settings_were_written_in_does_not_outlive_the_launch(self):
+        self.launch(environment=HOSTED)
+        self.assertEqual(gitops.git(self.repo_path, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertEqual(gitops.git(self.repo_path, "status", "--porcelain"), "", "and nothing was written in the repository itself")
+
+
+class Launch(Linked):
+    def test_the_session_is_only_the_keeper_and_the_task_waits_for_the_terminal(self):
+        out = self.launch(environment=HOSTED)
+        self.assertEqual((out["link"], ledger.get(NAME)["link"]), ("tailnet", "tailnet"))
+        first = self.first_message()
+        for words in ("athena-join", "athena-hold", "tag:athena-cloud", "athena relay"):
+            self.assertIn(words, first)
+        self.assertNotIn("Fix the thing", first, "the brief is the worker's, not the keeper's")
+        task = cloudlink.task_file(NAME).read_text()
+        for words in ("Fix the thing", GOAL, f"git push origin HEAD:{BRANCH}", "athena report --status", "athena msg"):
+            self.assertIn(words, task)
+        self.assertNotIn("athena can't run here", task)
+
+    def test_a_name_used_before_starts_with_a_clean_link(self):
+        self.launch(environment=HOSTED)
+        with cloudlink.link_for(NAME)._state() as state:
+            state.update(in_cursor=9, out_seq=4, task_sent=1.0, queue=[{"seq": 4, "text": "old", "ts": 1.0}])
+        with mock.patch.object(cloudlink, "leave", return_value="left the tailnet"), \
+                mock.patch.object(cloudlink, "run_on", return_value=(255, "no runner")):
+            retire.retire(caps.CTX, NAME)
+        self.assertFalse(cloudlink.task_file(NAME).exists())
+        self.launch(environment=HOSTED)
+        fresh = cloudlink.link_for(NAME).read()
+        self.assertEqual((fresh["in_cursor"], fresh["out_seq"], fresh["queue"], fresh.get("task_sent")), (0, 0, [], None))
+        self.assertTrue(cloudlink.task_file(NAME).exists())
+
+    def test_another_environment_makes_an_ordinary_cloud_worker(self):
+        self.launch(environment="env_01Other")
+        self.assertNotIn("link", ledger.get(NAME))
+        self.assertIn("Fix the thing", self.first_message())
+
+
+class Messages(Linked):
+    def setUp(self):
+        super().setUp()
+        self.launch(environment=HOSTED)
+        self.log.write_text("")
+        self.worker = {**ledger.get(NAME), "name": NAME}
+
+    def runner(self, code=0):
+        def run_on(worker, command, input=None, timeout=None, node=None):
+            if code:
+                return code, "ssh: connection timed out"
+            return 0, json.dumps({"ack": json.loads(input)["seq"], "dup": False, "pasted": True}) if "deliver" in command else ""
+        return mock.patch.object(cloudlink, "run_on", run_on)
+
+    def test_send_goes_into_the_terminal_over_the_link(self):
+        with self.runner():
+            said = cloud.send(self.worker, "rebase on main, please")
+        self.assertEqual(said, "sent")
+        self.assertEqual(self.said(), "", "nothing went through `claude -p --cloud`")
+
+    def test_a_broadcast_counts_a_linked_worker_as_sent(self):
+        """Seen in review: `send --all` took only the bare word "sent" for success."""
+        from athena.caps import send
+        with self.runner():
+            outcomes = send.broadcast(caps.CTX.backend, "a new rule")
+        self.assertTrue(send.all_sent(outcomes), outcomes)
+        with self.runner(code=255):
+            outcomes = send.broadcast(caps.CTX.backend, "another")
+        self.assertTrue(send.all_sent(outcomes), "it went the session's way: that is sent too")
+        self.assertIn("claude -p --cloud", outcomes[NAME])
+
+    def test_with_the_link_down_it_goes_the_old_way_and_stays_queued(self):
+        with self.runner(code=255):
+            said = cloud.send(self.worker, "rebase on main, please")
+        self.assertIn("queued", said)
+        self.assertTrue(said.startswith("sent"))
+        self.assertIn("arg -p\narg athena send #1", self.said())
+        self.assertIn("rebase on main, please", self.said())
+        self.assertEqual(len(cloudlink.link_for(NAME).pending()), 1)
+
+    def test_status_says_which_way_messages_go(self):
+        with self.runner(code=255):
+            cloud.send(self.worker, "x")
+        row = status.collect([NAME])[0]
+        text = "\n".join(status._detail(row))
+        self.assertIn("link: tailnet, down", text)
+        self.assertIn("claude -p --cloud", text)
+
+    def test_the_pane_shows_the_link(self):
+        with self.runner():
+            cloud.send(self.worker, "x")
+        self.assertIn("link     tailnet, up", cloud.pane_text(NAME))
+
+    REPORT = {"status": "DONE", "verify": "make check -> pass", "decisions": [], "concerns": []}
+
+    def test_a_report_over_the_link_stands_at_the_commit_it_was_filed_on(self):
+        with mock.patch.object(cloud, "_open_pr", return_value=URL):
+            cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it")
+            seen = cloud.look(NAME, self.worker)
+        self.assertEqual((seen["state"], seen["report"]["status"], seen["report"]["pr"]), ("done", "DONE", URL))
+        self.assertEqual(seen["report"]["head"], gitops.git(self.origin, "rev-parse", f"refs/heads/{BRANCH}"))
+
+    def test_a_push_after_it_means_the_worker_works_again(self):
+        """As for a report commit: a DONE at a head the branch has left is not a DONE."""
+        with mock.patch.object(cloud, "_open_pr", return_value=URL):
+            cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it")
+            cloud.look(NAME, self.worker)
+            self.push_commits(["-m", "more work"])
+            seen = cloud.look(NAME, self.worker)
+        self.assertEqual((seen["state"], seen["report"]), ("working", None))
+        self.assertEqual(seen["last_report"]["status"], "DONE")
+
+    def test_a_done_over_the_link_is_held_to_the_gates_rules(self):
+        with mock.patch.object(cloud, "_open_pr", return_value=None):
+            cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it")
+        seen = store.read_dict(store.path("workers", f"{NAME}.json"))
+        self.assertEqual((seen["state"], seen["report"]), ("idle-unreported", None))
+        self.assertIn("needs an open PR", seen["summary"])
+
+
+class Retire(Linked):
+    def test_retire_lets_the_keeper_go_and_takes_the_runner_off_the_tailnet(self):
+        self.launch(environment=HOSTED)
+        asked = []
+
+        def run_on(worker, command, input=None, timeout=None, node=None):
+            asked.append((command, input))
+            return 0, json.dumps({"ack": json.loads(input)["seq"], "dup": False, "pasted": True})
+        with mock.patch.object(cloudlink, "leave", return_value="left the tailnet") as leave, mock.patch.object(cloudlink, "run_on", run_on):
+            out = retire.retire(caps.CTX, NAME)
+        self.assertIn("retired you", asked[0][1], "the stop goes into the worker's own terminal, over the link")
+        self.assertEqual(leave.call_count, 1)
+        self.assertEqual(out["link"], "left the tailnet")
+        self.assertEqual(ledger.get(NAME)["state"], "retired")
+        self.assertFalse(cloudlink.link_for(NAME).path.exists(), "its link's record goes with it")

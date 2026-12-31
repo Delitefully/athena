@@ -302,7 +302,7 @@ class Launch(Cloud):
         out = self.cli("spawn", "--help")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("--environment", out.stdout)
-        self.assertIn("onlyself-hostedccpool_...idswork", "".join(out.stdout.split()), "however argparse wraps it")
+        self.assertIn("Aself-hostedid(ccpool_...)ispassedto`claude--cloud--environment`;anAnthropic-hostedone(env_...)issetasthelaunchfolder'sdefault", "".join(out.stdout.split()), "however argparse wraps it")
 
     def test_the_cli_names_the_environment_it_runs_on(self):
         args = mock.Mock(json=False)

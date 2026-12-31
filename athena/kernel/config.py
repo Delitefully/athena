@@ -43,6 +43,10 @@ REX_DEFAULTS = {
     "max_workers": 16,
     "hard_cap": 16,
     "cloud_workers": 40,  # cloud workers (`spawn --cloud`) count toward this alone, never toward max_workers or hard_cap
+    # The Claude Code cloud environment (env_…) whose sessions join the owner's tailnet: a worker launched into it gets its live
+    # terminal and instant messages over that link (caps/cloudlink). None: no cloud worker is linked.
+    "cloud_link_environment": None,
+    "cloud_link_secret": None,  # where athena's own Tailscale credential is, if not ~/.config/athena/tailscale-hq.secret
     "heavy_slots": 1,  # how many `athena heavy` commands run at once, room allowing
     # How many processes may run past those already running when it starts, before the kernel refuses more: 0 is no limit (kernel/procs.py).
     "heavy_processes": 300,  # a command under `athena heavy`, and all it starts
