@@ -154,6 +154,11 @@ class Runner:
     """The runner's agent, answering the commands a Link sends it. `down` makes every call fail, as a lost connection does."""
     def __init__(self):
         self.down, self.cursor, self.pasted, self.entries, self.calls, self.at_prompt = False, 0, [], [], [], True
+        self.ident = "aaaaaaaaaaaa"
+
+    def rebuild(self):
+        """The VM was reclaimed: a new one, with none of the old one's files."""
+        self.ident, self.cursor, self.pasted, self.entries = "bbbbbbbbbbbb", 0, [], []
 
     def __call__(self, argv, input=None, timeout=None):
         self.calls.append(list(argv))
@@ -161,14 +166,16 @@ class Runner:
             return 255, "ssh: connect to host 100.64.0.7: Connection timed out"
         if argv[0] == "deliver":
             message = json.loads(input)
+            if message.get("runner") not in (None, self.ident):
+                return 0, json.dumps({"ack": None, "stale": True, "runner": self.ident})
             dup = message["seq"] <= self.cursor
             if not dup:
                 self.cursor = message["seq"]
                 self.pasted.append(message["text"])
-            return 0, json.dumps({"ack": message["seq"], "dup": dup, "pasted": not dup and self.at_prompt})
+            return 0, json.dumps({"ack": message["seq"], "dup": dup, "pasted": not dup and self.at_prompt, "runner": self.ident})
         if argv[0] == "outbox":
             after = int(argv[argv.index("--after") + 1])
-            return 0, "".join(json.dumps(e) + "\n" for e in self.entries if e["seq"] > after)
+            return 0, json.dumps({"runner": self.ident}) + "\n" + "".join(json.dumps(e) + "\n" for e in self.entries if e["seq"] > after)
         return 0, "{}"
 
 
@@ -288,6 +295,43 @@ class Receive(LinkCase):
 
     def test_lines_that_are_not_entries_are_skipped(self):
         self.assertEqual(self.link.take_lines("Warning: something\n" + json.dumps({"seq": 1, "kind": "msg", "text": "a"}) + "\n\n{bad"), 1)
+
+
+class Rebuilt(LinkCase):
+    """A VM that was reclaimed and rebuilt has lost its numbers, and this side's run ahead of it. Seen in review: its first
+    messages out were skipped as already read, and a message in waited for numbers that would never come."""
+    def setUp(self):
+        super().setUp()
+        self.link.send("one")
+        self.link.send("two")
+        self.runner.entries = [{"seq": 1, "kind": "msg", "text": "a", "ts": 1.0}, {"seq": 2, "kind": "msg", "text": "b", "ts": 2.0}]
+        self.link.receive()
+        self.to_hq.clear()
+        self.runner.rebuild()
+
+    def test_what_the_new_runner_posts_is_read_from_its_first_entry(self):
+        self.runner.entries = [{"seq": 1, "kind": "msg", "text": "after the rebuild", "ts": 3.0}]
+        self.assertEqual([e["text"] for e in self.link.receive()], ["after the rebuild"])
+
+    def test_a_message_for_it_is_numbered_from_one_again_and_pasted(self):
+        out = self.link.send("three")
+        self.assertEqual((out["seq"], out["path"]), (1, "tailnet"))
+        self.assertEqual(self.runner.pasted, ["three"])
+        self.assertEqual(self.link.pending(), [])
+
+    def test_hq_is_told_once_that_the_runner_was_rebuilt(self):
+        self.link.receive()
+        self.link.send("three")
+        self.link.receive()
+        told = [line for line in self.to_hq if "rebuilt" in line]
+        self.assertEqual(len(told), 1, self.to_hq)
+
+    def test_the_task_and_the_agent_are_copied_to_it_again(self):
+        with self.link._state() as state:
+            state.update(task_sent=1.0, agent=["digest", "100.64.0.7"])
+        self.link.receive()
+        state = self.link.read()
+        self.assertEqual((state.get("task_sent"), state.get("agent")), (None, None))
 
 
 class Wake(LinkCase):

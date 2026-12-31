@@ -79,6 +79,28 @@ class Agent:
             os.fsync(f.fileno())
         os.replace(tmp, self._path(name))
 
+    def ident(self) -> str:
+        """This runner's id, made once and kept with its files. A VM that was reclaimed and rebuilt has none of them, so it
+        makes another: that is how the other side knows its numbers no longer mean anything here."""
+        try:
+            with open(self._path("runner-id")) as f:
+                found = f.read().strip()
+            if found:
+                return found
+        except OSError:
+            pass
+        with self._locked():
+            try:
+                with open(self._path("runner-id")) as f:
+                    found = f.read().strip()
+            except OSError:
+                found = ""
+            if not found:
+                found = uuid.uuid4().hex[:12]
+                with open(self._path("runner-id"), "w") as f:
+                    f.write(found)
+            return found
+
     # Messages out: the worker to HQ
 
     def _entries(self):
@@ -189,17 +211,21 @@ class Agent:
         with self._locked():
             return self._settle(self._inbox())
 
-    def deliver(self, seq, text) -> dict:
+    def deliver(self, seq, text, runner=None) -> dict:
         """A message from HQ for the terminal, taken once. `pasted` says whether it is in the terminal already; when it is not,
-        it is kept here and goes in when its turn comes and the prompt is there."""
+        it is kept here and goes in when its turn comes and the prompt is there. One numbered for another runner (`runner` is
+        the id the sender knows) is refused, not kept: its number means nothing here."""
+        mine = self.ident()
+        if runner and runner != mine:
+            return {"ack": None, "stale": True, "runner": mine}
         with self._locked():
             state = self._inbox()
             if seq <= state["cursor"] or str(seq) in state["ahead"]:
-                return {"ack": seq, "dup": True, "pasted": False}
+                return {"ack": seq, "dup": True, "pasted": False, "runner": mine}
             if seq > state["cursor"] + 1:  # the one before it is still on its way: this one waits for it
                 state["ahead"][str(seq)] = text
                 self._write("inbox.json", state)
-                return {"ack": seq, "dup": False, "pasted": False, "after": state["cursor"] + 1}
+                return {"ack": seq, "dup": False, "pasted": False, "after": state["cursor"] + 1, "runner": mine}
             state["waiting"].append({"seq": seq, "text": text})
             state["cursor"] = seq
             while str(state["cursor"] + 1) in state["ahead"]:
@@ -207,7 +233,7 @@ class Agent:
                 state["waiting"].append({"seq": state["cursor"], "text": state["ahead"].pop(str(state["cursor"]))})
             self._write("inbox.json", state)
             self._settle(state)
-            return {"ack": seq, "dup": False, "pasted": not any(item["seq"] == seq for item in state["waiting"])}
+            return {"ack": seq, "dup": False, "pasted": not any(item["seq"] == seq for item in state["waiting"]), "runner": mine}
 
     def _wait_ready(self, tries=80) -> bool:
         """Until a Claude that was just started is at its prompt, stepping through what a new VM shows first (the theme, the
@@ -227,13 +253,14 @@ class Agent:
     def ensure(self, cwd=None, task_file=None, label=None, branch=None) -> dict:
         """The terminal, running. Started on the task the first time, resumed after that; what waited is pasted in. A terminal
         that is already there is not touched: no key is pressed in it."""
+        self.ident()  # made before the lock below is taken: it takes the lock itself the first time
         with self._locked():
             state = self._read("terminal.json", {})
             if self.has_terminal():
                 if branch and state.get("branch") != branch:
                     self._write("terminal.json", {**state, "branch": branch})
                 went = self._settle(self._inbox())
-                return {"terminal": "running", "ready": self.at_prompt(), "pasted": went}
+                return {"terminal": "running", "ready": self.at_prompt(), "pasted": went, "runner": self.ident()}
             cwd = cwd or state.get("cwd") or _repo_dir()
             task_file = task_file or state.get("task_file")
             resume = state.get("claude_session") if state.get("started") else None
@@ -262,7 +289,8 @@ class Agent:
             self._write("terminal.json", {"started": time.time(), "cwd": cwd, "task_file": task_file, "label": label,
                                           "branch": branch or state.get("branch"), "claude_session": session})
             ready = self._wait_ready()
-            return {"terminal": "resumed" if resume else "started", "ready": ready, "pasted": self._settle(self._inbox())}
+            return {"terminal": "resumed" if resume else "started", "ready": ready, "pasted": self._settle(self._inbox()),
+                    "runner": self.ident()}
 
     def release(self):
         """athena lets the keeper go: its `athena-hold` sees this file and ends."""
@@ -274,7 +302,7 @@ class Agent:
         entries = self._entries()
         return {"terminal": self.has_terminal(), "in_cursor": inbox["cursor"], "waiting": len(inbox["waiting"]) + len(inbox["ahead"]),
                 "out_last": entries[-1]["seq"] if entries else 0, "released": os.path.exists(self._path("release")),
-                "now": time.time()}
+                "now": time.time(), "runner": self.ident()}
 
 
 def _repo_dir() -> str:
@@ -341,6 +369,7 @@ def main(argv=None, agent=None) -> int:
         print(f"sent to HQ (#{entry['seq']})" if args.verb == "msg" else f"#{entry['seq']}")
     elif args.verb == "outbox":
         after, tended = args.after, None
+        print(json.dumps({"runner": agent.ident()}), flush=True)  # first, which runner this is: its numbers are its own
         while True:
             if tended is None or time.monotonic() - tended >= 2:  # this reader is also what comes by: it marks the link up and pastes what waited
                 agent.touch_reader()
@@ -354,7 +383,7 @@ def main(argv=None, agent=None) -> int:
             time.sleep(0.1)
     elif args.verb == "deliver":
         message = json.load(sys.stdin)
-        print(json.dumps(agent.deliver(int(message["seq"]), str(message["text"]))))
+        print(json.dumps(agent.deliver(int(message["seq"]), str(message["text"]), message.get("runner"))))
     elif args.verb == "relay":
         out = agent.deliver(args.seq, sys.stdin.read().strip("\n"))
         print("already there: nothing pasted" if out["dup"] else "passed on" if out["pasted"] else "kept until its turn at the prompt")

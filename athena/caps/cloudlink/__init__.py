@@ -315,6 +315,7 @@ class Link:
         self.path = Path(state_path) if state_path else store.path("run", f"cloudlink-{name}.json")
         self.remote = remote or (lambda argv, input=None, timeout=SSH_TIMEOUT: run_on(worker, ["python3", AGENT, *argv], input, timeout))
         self.fallback = fallback
+        self.delivered, self.restarted = {}, False  # what the last flush got through, by a message's own key; a rebuilt runner seen
         self.to_hq = to_hq or tell_hq
         self.on_report = on_report or (lambda report, summary: record_report(name, worker, report, summary))
 
@@ -347,6 +348,25 @@ class Link:
 
     def pending(self) -> list:
         return list(self.read()["queue"])
+
+    def runner_is(self, ident) -> bool:
+        """The runner said which it is. The first time, that is noted. If it is another than last time, its VM was reclaimed
+        and rebuilt with none of its files: its numbers started over, so this side's do too (what is still queued keeps its
+        order under new numbers), the agent and the task are copied again, and HQ is told. False when it changed."""
+        if not ident:
+            return True
+        with self._state() as state:
+            before = state.get("runner")
+            state["runner"] = ident
+            if before in (None, ident):
+                return True
+            self.restarted = True
+            queue = sorted(state["queue"], key=lambda m: m["seq"])
+            state.update(in_cursor=0, out_seq=len(queue), queue=[{**m, "seq": at} for at, m in enumerate(queue, 1)],
+                         task_sent=None, agent=None)
+        self.to_hq(f"cloud worker {self.name}'s runner was rebuilt (its VM was reclaimed, and what was only on it is gone): its link "
+                   f"starts over, and its Claude starts again from its task and its branch")
+        return False
 
     def missing(self, why, now=None):
         """The runner is not on the tailnet. For a moment that is a launch or a wake under way; past WAKE_AFTER its VM was
@@ -384,13 +404,16 @@ class Link:
 
     def send(self, text) -> dict:
         """A message for the worker's terminal. Through the link now if it is up; else queued, and sent the old way meanwhile."""
+        key = os.urandom(6).hex()  # its own, as its number changes if the runner turns out to be a rebuilt one
         with self._state() as state:
             state["out_seq"] += 1
             seq = state["out_seq"]
-            state["queue"].append({"seq": seq, "text": text, "ts": time.time()})
-        acked = self.flush()
-        if seq in acked:
-            return {"seq": seq, "path": "tailnet", "pasted": acked[seq]}
+            state["queue"].append({"seq": seq, "text": text, "ts": time.time(), "key": key})
+        self.flush()
+        if key in self.delivered:
+            seq, pasted = self.delivered[key]
+            return {"seq": seq, "path": "tailnet", "pasted": pasted}
+        seq = next((m["seq"] for m in self.pending() if m.get("key") == key), seq)
         path = "queued"
         if self.fallback:
             try:
@@ -404,19 +427,26 @@ class Link:
     def flush(self) -> dict:
         """What is queued, in order, until one doesn't get through. {number: whether it is in the terminal already} for each the
         runner took: one it took but holds (Claude was in a dialog, or the one before it is still on its way) is its to paste."""
-        acked = {}
-        for item in sorted(self.pending(), key=lambda m: m["seq"]):
-            code, said = self.remote(["deliver"], input=json.dumps({"seq": item["seq"], "text": item["text"]}))
-            answer = _last_json(said) if code == 0 else None
-            if not answer or answer.get("ack") != item["seq"]:
-                self._mark(False, said)
-                break
-            acked[item["seq"]] = bool(answer.get("pasted") or answer.get("dup"))
-            with self._state() as state:
-                state["queue"] = [m for m in state["queue"] if m["seq"] != item["seq"]]
-        else:
-            if acked:
-                self._mark(True)
+        acked, again = {}, True
+        while again:  # once more from the top when the runner turns out to be a rebuilt one: the queue was renumbered
+            again = False
+            for item in sorted(self.pending(), key=lambda m: m["seq"]):
+                code, said = self.remote(["deliver"], input=json.dumps({"seq": item["seq"], "text": item["text"],
+                                                                         "runner": self.read().get("runner")}))
+                answer = _last_json(said) if code == 0 else None
+                if answer and not self.runner_is(answer.get("runner")) and not acked:
+                    again = True
+                    break
+                if not answer or answer.get("ack") != item["seq"]:
+                    self._mark(False, said)
+                    return acked
+                acked[item["seq"]] = bool(answer.get("pasted") or answer.get("dup"))
+                if item.get("key"):
+                    self.delivered[item["key"]] = (item["seq"], acked[item["seq"]])
+                with self._state() as state:
+                    state["queue"] = [m for m in state["queue"] if m["seq"] != item["seq"]]
+        if acked:
+            self._mark(True)
         return acked
 
     # The worker to HQ
@@ -428,7 +458,13 @@ class Link:
             self._mark(False, said)
             return []
         self._mark(True)
-        return self._take(said)
+        self.restarted = False
+        taken = self._take(said)
+        if self.restarted:  # a rebuilt runner: what was asked for was after a number of the old one's. Its own, from the start
+            self.restarted = False
+            code, said = self.remote(["outbox", "--after", "0"])
+            taken += self._take(said) if code == 0 else []
+        return taken
 
     def take_lines(self, text) -> int:
         return len(self._take(text))
@@ -437,6 +473,9 @@ class Link:
         taken = []
         for line in (text or "").splitlines():
             entry = _json(line)
+            if isinstance(entry, dict) and "seq" not in entry and entry.get("runner"):  # the outbox's first line: whose it is
+                self.runner_is(entry["runner"])
+                continue
             if not isinstance(entry, dict) or not isinstance(entry.get("seq"), int):
                 continue
             with self._state() as state:
@@ -668,7 +707,7 @@ def follow(name, stop=None):
             with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace") as proc:
                 for line in proc.stdout:
                     link.take_lines(line)
-                    if stop.is_set():
+                    if stop.is_set() or link.restarted:  # a rebuilt runner: read it again, from its own first entry
                         proc.terminate()
                         break
         except (LinkError, OSError):

@@ -109,6 +109,28 @@ class Outbox(Base):
         self.assertEqual([e["text"] for e in self.agent.outbox()], ["second"])
 
 
+class Identity(Base):
+    """A VM that was reclaimed comes back with none of this folder: its numbers start over. The id says so."""
+    def test_the_runner_keeps_one_id_for_as_long_as_its_files_last(self):
+        first = self.agent.ident()
+        self.assertRegex(first, r"^[0-9a-f]{12}$")
+        self.assertEqual(self.make().ident(), first)
+        self.assertEqual(self.agent.status()["runner"], first)
+
+    def test_a_rebuilt_runner_has_another(self):
+        other = agent.Agent(tempfile.mkdtemp(), run=self.tmux, sleep=lambda s: None)
+        self.assertNotEqual(other.ident(), self.agent.ident())
+
+    def test_a_message_numbered_for_an_earlier_runner_is_refused_not_kept(self):
+        self.tmux.session = True
+        self.tmux.claude(True)
+        out = self.agent.deliver(7, "for the runner that was", runner="0123456789ab")
+        self.assertEqual((out["ack"], out["stale"], out["runner"]), (None, True, self.agent.ident()))
+        self.assertEqual(self.tmux.pasted(), [])
+        self.assertEqual(self.agent.status()["waiting"], 0, "nothing waits under a number that will never come up")
+        self.assertTrue(self.agent.deliver(1, "for this one", runner=self.agent.ident())["pasted"])
+
+
 class Deliver(Base):
     def setUp(self):
         super().setUp()
@@ -347,12 +369,14 @@ class Shim(Base):
         entry = self.agent.outbox(after=0)[0]
         self.assertEqual((entry["seq"], entry["kind"], entry["text"]), (1, "msg", "NEED: which database?"))
 
-    def test_outbox_prints_one_json_line_per_entry_and_marks_hq_as_reading(self):
+    def test_outbox_says_which_runner_it_is_then_one_json_line_per_entry_and_marks_hq_as_reading(self):
         self.agent.post("msg", {"text": "a"})
         self.agent.post("msg", {"text": "b"})
         self.assertFalse(self.agent.reader_recent())
         code, said = self.call("outbox", "--after", "1")
-        self.assertEqual([json.loads(line)["text"] for line in said.splitlines()], ["b"])
+        lines = [json.loads(line) for line in said.splitlines()]
+        self.assertEqual(lines[0], {"runner": self.agent.ident()})
+        self.assertEqual([line["text"] for line in lines[1:]], ["b"])
         self.assertTrue(self.agent.reader_recent())
 
     def test_outbox_also_pastes_what_waited(self):
@@ -366,7 +390,7 @@ class Shim(Base):
     def test_deliver_reads_its_message_as_json_on_standard_input(self):
         self.tmux.session = True
         self.tmux.claude(True)
-        code, said = self.call("deliver", stdin=json.dumps({"seq": 1, "text": "hi"}))
+        code, said = self.call("deliver", stdin=json.dumps({"seq": 1, "text": "hi", "runner": self.agent.ident()}))
         self.assertEqual(json.loads(said)["ack"], 1)
         self.assertEqual(self.tmux.pasted(), ["hi"])
 
