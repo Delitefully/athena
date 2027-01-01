@@ -27,9 +27,10 @@ secret and `athena/caps/cloudlink/setup.sh` pasted in as its setup script. See "
   identity, else its git user, so a repository that requires an author's email takes them. With neither, a cloud spawn is
   refused. GitHub shows a cloud worker's commits as unverified. See `docs/commands.md`.
 - **A cloud worker keeps its work files in its checkout.** What belongs in no PR goes in `.athena/` there, out of the diff
-  and never on GitHub. A hook in its VM refuses file edits elsewhere, and a check lists what a shell command wrote: a DONE
-  with files outside is not accepted, and a handover waits until they are moved in or confirmed temporary. The files stay in
-  the VM until a handover, so what must last belongs in the report or the PR. See `docs/commands.md`.
+  and never on GitHub. A hook in its VM refuses file edits elsewhere, and a check lists what a shell command wrote. An
+  ordinary cloud worker's DONE with files outside is not accepted, and a handover waits until they are moved in or confirmed
+  temporary. The files stay in the VM until a handover, so what must last belongs in the report or the PR. See
+  `docs/commands.md`.
 - **An ordinary cloud worker's window shows it working.** It opens on the session's conversation, live, under a short header,
   on every account. `c` shows the status card, `w` goes back to the live view, and the tab no longer has a Python icon. See
   `docs/commands.md`.
