@@ -7,12 +7,14 @@ the transcript's tail, at most once in ten minutes: `ask` decides and builds the
 through its session's own client, and `answer` records the reply. `rex.progress_haiku: false` turns that off.
 """
 import json
+import math
 import os
 import re
 import sys
 import time
 from pathlib import Path
 
+from athena.caps._cloudlive import plain
 from athena.kernel import agents, caps, config, ledger, store
 
 SUMMARY = "a worker's progress from its task list, and a rare Haiku estimate (internal)"
@@ -117,6 +119,19 @@ def on_tool(event, name, now=None) -> dict:
                 "step_ts": prev.get("step_ts", now) if same else now, "list_ts": begun or now, "tasks": tasks}
         store.write_json(_file(name), data)
         return data
+
+
+def take(name, given) -> bool:
+    """What a linked cloud worker's runner says of its list (cloudlink/agent.py), into the same file, without the tasks themselves. False, and
+    nothing written, when it is not that: another machine wrote it."""
+    given = given if isinstance(given, dict) else {}
+    numbers = {key: given.get(key) for key in ("done", "total", "ts", "tasks_ts", "step_ts", "list_ts")}
+    if not all(type(value) in (int, float) and math.isfinite(value) for value in numbers.values()):
+        return False
+    step = " ".join(plain(given.get("step")).split())[:LINE_MAX]
+    with _locked(name):
+        store.write_json(_file(name), {"name": name, **numbers, "step": step, "source": "tasks"})
+    return True
 
 
 def due(name, now, since=0.0) -> bool:

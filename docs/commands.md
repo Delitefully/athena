@@ -244,6 +244,11 @@ ordinary cloud worker. What changes from a cloud worker without the link:
   outbox there. The tab reads it over an open SSH channel and tells HQ's inbox as each entry arrives; it keeps the number of the last
   entry it took, so a dropped connection loses nothing and repeats nothing. With the tab closed, the watch reads the outbox once a
   minute instead. With nobody reading it, a report is also pushed as a commit on the worker's branch, as an unlinked worker's is.
+- **The progress band shows there**, above its prompt, as in a local worker's terminal: the task list's done and total and the step in
+  progress, and between turns the worker's state. A hook on the worker's task list writes `workers/<w>.progress.json` on the VM, where the same mod
+  reads it, and each change comes here by the outbox, into `workers/<w>.progress.json` of athena's state folder. So the band needs nothing of
+  this Mac. There is no Haiku estimate for a list gone quiet: athena works that out here, and this Mac may be asleep. The band keeps the list's
+  last step instead.
 - **`athena status <w>` names the path in use**: `link: tailnet, up since 12:01:07; nothing queued`, or `link: tailnet, down since …
   (why); 2 queued; messages go by `claude -p --cloud` and reports by the branch meanwhile`.
 - **Kept awake, without this Mac.** Anthropic pauses a VM about five minutes after its session goes idle, and stopped one whose
@@ -267,10 +272,14 @@ ordinary cloud worker. What changes from a cloud worker without the link:
 **What it starts with.** Its Claude is given, over the same SSH connection:
 
 - **Your home bundle**, before it starts: your `~/.claude/CLAUDE.md`, under a note that it is not on your Mac; your skills, but those in
-  `rex.cloud_skip_skills`; the plugins in `rex.cloud_plugins`, by `--plugin-dir`; your `autoMode` rules, by `--settings`; your notes on the project
+  `rex.cloud_skip_skills`; the plugins in `rex.cloud_plugins` and athena's own, which draws the band, by `--plugin-dir`; your `autoMode` rules and your status line, by `--settings`; your notes on the project
   (Claude Code's memory folder); and the MCP servers in `rex.cloud_mcp_servers`, by `--mcp-config`. A file whose name or text reads as a
   secret stays here, and HQ is told its name; a plugin's, which is published code, goes by its name alone. Nothing else of your settings goes. With this Mac asleep, a worker waits two minutes for the
   bundle, then starts without it and says so.
+- **Your status line**, when your `statusLine` setting has a command: the command itself, without the statements that name a file or program of this Mac
+  (a path in your home folder, `/Users`, `/Applications`, `/opt/homebrew` and the like) and those that only use what these gave. So a model, branch or cache segment goes,
+  and one that asks a local program doesn't. When nothing is left, as with a script of your own, HQ is told. It runs with bash there, and shows nothing if it uses `jq` or `git` and the
+  machine has none.
 - **Copies of other repositories**, in `/root/Developer/<repo>`, read-only: the checkouts in `rex.cloud_repos`, and any in `projects_dir` that its
   brief names by path (`~/…/<repo>`, `/root/Developer/<repo>`) or as `owner/name`. Each is `git archive` of origin's default branch, just fetched, so
   nothing uncommitted or unpushed goes. They arrive beside its start.

@@ -566,6 +566,9 @@ class Link:
                                f"{summary or plain(report.get('verify')) or 'no summary'}")
         elif entry.get("kind") == "msg":
             self.to_hq(f"message from cloud worker {self.name}: {plain(entry.get('text'))}")
+        elif entry.get("kind") == "progress":  # its band's numbers, kept as a local worker's are; HQ is told nothing
+            if progress := caps.get("progress"):
+                progress.take(self.name, entry.get("progress"))
         elif entry.get("kind") == "hq-ask":
             answers.ask(self, entry)
         elif entry.get("kind") in answers.KINDS:
@@ -613,8 +616,10 @@ def link_for(name, worker=None) -> Link:
 
 
 def forget(name):
-    """Everything this side keeps for a worker's link: its record and the task waiting for its terminal."""
+    """Everything this side keeps for a worker's link: its record, the task waiting for its terminal and its progress."""
     Link(name, {"name": name}).forget()
+    if progress := caps.get("progress"):
+        progress.fresh(name)
     for target in (prompt_file(name), store.path("run", f"cloudlink-measure-{name}.json")):
         target.unlink(missing_ok=True)
 
