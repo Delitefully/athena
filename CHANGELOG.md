@@ -16,6 +16,8 @@ your clipboard.
 - **Its terminal shows the progress band and your status line.** The band is the one local workers have: the task list's count, the step in
   progress, the time on it. Its numbers come to this Mac too. Your `statusLine` command goes along without the parts that read this Mac's
   files or programs.
+- **It can use a knowledge graph that only your Mac reaches.** With `knowledge-graph` in `rex.cloud_mcp_servers` at `http://127.0.0.1:7471/mcp`, the worker's
+  calls go through a relay in its tab, which adds your sign-in here. That one server is all it opens. See `docs/commands.md`.
 - **It has the commands its brief names.** `gh pr view`, `list`, `checks`, `diff`, `create`, `edit`, `comment` and `ready` work in a cloud session, and so do
   `athena threads`, `gh-review-thread` and `athena heavy`. `athena file` sends you a file, and `athena hq-ask` asks HQ, in one batch, for what only your
   Mac can do: production data, Slack, your signed-in browser, a cluster. The setup script also installs a few small tools, and says which one failed.

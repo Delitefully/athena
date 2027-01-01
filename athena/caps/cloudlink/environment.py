@@ -27,16 +27,25 @@ class CloudEnvironmentError(UserError):
     pass
 
 
+def claude_json() -> Path:
+    """Claude Code's own config on this Mac."""
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+
+
+def keychain() -> dict:
+    """All that Claude Code keeps in this Mac's keychain: its own sign-in, and those to MCP servers."""
+    place = os.environ.get("CLAUDE_CONFIG_DIR")
+    service = "Claude Code-credentials" + (f"-{hashlib.sha256(place.encode()).hexdigest()[:8]}" if place else "")
+    return json.loads(world.run("security", "find-generic-password", "-a", os.environ.get("USER") or getpass.getuser(), "-s", service, "-w", timeout=30).stdout)
+
+
 def sign_in() -> dict:
     """{"token", "organization"} of this Mac's Claude Code, and "device", its trusted device token, where it has one. Never refreshed
     here: that is Claude Code's to do."""
-    place = os.environ.get("CLAUDE_CONFIG_DIR")
-    service = "Claude Code-credentials" + (f"-{hashlib.sha256(place.encode()).hexdigest()[:8]}" if place else "")
     try:
-        found = world.run("security", "find-generic-password", "-a", os.environ.get("USER") or getpass.getuser(), "-s", service, "-w", timeout=30)
-        stored = json.loads(found.stdout)
+        stored = keychain()
         held = stored["claudeAiOauth"]
-        account = json.loads((Path(place) if place else Path.home()).joinpath(".claude.json").read_text())["oauthAccount"]
+        account = json.loads(claude_json().read_text())["oauthAccount"]
         out = {"token": held["accessToken"], "organization": account["organizationUuid"]}
         if stored.get("trustedDeviceToken"):
             out["device"] = stored["trustedDeviceToken"]

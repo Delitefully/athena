@@ -358,7 +358,8 @@ class Window(Linked):
         self.launch(environment=HOSTED)
         left, shown = list(rounds), []
 
-        def ensure(name):
+        def ensure(name, relayed=None):
+            self.relayed = relayed
             step = left.pop(0)
             if not left:
                 ledger.append("retire", NAME, removed=False)
@@ -366,6 +367,7 @@ class Window(Linked):
                 raise step
         terminal = mock.Mock(id=None, say=shown.append)
         with mock.patch.object(cloud.tab, "Tab", return_value=terminal), mock.patch.object(cloud.tab, "raw"), mock.patch.object(cloudlink, "follow"), \
+                mock.patch.object(cloudlink.relay, "keep") as self.keep, \
                 mock.patch.object(cloudlink, "ensure", ensure), mock.patch.object(cloudlink, "node_of", return_value={"name": "n", "ip": "100.64.0.9"}), \
                 mock.patch.object(cloudlink, "ssh_argv", lambda node, command: command), mock.patch.object(cloud.time, "sleep"):
             self.assertEqual(cloud._serve_linked(NAME), 0)
@@ -377,6 +379,10 @@ class Window(Linked):
         self.assertEqual(len(shown), 1)
         self.assertIn("its Claude is starting", shown[0])
         terminal.follow.assert_called_once_with(["python3", cloudlink.AGENT, "pipe"])
+
+    def test_it_keeps_the_relay_while_it_is_open(self):
+        self.serve(None)
+        self.keep.assert_called_once_with(NAME, self.relayed)
 
 
 class RebuiltRunner(Linked):
