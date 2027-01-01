@@ -54,7 +54,7 @@ class Console:
         if self.yes:
             self.say(f"{question} yes (--yes)")
             return True
-        return self._read(f"{question} Type yes to go on: ").lower() in ("yes", "y")
+        return self._read(f"{question} Type yes to go on: ").lower() == "yes"
 
     def line(self, question) -> str:
         return self._read(question)
@@ -113,6 +113,7 @@ class Setup:
         self.say = self.console.say
         self.probe_wanted, self.probe_repo, self.claude = probe, probe_repo, claude
         self.net = net
+        self.given = os.environ.pop(TOKEN, None)  # out of the environment before any program starts: each would inherit it
         self.made_environment = self.made_by_hand = False
         self.wrong, self.unchecked = [], []  # what --check found to do, and what it could not look at
 
@@ -182,9 +183,10 @@ class Setup:
     # 2. The tailnet
 
     def tailnet(self):
-        """Tailscale's API for this run, or None without a credential. Asked for once, and never with --check."""
+        """Tailscale's API for this run, or None without a credential: the one in the environment, else one asked for, once. --check uses
+        the one in the environment, to read, and asks for none."""
         if self.net is None:
-            given = os.environ.pop(TOKEN, None)  # out of the environment, which the daemon and the probe's Claude would inherit
+            given, self.given = self.given, None
             if not given and not self.check:
                 self.say(f"  athena needs one Tailscale credential for this run, and keeps it nowhere. Make an API access token at {tailnet.KEYS_PAGE}\n"
                          "  (Generate access token; 1 day is enough) as an owner or admin of the tailnet. An OAuth client's secret does too, with\n"
@@ -372,7 +374,7 @@ class Setup:
             return self.unseen("its network secret: it can't be read back, and no worker there has joined the tailnet yet")
         if not self.made_environment and not self.made_by_hand:
             self.say("  Its network secret can't be read back.")
-            if self.console.line(f"  Has {wanted} a network secret for api.tailscale.com already? Type yes if so: ").lower() in ("yes", "y"):
+            if self.console.line(f"  Has {wanted} a network secret for api.tailscale.com already? Type yes if so: ").lower() == "yes":
                 return self.ok("its network secret, as you say; the throwaway worker proves it")
 
         def value():

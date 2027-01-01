@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -545,6 +546,9 @@ class Flow(Case):
             self.assertTrue(console.agree("Write it?"))
         with mock.patch.object(setup.sys, "stdin", io.StringIO("yes\n")), self.assertRaisesRegex(setup.SetupError, "terminal"):
             setup.Console().agree("Write it?")
+        for typed, agreed in (("yes", True), ("YES ", True), ("y", False), ("", False), ("yess", False)):
+            with mock.patch.object(setup.Console, "_read", return_value=typed.strip()):
+                self.assertEqual(setup.Console().agree("Write it?"), agreed, typed)
 
     def test_a_policy_changed_meanwhile_is_not_written_over(self):
         class Slow(FakeConsole):
@@ -621,14 +625,6 @@ class Flow(Case):
         self.go()
         self.assertFalse(cloudlink.script_is_old(self.ENV))
 
-    def test_the_token_is_not_left_to_the_programs_it_starts(self):
-        self.all_done()
-        os.environ[setup.TOKEN] = TOKEN
-        with mock.patch.object(tailnet.web, "send", self.fake):
-            self.go(net=None)
-        self.assertTrue(self.fake.asked)
-        self.assertNotIn(setup.TOKEN, os.environ)
-
     def test_the_end_does_not_claim_what_was_not_looked_at(self):
         self.all_done()
         self.go(net=False)
@@ -650,6 +646,55 @@ class Flow(Case):
         cloudlink.secret_file().unlink()
         with self.assertRaisesRegex(setup.SetupError, "step 3.*not an OAuth client's secret"):
             self.go(FakeConsole(secrets=["hunter2"]), net=False)
+
+
+class Children(Case):
+    """Every program the command starts, with Tailscale's and Go's played by scripts, from a PATH whose pair does not run."""
+    DAEMON = '#!/bin/sh\ncase "$1" in --version) echo 1.106.6;; *) touch "$(dirname "$0")/started";; esac\n'
+    CLIENT = """#!/bin/sh
+here=$(dirname "$0")
+case "$*" in
+version) echo 1.106.6 ;;
+*" up "*) touch "$here/joined" ;;
+*status*) if [ -e "$here/joined" ]; then echo '{"BackendState": "Running"}'; elif [ -e "$here/started" ]; then echo '{"BackendState": "NeedsLogin"}'; fi ;;
+esac
+"""
+
+    def script(self, name, text):
+        (self.stubs / name).write_text(text)
+        (self.stubs / name).chmod(0o755)
+
+    def test_none_of_them_ever_has_the_token(self):
+        for name in programs.NAMES:
+            self.script(name, "#!/bin/sh\nexit 1\n")
+        self.script("client", self.CLIENT)
+        self.script("daemon", self.DAEMON)
+        self.script("go", f"""#!/bin/sh
+[ "$1" = env ] && echo go1.27.4 && exit 0
+mkdir -p "$GOBIN" && cp "{self.stubs}/client" "$GOBIN/tailscale" && cp "{self.stubs}/daemon" "$GOBIN/tailscaled"
+""")
+        self.write_config(rex={"cloud_link_environment": "env_01Test"})
+        cloudlink.note_script("env_01Test", cloudlink.script_version(), 1.0, joined=True)
+        setup.write_secret(cloudlink.secret_file(), HQ_SECRET)
+        cloudlink.run_dir()
+        fake = FakeTailscale(policy.merge(ALLOW_ALL)[0], [{"id": "kHQ1CNTRL", "keyType": "client", "tags": ["tag:athena-hq"]}])
+        seen, started = [], subprocess.Popen
+
+        class Recorded(started):
+            def __init__(child, args, *rest, **more):
+                seen.append((" ".join(str(part) for part in args), dict(os.environ if more.get("env") is None else more["env"])))
+                if os.path.basename(str(args[0])) in (*programs.NAMES, "go"):  # the canary lets a test run sh, and nothing of these names
+                    args = ["sh", shutil.which(str(args[0])), *args[1:]]
+                super().__init__(args, *rest, **more)
+        os.environ[setup.TOKEN] = TOKEN
+        with mock.patch.object(subprocess, "Popen", Recorded), mock.patch.object(web, "get_json", return_value={"Version": "1.106.6"}), \
+                mock.patch.object(web, "send", fake):
+            self.assertEqual(setup.Setup(console=FakeConsole(), probe=False, claude=False).run(), 0)
+        ran = "\n".join(command for command, _ in seen)
+        for part in ("tailscale version", "tailscaled --version", "go env GOVERSION", "go install", "--tun=userspace-networking", " up --auth-key"):
+            self.assertIn(part, ran)
+        self.assertEqual([command for command, env in seen if setup.TOKEN in env or TOKEN in command + " ".join(env.values())], [])
+        self.assertIn(f"Bearer {TOKEN}", [headers["Authorization"] for _, _, headers, _ in fake.asked], "and it was used")
 
 
 class Probe(Case):
