@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A cloud worker's window is a real terminal.** With a cloud environment set up for it, a cloud worker is an interactive Claude Code on
+  its VM, and its tab in Rex, beside the repo's local workers, has Claude Code's own colours, native scrolling, typing, Claude's icon and
+  its working and done badges. A dropped connection goes on where it was.
+- **A cloud worker runs without this Mac.** Its VM joins the tailnet, starts the worker and keeps itself awake by hooks of its
+  environment, for which a small model says one word every four minutes. It ends by itself after `rex.cloud_expiry_hours` (48), and its report is on its branch when nobody
+  was there to take it. **Paste the new `athena/caps/cloudlink/setup.sh` into the environment**: workers don't start with the old one.
+- **`spawn --cloud` uses that environment by default** when `rex.cloud_link_environment` is set.
+- **A message that starts with a dash reaches a cloud worker.** `athena send <w> "- ..."` failed with `unknown option`.
 - **The watch no longer runs the cloud link's helper every round.** It is named `tend`, not `tick`, so with no linked worker the watch no longer tries to bring athena's tailnet node up each round.
 
 - **A cloud worker runs on your configured model and effort,** or on `--model` and `--effort`, which `spawn --cloud` now takes. Before,
