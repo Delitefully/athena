@@ -61,7 +61,12 @@ GO_ON = "This machine was restarted in the middle of your work, and your termina
 WAKE = "athena wake"  # a prompt that only brings the machine back; so does a worker's first one sent `again`, to a machine that knows it
 LOOK_EVERY = 5
 AWAKE_EVERY = 240  # under the five minutes after which an idle session's VM is paused
-WORD = "Reply with the one word: ok"  # all the session's own model is ever asked
+WORD = "Reply with the one word: ok"  # the session's own model is asked this once, by the Mac; setup.sh knows it by these very words
+# What the Stop hook has it answer from then on. It says what it is: asked WORD again and again with no reason given, Haiku took the hook for a
+# broken one after some twenty times, and from then on refused at length (seen live).
+AGAIN = ("athena's keep-awake, sent by a timer and not by a person. A worker is running in this machine's terminal, and the machine is paused "
+         "when this session goes idle, so this comes every few minutes, with the same text, until that worker is retired. There is nothing to do "
+         "or to look into. Any short reply will do, such as: ok")
 JOIN_EVERY = 300
 _SENT = re.compile(r"athena send #(\d+)\n(.*)", re.S)
 DIALOG = ("Enter to confirm", "Esc to cancel", "Do you want to")
@@ -1305,7 +1310,7 @@ def main(argv=None, agent=None) -> int:
         Terminal([args.script], agent.socket, agent._path("pty.log")).serve()
     elif args.verb == "awake":
         if agent.awake():
-            print(json.dumps({"decision": "block", "reason": WORD}))
+            print(json.dumps({"decision": "block", "reason": AGAIN}))
     elif args.verb == "release":
         agent.release()
         print("released")

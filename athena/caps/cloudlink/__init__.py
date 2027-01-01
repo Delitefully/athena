@@ -23,6 +23,7 @@ nothing else, and let a runner reach nothing.
 The program on the runner is agent.py, one file. The prompt's hook fetches it from origin by the hash of its content, and athena
 copies it over SSH when it has a newer one.
 """
+import calendar
 import contextlib
 import fcntl
 import hashlib
@@ -40,7 +41,7 @@ import time
 from pathlib import Path
 
 from athena.cli import UserError
-from athena.caps import _cloudwork
+from athena.caps import _cloudevents, _cloudwork
 from athena.caps._cloudlive import plain
 from athena.caps.cloudlink import agent, answers, bundle
 from athena.kernel import bus, caps, config, gitops, inbox, ledger, store
@@ -61,6 +62,7 @@ SSH_TIMEOUT = 25
 WAKE_AFTER = 90  # seconds a runner may be off the tailnet before its session is woken: a join after a launch takes under a minute
 NEVER_AFTER = 600  # seconds after which one that never joined is taken not to: a first session after a new setup script builds for minutes
 WAKE_BACKOFF = (300, 600, 1200)  # how long until it is woken again if it stays away, each time; after the last, no more
+LIMIT_MARGIN = 60  # seconds past a usage limit's reset before a session it stopped is woken
 UP_RETRY = 300  # how often the watch's own look tries to bring athena's node up while it is down
 _tried = {}
 
@@ -419,7 +421,7 @@ class Link:
         paused, or has not joined, so its session is woken, which a message does, and HQ is told. If it stays away it
         is woken again after each wait in WAKE_BACKOFF, longer every time; after the last, waking stops, with one line to HQ
         that says so and why: a join that keeps failing, or a session that is gone, is a person's to look at, not a paid turn
-        every few minutes for ever."""
+        every few minutes for ever. One that stopped at a usage limit is left until that resets, and only then are its wakes counted."""
         now = time.time() if now is None else now
         with self._state() as state:
             since = state.get("missing_since") or now
@@ -428,7 +430,7 @@ class Link:
             most = len(WAKE_BACKOFF) + 1  # wakes in all: one at the threshold, one after each wait
             act = None
             joined = bool(state.get("runner"))
-            if state.get("gave_up") or now - since < (WAKE_AFTER if joined else NEVER_AFTER):
+            if state.get("gave_up") or now < (state.get("limit_until") or 0) or now - since < (WAKE_AFTER if joined else NEVER_AFTER):
                 pass
             elif wakes == 0 or (wakes < most and now - last >= WAKE_BACKOFF[wakes - 1]):
                 act = "wake"
@@ -449,6 +451,14 @@ class Link:
                        f"its session; `athena send` still reaches it that way")
         if act != "wake":
             return
+        until, known = self._limited(now)  # outside the lock, as it takes seconds; the wake it may put off is this call's alone by now
+        if until:
+            with self._state() as state:
+                state.update(limit_until=until, wakes=0, woke=None)
+            at = time.strftime("%H:%M", time.localtime(until - LIMIT_MARGIN if known else until))
+            self.to_hq(f"{away}: its session stopped at a usage limit. athena wakes it "
+                       + (f"once that resets, at {at}" if known else f"at {at}, and hourly after that: the limit's reset time could not be read"))
+            return
         try:
             if not self.fallback:
                 raise LinkError("it has no session to wake it through")
@@ -458,9 +468,33 @@ class Link:
         except Exception as exc:
             self.to_hq(f"{away} and could not be woken ({exc}): look at its session")
 
+    def _limited(self, now) -> tuple:
+        """(until when to leave a session alone that stopped at a usage limit, whether that is the limit's own reset), or (None, False). A
+        turn that fails on a limit runs no Stop hook, so nothing keeps the machine awake after it, and a wake before the reset fails the
+        same way. Its last words say so, and can be read with its machine gone. When they can't be, a limit the whole fleet is parked for
+        counts: it is the same account."""
+        limits = caps.get("limits")
+        if not limits:
+            return None, False
+        try:
+            said = next((event for event in reversed(_cloudevents.newest(self.worker.get("cloud_session"))) if event["kind"] == "said"), None)
+        except (_cloudevents.EventsError, OSError):
+            until = limits.parked(now)
+            return (until + LIMIT_MARGIN, True) if until else (None, False)
+        if not said or not limits.LIMIT.fullmatch(said["text"].strip()):
+            return None, False
+        try:
+            at = calendar.timegm(time.strptime(said["at"], "%Y-%m-%d %H:%M"))
+        except (TypeError, ValueError):
+            at = now
+        reset = limits.read_reset(said["text"], at)
+        known = bool(reset and reset > at)  # a time that had passed is some other day's: a weekly limit's, say
+        until = reset + LIMIT_MARGIN if known else at + limits.UNKNOWN_RESET
+        return (until, known) if until > now else (None, False)
+
     def found(self):
         with self._state() as state:
-            state.update(missing_since=None, woke=None, wakes=0, gave_up=None)
+            state.update(missing_since=None, woke=None, wakes=0, gave_up=None, limit_until=None)
 
     def forget(self):
         """The record gone: a worker retired, or a name about to be used again. A new worker starts from nothing."""
