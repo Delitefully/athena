@@ -434,7 +434,9 @@ their pushed branch, with no worktree or hooks here. Their ledger record has `cl
 `athena cloud-pane <name>`, is on record apart, as `cloud_pane`: only the cloud capability (spawn, retire, its `tick` and its
 doctor check) and `sessions` read it. The capability's `tick` fetches each one's branch and
 writes the report commit it finds to `workers/<name>.json`, so status, the watch and the dash read it as a gate's report.
-`send` and `retire` take their own path for them ([docs/commands.md](docs/commands.md#athena-spawn---cloud)).
+`send` and `retire` take their own path for them ([docs/commands.md](docs/commands.md#athena-spawn---cloud)). Retire and handover
+archive the session last, and `athena cloud archive` one that was left, by an undocumented call of Claude Code's own
+([docs/commands.md](docs/commands.md#athena-cloud-archive-session-idworker)).
 
 Three helpers beside it are no capabilities, so their names start with `_`: `_cloudwork.py` (the work folder `.athena/`, the
 helper a VM fetches for it, and what comes back at a handover), `_cloudevents.py` (reads a session's events through a headless

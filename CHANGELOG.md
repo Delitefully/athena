@@ -12,6 +12,9 @@ your clipboard.
   "What it needs, once" in `docs/commands.md`.
 - **The doctor says when the environment's setup script is old.** Each cloud machine tells athena which version of the script made it, and
   `athena doctor` says to run `athena cloud-link setup` when that is not the installed one.
+- **athena archives a cloud worker's session itself.** `athena retire` and `athena handover` archive it on claude.ai/code once the worker is
+  done with it, and `athena cloud archive <session-id|worker>` does it for one that was left. It uses Claude Code's own undocumented call
+  and sign-in; where that fails, the command says why and prints the link to archive it by hand, as before. See `docs/commands.md`.
 
 ## 1.1.1
 

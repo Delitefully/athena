@@ -28,14 +28,18 @@ class CloudEnvironmentError(UserError):
 
 
 def sign_in() -> dict:
-    """{"token", "organization"} of this Mac's Claude Code. Never refreshed here: that is Claude Code's to do."""
+    """{"token", "organization"} of this Mac's Claude Code, and "device", its trusted device token, where it has one. Never refreshed
+    here: that is Claude Code's to do."""
     place = os.environ.get("CLAUDE_CONFIG_DIR")
     service = "Claude Code-credentials" + (f"-{hashlib.sha256(place.encode()).hexdigest()[:8]}" if place else "")
     try:
         found = world.run("security", "find-generic-password", "-a", os.environ.get("USER") or getpass.getuser(), "-s", service, "-w", timeout=30)
-        held = json.loads(found.stdout)["claudeAiOauth"]
+        stored = json.loads(found.stdout)
+        held = stored["claudeAiOauth"]
         account = json.loads((Path(place) if place else Path.home()).joinpath(".claude.json").read_text())["oauthAccount"]
         out = {"token": held["accessToken"], "organization": account["organizationUuid"]}
+        if stored.get("trustedDeviceToken"):
+            out["device"] = stored["trustedDeviceToken"]
         ends = float(held.get("expiresAt") or 0) / 1000
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise CloudEnvironmentError("Claude Code is not signed in here with a claude.ai account")
@@ -44,10 +48,14 @@ def sign_in() -> dict:
     return out
 
 
+def headers(who) -> dict:
+    """What the CLI sends with its calls about cloud environments and cloud sessions."""
+    return {"Authorization": f"Bearer {who['token']}", "Content-Type": "application/json", "anthropic-version": "2023-06-01",
+            "anthropic-beta": "ccr-byoc-2025-07-29", "x-organization-uuid": who["organization"]}
+
+
 def _ask(who, method, path="", body=None, send=None):
-    status, _, text = (send or web.send)(method, API + path, {
-        "Authorization": f"Bearer {who['token']}", "Content-Type": "application/json", "anthropic-version": "2023-06-01",
-        "anthropic-beta": "ccr-byoc-2025-07-29", "x-organization-uuid": who["organization"]}, None if body is None else json.dumps(body))
+    status, _, text = (send or web.send)(method, API + path, headers(who), None if body is None else json.dumps(body))
     try:
         found = json.loads(text)
     except ValueError:

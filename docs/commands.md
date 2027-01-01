@@ -150,9 +150,10 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   the session is launched all the same, and spawn says the doctor will make the window. `athena sessions` counts a repo
   session holding only cloud windows as a worker's, never an orphan to close.
 - **Retire.** `athena retire <w>` tells a session that is still working to stop and push nothing more, records the worker
-  retired, closes its Rex window (and the repo's session, if that was its last window), and never touches its branches. Claude
-  Code documents no command, flag or API that archives a cloud session, only the menu at claude.ai/code, so it prints the
-  session's link to archive it there.
+  retired, closes its Rex window (and the repo's session, if that was its last window), and never touches its branches. Last, it
+  archives the session, as [`athena cloud archive`](#athena-cloud-archive-session-idworker) does. One that could not be told to
+  stop is not archived. Where the session is not archived, the worker is retired all the same, and the command says why and prints
+  the session's link, to archive it there by its menu.
 - **On this Mac instead.** [`athena handover <w>`](#athena-handover-worker) continues it as a local worker.
 
 ## `athena handover <worker>`
@@ -185,12 +186,30 @@ athena handover <worker> [--push-timeout <s>] [--temporary <path>]... [--fresh] 
    fails (it needs a claude.ai sign-in on the session's own account), or with `--fresh`, a new conversation starts from the
    brief and a summary made from the session's events and last report. Either way its goal goes out again as a local `/goal`. The
    summary and a note of what changed are beside its brief, `briefs/<name>.cloud-session.md` and `briefs/<name>.handover.md`.
-7. **Leaves the cloud session.** Its cloud window closes and its link is printed, to archive by hand (see **Retire** above).
-   It was told to stop, so only the local copy pushes.
+7. **Archives the cloud session.** Its cloud window closes, and the session, which was told to stop, is archived as a retire does
+   it (see **Retire** above), so only the local copy pushes. While the local Claude still waits at a startup prompt the session is
+   left, as its conversation may not be over yet: run `athena cloud archive <worker>` once it is.
 
 A failure before step 6 is through removes what was made here and leaves the worker the cloud worker it was; `athena send <w>
 "carry on"` puts it back to work. `athena retire` treats a handed-over worker as any local one, so it asks about the work files in
 `.athena/`, which git ignores, before it lets the worktree go; `--force` copies them to the trash first.
+
+## `athena cloud archive <session-id|worker>`
+
+Archives a cloud session on claude.ai/code. Retire and handover do it themselves; this is for one they could not archive:
+
+```
+athena cloud archive <session-id|worker>
+```
+
+- **What it takes.** The name of a cloud worker that was retired, or of one handed over to this Mac; or a session's id
+  (`session_…`) or claude.ai/code link, athena's or not. Archiving deletes nothing: the session can be unarchived at claude.ai/code.
+- **What it refuses.** The session of a live cloud worker (`athena retire` stops it first), and any session that is working, waits
+  for an answer, or whose state can't be read.
+- **How.** **It uses calls that are documented nowhere**, the ones Claude Code's own command line reads and archives cloud sessions
+  with (`/v1/code/sessions/<id>` and `/archive` on api.anthropic.com), and your Claude Code sign-in, read from the Keychain for
+  that run, sent only to Anthropic, and never stored or printed. They can stop working without notice. It then says why, prints
+  the session's link to archive it there by hand, and exits with an error.
 
 ## A linked cloud worker, `athena cloud-link`
 
