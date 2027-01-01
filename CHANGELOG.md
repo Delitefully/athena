@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **You can type in a cloud worker's window.** It has Claude Code's own kind of box: Enter sends to the session, also while it works,
+  and the message shows at once. Tab is the status card, ctrl+o the browser and ctrl+d closes the window (they were `c`, Enter and
+  `q`). Output shows about half a second after the session has it, not after seconds or, in a long command, half a minute. Colours,
+  markdown, diffs and a command's own colours are as Claude Code draws them.
+- **A message that starts with a dash reaches a cloud worker.** `athena send <w> "- ..."` failed with `unknown option`.
 - **The watch no longer runs the cloud link's helper every round.** It is named `tend`, not `tick`, so with no linked worker the watch no longer tries to bring athena's tailnet node up each round.
 
 - **A cloud worker runs on your configured model and effort,** or on `--model` and `--effort`, which `spawn --cloud` now takes. Before,

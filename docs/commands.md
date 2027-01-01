@@ -122,22 +122,32 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   checkout, whose git is otherwise Claude's, and so does a linked worker's agent. With neither, `spawn --cloud` and `handover`
   refuse before anything is made. A repository's rule about the author's email then holds for report commits too.
 - **Its Rex window.** Spawn opens a window named `☁ <name>` in the repo's Rex session, beside its local workers', running
-  `athena cloud-pane <name>`. It opens on the session live: a short header (state, branch, last report, keys), then the
-  conversation as Claude Code draws one, its newest at the bottom. Its keys, read one at a time:
-  - **Enter** opens the session's claude.ai/code link in the browser (macOS `open`). A worker whose launch printed no link
-    says so in the pane instead; find the session at claude.ai/code.
-  - **c** shows the status card: name, branch, state (as `athena status <w>` has it), the last report with its verify and
-    concerns, and the link, redrawn every 5 s. **w** goes back to the live view. A worker with no session on record opens on
-    the card.
-  - **q** ends the pane. The watch and the doctor then leave its window be: neither brings it back, and the doctor no
-    longer counts it. Running `athena cloud-pane <w>` again, in that window or any terminal, shows it and hands it back to
-    their care.
+  `athena cloud-pane <name>`: a short header (state, branch, last report), the conversation drawn as Claude Code draws it, and a
+  box to type in. What you type goes to the session.
+  - **Enter** sends, by `claude -p --cloud`, Claude Code's own follow-up. The message is in the conversation at once, marked until
+    the session has it, or with why it could not be sent. One sent while the worker is busy waits its turn in the session. A slash
+    command that takes its value with it works too (`/model sonnet`). **Option+Enter**, **ctrl+j** or a `\` before Enter makes a
+    new line, a paste of several lines stays one message, and the usual editing keys work.
+  - **Tab** shows the status card: name, branch, state (as `athena status <w>` has it), the last report with its verify and
+    concerns, and the link; Tab again goes back. A worker with no session on record has only the card.
+  - **ctrl+o** opens the session's claude.ai/code link in the browser (macOS `open`). A worker whose launch printed no link
+    says so instead; find the session at claude.ai/code.
+  - **ctrl+d** with nothing typed closes the pane. The watch and the doctor then leave its window be: neither brings it back, and
+    the doctor no longer counts it. Running `athena cloud-pane <w>` again, in that window or any terminal, shows it and hands it
+    back to their care. **ctrl+c** only clears what is typed.
 
-  The live view only reads. Claude Code can't attach a terminal to a running cloud session (`claude --cloud <session>` without
-  `-p` answers `Attaching to an existing cloud session is not enabled for your account`), so the pane reads the session's
-  events: a headless `claude -p` with a small mod (`cloud/events-mod`) calls Claude Code's own events tool and drops the
-  prompt, so no model runs and a read costs nothing but the request. It asks every 3 s for what is newer than the last event
-  it has; after two quiet minutes it ends that `claude` and asks every 30 s. To say something to the worker, use `athena send`.
+  It is a view, not Claude Code's own terminal. Claude Code can't attach one to a running cloud session (`claude --cloud
+  <session>` without `-p` answers `Attaching to an existing cloud session is not enabled for your account`), and has no stream of
+  its events, only a tool that is asked for what is new. So a headless `claude -p` with a small mod (`cloud/events-mod`) calls that
+  tool and drops the prompt: no model runs. It asks about twice a second while a turn runs, every 2 s after one has ended, and
+  after two more quiet minutes it ends that `claude` (about 200 MB) and asks every 30 s; a message from the window or `athena send`
+  brings it back within seconds. Output is on screen about half a second after the session has it (2 to 4 s before). What it can't do:
+  - show text as it is written: a message or a command's output comes whole, once it is finished;
+  - stop a turn: nothing is documented that does what Esc does. Use the browser;
+  - say which result is whose when calls ran side by side: results come without their call, so those are drawn under the group;
+  - show all of a long output: four lines of it, as Claude Code does, and no way to open the rest here.
+
+  The colours are Claude Code's, dark or light by the `theme` in `~/.claude/settings.json`; a command's own colours are shown too.
   A shell stays in front of the pane's program, as Rex draws a tab's icon from the foreground one.
 
   `athena cloud-pane <w> --once` prints the status card once. The window is only a view: closing it never retires the worker, and

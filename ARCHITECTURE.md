@@ -436,10 +436,11 @@ doctor check) and `sessions` read it. The capability's `tick` fetches each one's
 writes the report commit it finds to `workers/<name>.json`, so status, the watch and the dash read it as a gate's report.
 `send` and `retire` take their own path for them ([docs/commands.md](docs/commands.md#athena-spawn---cloud)).
 
-Three helpers beside it are no capabilities, so their names start with `_`: `_cloudwork.py` (the work folder `.athena/`, the
+Five helpers beside it are no capabilities, so their names start with `_`: `_cloudwork.py` (the work folder `.athena/`, the
 helper a VM fetches for it, and what comes back at a handover), `_cloudevents.py` (reads a session's events through a headless
 `claude` and no model call) and
-`_cloudlive.py` (draws them in the window). `athena handover` (`athena/caps/handover.py`) turns a cloud worker into a local one with
+`_cloudlive.py` (keeps them coming for the window, and sends what is typed there; `_cloudpaint.py` draws them as Claude Code does,
+and `_cloudline.py` is the line being typed). `athena handover` (`athena/caps/handover.py`) turns a cloud worker into a local one with
 spawn's own steps, one ledger entry throughout ([docs/commands.md](docs/commands.md#athena-handover-worker)).
 
 A **linked** cloud worker (`link: tailnet` in its record, `athena/caps/cloudlink`) is one launched into the environment named

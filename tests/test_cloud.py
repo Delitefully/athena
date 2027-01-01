@@ -41,8 +41,17 @@ def github_says(case, visibility):
 
 
 def frames(shown) -> list:
-    """What a pane drew, one text per redraw, its styles aside."""
-    return [re.sub(r"\x1b\[[0-9;]*[mKJ]", "", part) for part in shown.getvalue().split("\x1b[H") if part and part != "\x1b[2J"]
+    """What a pane showed after each redraw, its styles aside: a redraw writes only the lines that changed."""
+    out, rows = [], {}
+    for part in shown.getvalue().split("\x1b[?2026h")[1:]:
+        for row, text in re.findall(r"\x1b\[(\d+);1H([^\n]*?)\x1b\[K", part):
+            rows[int(row)] = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+        for row in re.findall(r"\x1b\[(\d+);1H\x1b\[J", part):
+            rows = {at: text for at, text in rows.items() if at < int(row)}
+        out.append("\n".join(rows[at] for at in sorted(rows)))
+        if "\x1b[H\x1b[2J" in part:
+            rows = {}
+    return out
 
 
 class FakeFeed:
@@ -53,6 +62,9 @@ class FakeFeed:
 
     def shown(self):
         return [{"kind": "call", "what": "Claude calls Bash", "at": "2026-12-31 09:30", "text": '{"command":"make check"}'}]
+
+    def nudge(self):
+        pass
 
     def start(self):
         self.started += 1
@@ -430,7 +442,7 @@ class Messages(Cloud):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(out.stdout.strip(), "sent")
         args = [line[4:] for line in self.said().splitlines() if line.startswith("arg ")]
-        self.assertEqual(args, ["-p", "rebase on main, please", "--cloud", "session_01AbCdEf", "--output-format", "json"])
+        self.assertEqual(args, ["-p", "--cloud", "session_01AbCdEf", "--output-format", "json", "--", "rebase on main, please"])
 
     def test_nudge_sends_words_and_refuses_a_slash_command(self):
         self.assertEqual(self.cli("nudge", NAME, "carry", "on").returncode, 0)
@@ -540,7 +552,7 @@ class Panes(Cloud):
             store.write_json(target, {**store.read_dict(target), "state": "idle-unreported", "summary": "stuck on a test"})
             return None
         ledger.append("update", NAME, cloud_session=None)  # nothing to show live: it opens on the card
-        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=meanwhile, rounds=2), 0)
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, typed=meanwhile, rounds=2), 0)
         first, second = frames(shown)
         self.assertIn("working", first)
         self.assertNotIn("stuck on a test", first)
@@ -551,24 +563,24 @@ class Panes(Cloud):
     def test_it_opens_on_the_session_live_with_the_status_on_top(self):
         self.launch()
         shown, feed = io.StringIO(), FakeFeed()
-        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: None, feed=feed, rounds=2)
+        cloud.serve_pane(NAME, every=0, out=shown, typed=lambda timeout: None, feed=feed, rounds=2)
         text = frames(shown)[0]
-        for words in (f"\u2601 {NAME}", "working", BRANCH, "report  none yet", "c status card", "make check"):
+        for words in (f"\u2601 {NAME}", "working", BRANCH, "report  none yet", "tab status card", "make check"):
             self.assertIn(words, text)
         self.assertEqual((feed.started, feed.stopped), (1, 1), "its reader never outlives the pane")
 
-    def test_enter_opens_the_session_link_in_the_browser(self):
+    def test_ctrl_o_opens_the_session_link_in_the_browser(self):
         self.launch()
-        opened, keys, shown = [], iter(["\n", None]), io.StringIO()
-        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys), feed=FakeFeed(),
+        opened, keys, shown = [], iter(["\x0f", None]), io.StringIO()
+        cloud.serve_pane(NAME, every=0, out=shown, typed=lambda timeout: next(keys), feed=FakeFeed(),
                          opener=lambda url: opened.append(url) or f"opened {url}", rounds=3)
         self.assertEqual(opened, [URL])
         self.assertIn(f"opened {URL}", frames(shown)[-1])
 
-    def test_c_shows_the_card_and_w_the_live_view_again(self):
+    def test_tab_shows_the_card_and_the_conversation_again(self):
         self.launch()
-        keys, shown, feed = iter(["c", "w", None]), io.StringIO(), FakeFeed()
-        cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: next(keys), feed=feed, rounds=3)
+        keys, shown, feed = iter(["\t", "\t", None]), io.StringIO(), FakeFeed()
+        cloud.serve_pane(NAME, every=0, out=shown, typed=lambda timeout: next(keys), feed=feed, rounds=3)
         live, card, again = frames(shown)
         self.assertIn("make check", live)
         self.assertIn(f"session  {URL}", card)
@@ -576,10 +588,10 @@ class Panes(Cloud):
         self.assertIn("make check", again)
         self.assertEqual(feed.started, 2)
 
-    def test_q_ends_the_pane_and_the_watch_and_doctor_leave_it_closed(self):
+    def test_ctrl_d_ends_the_pane_and_the_watch_and_doctor_leave_it_closed(self):
         self.launch()
-        keys = iter(["q"])
-        self.assertEqual(cloud.serve_pane(NAME, every=0, out=io.StringIO(), key_within=lambda timeout: next(keys), feed=FakeFeed()), 0)
+        keys = iter(["\x04"])
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=io.StringIO(), typed=lambda timeout: next(keys), feed=FakeFeed()), 0)
         self.assertTrue(cloud.pane_quit(NAME))
         now = time.time() + 3600
         self.assertIsNone(cloud.pane_trouble(caps.CTX.backend, NAME, ledger.get(NAME), now))
@@ -591,7 +603,7 @@ class Panes(Cloud):
         self.launch()
         retire.retire(caps.CTX, NAME)
         shown = io.StringIO()
-        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda t: self.fail("waited"), feed=FakeFeed()), 0)
+        self.assertEqual(cloud.serve_pane(NAME, every=0, out=shown, typed=lambda t: self.fail("waited"), feed=FakeFeed()), 0)
         self.assertIn(f"{NAME} is retired", shown.getvalue())
 
     def test_retire_closes_its_window(self):
