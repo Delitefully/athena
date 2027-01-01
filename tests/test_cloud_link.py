@@ -474,7 +474,8 @@ class Leave(unittest.TestCase):
             asked.append(command)
             return 0, ""
         with mock.patch.object(cloudlink, "run_on", run_on):
-            self.assertEqual(cloudlink.leave("w1", {"name": "w1", "cloud_session": SESSION}), "left the tailnet")
+            with mock.patch.object(cloudlink.bundle, "bring_back", return_value="it is all here"):
+                self.assertEqual(cloudlink.leave("w1", {"name": "w1", "cloud_session": SESSION}), "left the tailnet; it is all here")
         script = asked[0][-1]
         self.assertIn("agent.py release", script)
         self.assertIn("tailscale --socket=/run/athena/tailscaled.sock logout", script)

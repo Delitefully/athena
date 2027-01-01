@@ -148,7 +148,7 @@ class Retire(Worker):
     def test_a_linked_ones_session_is_given_time_to_stop_waiting(self):
         """Its Stop hook holds its turn open to keep the machine awake, so it reads as working until the hook sees it was let go."""
         self.worker()
-        self.linked("left the tailnet")
+        self.linked("left the tailnet; its work is in /x")
         service = self.serve(state=[WORKING, WORKING, DONE])
         self.assertTrue(retire.retire(caps.CTX, "c")["archived"])
         self.assertEqual(service.asked, [READ, READ, READ, ARCHIVE])
@@ -156,10 +156,12 @@ class Retire(Worker):
     def test_a_linked_one_whose_terminal_is_at_work_is_never_archived(self):
         """The session's own Claude goes idle because retire let the machine go, whatever the worker in the terminal is doing."""
         for name, state, turn, why in (("c", "done", "working", "it is still working"), ("d", "working", "working", "it is still working"),
-                                       ("e", "working", None, "can't be read")):
+                                       ("e", "working", None, "can't be read"), ("f", "idle", "done", "work of its own running")):
             with self.subTest(state=state, turn=turn):
                 self.worker(name, state=state)
-                self.linked("left the tailnet", turn)
+                if state == "idle":  # where a report of work in progress rests: its turn is over, and what it started goes on
+                    store.write_json(store.path("workers", f"{name}.json"), {"name": name, "state": state, "report": {"status": "IN_PROGRESS"}})
+                self.linked("left the tailnet; its work is in /x", turn)
                 service = self.serve()
                 with mock.patch.object(cloud, "send", side_effect=cloud.CloudError("no answer")):
                     out = retire.retire(caps.CTX, name)
@@ -169,24 +171,28 @@ class Retire(Worker):
 
     def test_a_linked_one_that_was_told_to_stop_is_archived_without_a_look(self):
         self.worker(state="working")
-        self.linked("left the tailnet", "working")
+        self.linked("left the tailnet; its work is in /x", "working")
         service = self.serve()
         self.assertTrue(retire.retire(caps.CTX, "c")["archived"])
         self.assertEqual((service.asked, self.order), ([ARCHIVE], ["leave"]))
 
     def test_a_linked_one_that_goes_on_working_is_not_archived_and_the_wait_ends(self):
         self.worker()
-        self.linked("left the tailnet")
+        self.linked("left the tailnet; its work is in /x")
         service = self.serve(state=WORKING)
         self.assertFalse(retire.retire(caps.CTX, "c")["archived"])
         self.assertEqual(service.asked, [READ] * (1 + len(cloud.LET_GO)))
 
     def test_a_linked_one_that_was_not_reached_is_not_waited_for(self):
         self.worker()
-        self.linked("not reached (timed out); its ephemeral node drops off by itself")
+        self.linked("not reached (timed out); its ephemeral node drops off by itself", None)
         service = self.serve(state=WORKING)
         self.assertFalse(retire.retire(caps.CTX, "c")["archived"])
         self.assertEqual(service.asked, [READ])
+        self.worker("d")
+        service = self.serve()
+        self.assertTrue(retire.retire(caps.CTX, "d")["archived"], "nothing let it go, so a session that reads idle is")
+        self.assertEqual(service.asked, [READ, ARCHIVE])
 
     def test_an_archive_that_fails_prints_the_link_and_the_retire_stands(self):
         for at, status in enumerate((401, 403, 404, 500, web.WebError("no answer from api.anthropic.com: timed out"),

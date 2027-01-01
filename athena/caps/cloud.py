@@ -597,7 +597,8 @@ def retire(name, worker, backend=None) -> dict:
     branches are never touched."""
     ledger.append("update", name, retiring=time.time())
     told, stopped, not_yet, waits = False, None, None, ()
-    if store.read_dict(store.path("workers", f"{name}.json")).get("state") == "working":  # one that reported has stopped by itself
+    seen = store.read_dict(store.path("workers", f"{name}.json"))
+    if seen.get("state") == "working":  # one that reported has stopped by itself
         try:
             send(worker, STOP)
             told = True
@@ -616,10 +617,14 @@ def retire(name, worker, backend=None) -> dict:
     if _link() and _link().linked(worker):
         try:
             turn = "done" if told else _link().turn({**worker, "name": name})  # before it is let go: the session then goes idle all the same
-            if turn != "done":
-                not_yet = "it is still working" if turn == "working" else "whether it is still working can't be read on its machine"
+            if turn == "working":
+                not_yet = "it is still working"
+            elif not told and (seen.get("report") or {}).get("status") == "IN_PROGRESS":
+                not_yet = "it reported work of its own running"
             out["link"] = _link().leave(name, {**worker, "name": name})
-            waits = LET_GO if out["link"] == _link().LEFT else ()  # kept awake, it reads as working until its Stop hook sees it was let go
+            if out["link"].startswith(_link().LEFT):
+                waits = LET_GO  # kept awake, it reads as working until its Stop hook sees it was let go
+                not_yet = not_yet or (None if turn else "whether it is still working can't be read on its machine")
         except Exception as exc:  # retired all the same: an ephemeral node drops off the tailnet by itself
             out["link"] = f"not told to leave ({exc})"
         _link().forget(name)

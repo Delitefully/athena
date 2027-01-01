@@ -433,7 +433,7 @@ class Setup:
                 told = time.time()
                 self.say(f"  {told - began:.0f}s: {why}")
             time.sleep(3)
-        raise SetupError(f"no terminal after {PROBE_LIMIT}s ({why}). Look at the setup script's log in a session of that environment (/var/log/athena-setup.log, "
+        raise SetupError(f"no terminal after {PROBE_LIMIT}s ({why}). Look at the setup script's log in a session of that environment (in /var/log/athena-setup, "
                          "/var/log/athena-join.log), and at its network secret")
 
     def _clear(self, repo, branch, name):
