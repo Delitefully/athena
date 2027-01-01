@@ -613,7 +613,15 @@ class Agent:
         entries = self._entries()
         return {"terminal": self.has_terminal(), "in_cursor": inbox["cursor"], "waiting": len(inbox["waiting"]) + len(inbox["ahead"]),
                 "out_last": entries[-1]["seq"] if entries else 0, "released": os.path.exists(self._path("release")),
-                "now": time.time(), "runner": self.ident()}
+                "now": time.time(), "runner": self.ident(), "setup": self._setup()}
+
+    def _setup(self) -> str:
+        """Which setup script made this machine, as the script itself wrote it; "" for one from before it did."""
+        try:
+            with open(self._path("setup.sha256")) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
 
 
 def _repo_dir() -> str:

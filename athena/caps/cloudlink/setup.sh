@@ -13,6 +13,10 @@
 # network secret for api.tailscale.com, path /api/v2/oauth/token, header Authorization, prefix Basic, value base64 of
 # "<client id>:<client secret>" of an OAuth client scoped to auth keys for tag:athena-cloud. No key is in this script.
 export DEBIAN_FRONTEND=noninteractive
+# Which version of this script made the machine: athena reads it over the link, and its doctor says when it is an old one. It is the
+# sha256 of this file without the next line; the tests say what it has to be after a change.
+setup_version=aae85a8b523788bd1907366395ae926a01c76ebc9c5cef8001520fbaf4db2620
+mkdir -p /var/lib/athena && printf '%s\n' "$setup_version" >/var/lib/athena/setup.sha256
 (
 	curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg &&
 		curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list &&
