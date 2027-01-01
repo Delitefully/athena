@@ -15,6 +15,7 @@ from unittest import mock
 from harness import Case
 
 from athena.caps import cloudlink, watch
+from athena.caps.cloudlink import agent
 from athena.kernel import caps
 
 SESSION = "session_01AbCdEfGh2345JkLmNoPq"

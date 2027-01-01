@@ -325,7 +325,7 @@ def send_session(worker, text, timeout=SEND_TIMEOUT) -> str:
     if not target:
         raise CloudError(f"{worker.get('name')} has no cloud session on record (its launch printed none), so nothing can reach it")
     try:
-        proc = subprocess.run([*_claude(), "-p", text, "--cloud", target, "--output-format", "json"], capture_output=True,
+        proc = subprocess.run([*_claude(), "-p", "--cloud", target, "--output-format", "json", "--", text], capture_output=True,
                               text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise CloudError(f"`claude -p --cloud` did not return in {timeout}s; the message may or may not have arrived")

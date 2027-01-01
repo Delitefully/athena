@@ -118,9 +118,10 @@ class Launch(Linked):
 
 
 class Model(Linked):
-    def test_the_runners_claude_gets_the_workers_model_and_effort_and_the_session_none(self):
+    def test_the_runners_claude_gets_the_workers_model_and_effort_and_the_session_a_small_one(self):
         self.launch(environment=HOSTED, effort="max")
-        self.assertNotIn("arg --model", self.said())
+        self.assertIn("arg --model\narg haiku\narg --effort\narg low\n", self.said())
+        self.assertIn(f"arg --\narg {agent.WORD}\n", self.said(), "all it is ever asked")
         asked = []
         worker = {**ledger.get(NAME), "name": NAME}
         link = cloudlink.Link(NAME, worker, remote=lambda argv, input=None, timeout=None: asked.append(argv) or (0, json.dumps({"runner": "r"})))
@@ -167,7 +168,7 @@ class Messages(Linked):
             said = cloud.send(self.worker, "rebase on main, please")
         self.assertIn("queued", said)
         self.assertTrue(said.startswith("sent"))
-        self.assertIn("arg -p\narg athena send #1\n", self.said())
+        self.assertIn("arg --\narg athena send #1\n", self.said())
         self.assertIn("rebase on main, please", self.said())
         self.assertEqual(len(cloudlink.link_for(NAME).pending()), 1)
 
