@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -30,6 +31,7 @@ import uuid
 
 HOME = os.environ.get("ATHENA_AGENT_DIR", "/var/lib/athena")
 SESSION = "athena"
+REX_SOCKET = "/run/athena/rex.sock"  # this machine's own Rex server, which the human's Rex shows as a host
 READER_QUIET = 150  # seconds without a read of the outbox after which the link counts as down: the watch alone reads once a minute
 READY = ("auto mode on", "? for shortcuts", "bypass permissions on", "accept edits on", "plan mode on", "manual mode on")
 FIRST_RUN = ("Choose the text style", "Press Enter to continue")  # a new VM's Claude shows these once, before any prompt
@@ -62,8 +64,10 @@ def sent(seq, text) -> str:
 
 
 class Agent:
-    def __init__(self, home=HOME, run=_run, sleep=time.sleep):
+    def __init__(self, home=HOME, run=_run, sleep=time.sleep, rex=None):
+        """`rex`: whether the terminal is Rex's, and not tmux's; by default, when this machine has Rex."""
         self.home, self.run, self.sleep = home, run, sleep
+        self.rex = bool(shutil.which("rex")) if rex is None else rex
         os.makedirs(home, exist_ok=True)
 
     def _path(self, name):
@@ -179,11 +183,66 @@ class Agent:
     def _tmux(self, *argv, input=None):
         return self.run(["tmux", *argv], input)
 
+    def _rex(self, *argv, input=None):
+        return self.run(["rex", "-S", f"unix://{REX_SOCKET}", "--autostart=false", *argv], input)
+
+    def _place(self):
+        """The Rex session and block the worker's Claude is in: {session, block}, or None."""
+        return self._read("terminal.json", {}).get("rex") if self.rex else None
+
     def has_terminal(self) -> bool:
+        if self.rex:
+            place = self._place()
+            return bool(place) and self._rex("session", "inspect", place["session"], "--json")[0] == 0
         return self._tmux("has-session", "-t", SESSION)[0] == 0
 
     def screen(self) -> str:
+        if self.rex:
+            place = self._place()
+            return self._rex("capture", "-s", place["session"], "-b", place["block"])[1] if place else ""
         return self._tmux("capture-pane", "-p", "-t", SESSION)[1]
+
+    def _key(self, name):
+        """`Enter` or `Down`."""
+        if self.rex:
+            place = self._place()
+            self._rex("send-key", "-s", place["session"], "-b", place["block"], name.lower())
+        else:
+            self._tmux("send-keys", "-t", SESSION, name)
+
+    def _open(self, cwd, label):
+        """The terminal made, with start.sh in it. Returns its place in Rex, or None in tmux. Rex's server is started from here, so its
+        terminals have the environment of the session whose hook this is."""
+        script = self._path("start.sh")
+        if self.rex:
+            if self._rex("server", "status")[0] != 0:
+                self.run(["sh", "-c", f"mkdir -p {os.path.dirname(REX_SOCKET)}; setsid nohup rex server run --listen unix://{REX_SOCKET} "
+                          f"--restore=false --log-level warn >>{self._path('rex.log')} 2>&1 </dev/null &"])
+                for _ in range(20):
+                    if self._rex("server", "status")[0] == 0:
+                        break
+                    self.sleep(0.5)
+            code, said = self._rex("new", label or "cloud worker", "-c", cwd, "--json", "--", script)
+            try:
+                made = json.loads(said)
+                return {"session": made["session_id"], "block": made["initial_windows"][0]["block_ids"][0]}
+            except (ValueError, KeyError, IndexError, TypeError):
+                raise RuntimeError(f"Rex made no terminal: {said.strip()[-200:]}")
+        self._tmux("new-session", "-d", "-s", SESSION, "-x", "200", "-y", "50", "-c", cwd, script)
+        for option, value in (("status", "on"), ("status-left-length", "60"), ("status-right-length", "60"),
+                              ("status-left", f" \u2601 {label or 'cloud worker'} "),
+                              ("status-right", " ctrl-b d: back to athena "), ("mouse", "on"), ("history-limit", "50000")):
+            self._tmux("set-option", "-t", SESSION, option, value)
+        self._tmux("set-option", "-sa", "terminal-features", ",*:RGB:usstyle:strikethrough")  # every colour and underline as Claude sends it
+        return None
+
+    def _close(self):
+        if self.rex:
+            place = self._place()
+            if place:
+                self._rex("kill", place["session"])
+        else:
+            self._tmux("kill-session", "-t", SESSION)
 
     def at_prompt(self) -> bool:
         """Whether a paste now lands in Claude's input: Claude is what runs in the terminal (not the shell left when it exits:
@@ -196,10 +255,15 @@ class Agent:
         return any(mark in foot for mark in READY)
 
     def _paste(self, text):
-        self._tmux("load-buffer", "-b", "athena", "-", input=text)
-        self._tmux("paste-buffer", "-p", "-d", "-b", "athena", "-t", SESSION)
+        if self.rex:
+            place = self._place()
+            self._rex("api", "call", "-s", place["session"], "block.event", "-", input=json.dumps(
+                {"session_id": place["session"], "block_id": place["block"], "event": {"type": "paste", "payload": {"text": text}}}))
+        else:
+            self._tmux("load-buffer", "-b", "athena", "-", input=text)
+            self._tmux("paste-buffer", "-p", "-d", "-b", "athena", "-t", SESSION)
         self.sleep(0.3)  # the paste lands before the key that submits it
-        self._tmux("send-keys", "-t", SESSION, "Enter")
+        self._key("Enter")
 
     def _inbox(self):
         state = self._read("inbox.json", {})
@@ -252,10 +316,10 @@ class Agent:
         for _ in range(tries):
             seen = self.screen()
             if "rust this folder" in seen:
-                self._tmux("send-keys", "-t", SESSION, "Down")
-                self._tmux("send-keys", "-t", SESSION, "Enter")
+                self._key("Down")
+                self._key("Enter")
             elif any(mark in seen for mark in FIRST_RUN):
-                self._tmux("send-keys", "-t", SESSION, "Enter")
+                self._key("Enter")
             elif self.at_prompt():
                 return True
             self.sleep(0.5)
@@ -297,20 +361,17 @@ class Agent:
             with open(self._path("start.sh"), "w") as f:
                 f.write(f"#!/bin/bash\n# written by athena's agent: the worker's Claude, as it runs on a laptop, in the environment of the\n"
                         f"# session whose hook started it (its proxy, certificates and git settings)\n"
-                        f"cd {shlex.quote(cwd)}\nexport TERM=xterm-256color LANG=${{LANG:-C.UTF-8}} ATHENA_TERMINAL=1\n"
+                        f"cd {shlex.quote(cwd)}\nexport COLORTERM=truecolor LANG=${{LANG:-C.UTF-8}} ATHENA_TERMINAL=1"
+                        f"{'' if self.rex else ' TERM=xterm-256color'}\n"  # Rex names its own
                         f"touch {self._path('claude.running')}\n{line}\nrm -f {self._path('claude.running')}\nexec bash -l\n")
             os.chmod(self._path("start.sh"), 0o755)
             with contextlib.suppress(OSError):  # a mark left by a pause: this start makes its own
                 os.remove(self._path("claude.running"))
-            self._tmux("new-session", "-d", "-s", SESSION, "-x", "200", "-y", "50", "-c", cwd, self._path("start.sh"))
             label = label or state.get("label")
-            for option, value in (("status", "on"), ("status-left-length", "60"), ("status-right-length", "60"),
-                                  ("status-left", f" \u2601 {label or 'cloud worker'} "),
-                                  ("status-right", " ctrl-b d: back to athena "), ("mouse", "on"), ("history-limit", "50000")):
-                self._tmux("set-option", "-t", SESSION, option, value)
+            place = self._open(cwd, label)
             self._write("terminal.json", {"started": time.time(), "cwd": cwd, "task_file": task_file, "label": label,
                                           "branch": branch or state.get("branch"), "claude_session": session,
-                                          "model": model, "effort": effort})
+                                          "model": model, "effort": effort, "rex": place})
             ready = self._wait_ready()
             return {"terminal": "resumed" if resume else "started", "ready": ready, "pasted": self._settle(self._inbox()),
                     "runner": self.ident()}
@@ -399,7 +460,7 @@ class Agent:
             self.commit_report({"status": "BLOCKED", "verify": "", "decisions": [], "concerns": ["its time was up before it reported"],
                                 "summary": "The worker's time was up before it filed a report."})
         self.release()
-        self._tmux("kill-session", "-t", SESSION)
+        self._close()
 
     def release(self):
         """athena lets the machine go: `hold` sees this file and ends."""

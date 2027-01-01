@@ -68,7 +68,7 @@ class Base(unittest.TestCase):
         self.agent = self.make()
 
     def make(self, **more):
-        return agent.Agent(self.dir, run=self.tmux, sleep=lambda s: None, **more)
+        return agent.Agent(self.dir, run=self.tmux, sleep=lambda s: None, **{"rex": False, **more})
 
 
 class Outbox(Base):
@@ -508,6 +508,81 @@ class Hook(Base):
         said = json.loads(out.getvalue())
         self.assertEqual(said["decision"], "block")
         self.assertIn("could not start its worker", said["reason"])
+
+
+class FakeRex:
+    """Rex's CLI on the runner, as the agent calls it: one server, its sessions, and what was typed."""
+    PLACE = {"session_id": "session:1", "initial_windows": [{"block_ids": ["block:1"]}]}
+
+    def __init__(self, home):
+        self.home, self.up, self.sessions, self.calls, self.typed = home, False, set(), [], []
+
+    def __call__(self, argv, input=None):
+        self.calls.append(list(argv))
+        if argv[:2] == ["sh", "-c"] and "rex server run" in argv[2]:
+            self.up = True
+        if argv[0] != "rex":
+            return 0, ""
+        verb = argv[4:]
+        if not self.up:
+            return 1, "no Rex server is running"
+        if verb[0] == "new":
+            self.sessions.add("session:1")
+            open(os.path.join(self.home, "claude.running"), "w").close()
+            return 0, json.dumps(self.PLACE)
+        if verb[:2] == ["session", "inspect"]:
+            return (0 if verb[2] in self.sessions else 3), ""
+        if verb[0] == "capture":
+            return 0, PROMPT
+        if verb[0] == "api":
+            self.typed.append(json.loads(input)["event"]["payload"]["text"])
+        if verb[0] == "send-key":
+            self.typed.append(verb[-1])
+        if verb[0] == "kill":
+            self.sessions.discard(verb[1])
+        return 0, ""
+
+
+class InRex(unittest.TestCase):
+    """The same worker with its terminal in the runner's own Rex server."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.rex = FakeRex(self.dir)
+        self.agent = agent.Agent(self.dir, run=self.rex, sleep=lambda s: None, rex=True)
+        Path(self.dir, "task.txt").write_text("the task")
+
+    def start(self):
+        return self.agent.ensure(cwd=self.dir, task_file=f"{self.dir}/task.txt", label="w1", model="opus")
+
+    def test_it_starts_the_server_once_and_its_claude_in_it(self):
+        out = self.start()
+        self.assertEqual((out["terminal"], out["ready"]), ("started", True))
+        self.start()
+        self.assertEqual(sum("rex server run" in " ".join(call) for call in self.rex.calls), 1)
+        made = [call for call in self.rex.calls if "new" in call[4:5]]
+        self.assertEqual([call[4:] for call in made], [["new", "w1", "-c", self.dir, "--json", "--", f"{self.dir}/start.sh"]])
+        script = Path(self.dir, "start.sh").read_text()
+        self.assertIn("COLORTERM=truecolor", script)
+        self.assertNotIn("TERM=xterm-256color", script, "Rex names its own terminal")
+        self.assertFalse([call for call in self.rex.calls if call[0] == "tmux"])
+
+    def test_a_message_is_pasted_whole_then_entered(self):
+        self.start()
+        self.assertTrue(self.agent.deliver(1, "two\nlines")["pasted"])
+        self.assertEqual(self.rex.typed, ["two\nlines", "enter"])
+
+    def test_a_restarted_machine_resumes_in_a_new_server(self):
+        self.start()
+        first = Path(self.dir, "start.sh").read_text().split("--session-id ")[1].split()[0]
+        self.rex.up, self.rex.sessions = False, set()
+        self.assertFalse(self.agent.has_terminal())
+        self.assertEqual(self.start()["terminal"], "resumed")
+        self.assertIn(f"--resume {first}", Path(self.dir, "start.sh").read_text())
+
+    def test_a_rex_that_makes_no_terminal_is_said(self):
+        self.rex.PLACE = {}
+        with self.assertRaisesRegex(RuntimeError, "Rex made no terminal"):
+            self.start()
 
 
 class Join(unittest.TestCase):
