@@ -48,6 +48,11 @@ REX_DEFAULTS = {
     "cloud_link_environment": None,
     "cloud_expiry_hours": 48,  # a linked cloud worker is kept awake until it is retired, or this long after its launch
     "cloud_link_secret": None,  # where athena's own Tailscale credential is, if not ~/.config/athena/tailscale-hq.secret
+    # What a linked cloud worker is given of this Mac (caps/cloudlink/bundle.py), beside the human's CLAUDE.md, skills and notes.
+    "cloud_plugins": [],  # Claude Code plugins installed here, by name
+    "cloud_skip_skills": [],  # skills of the human's that are of no use off this Mac
+    "cloud_mcp_servers": {},  # as in an MCP config's `mcpServers`, with no credential: those are the environment's network secrets
+    "cloud_repos": [],  # checkouts here, by folder name in projects_dir or by path, whose default branch every such worker gets a copy of
     "heavy_slots": 1,  # how many `athena heavy` commands run at once, room allowing
     # How many processes may run past those already running when it starts, before the kernel refuses more: 0 is no limit (kernel/procs.py).
     "heavy_processes": 300,  # a command under `athena heavy`, and all it starts

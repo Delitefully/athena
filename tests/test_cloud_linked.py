@@ -239,6 +239,16 @@ class Messages(Linked):
             cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it")
         self.assertEqual(store.read_dict(store.path("workers", f"{NAME}.json"))["report"]["head"], tip)
 
+    def test_what_it_waits_on_is_recorded_as_a_local_workers_is(self):
+        blocked = {"status": "BLOCKED", "verify": "", "decisions": [], "concerns": []}
+        with mock.patch.object(cloud, "_open_pr", return_value=None):
+            self.assertIsNot(cloudlink.record_report(NAME, self.worker, blocked, "stuck"), False)
+            self.assertNotIn("waiting", store.read_dict(store.path("workers", f"{NAME}.json"))["report"])
+            waits = {**blocked, "waiting": "hq-ask #3\x1b[2J"}
+            self.assertIsNot(cloudlink.record_report(NAME, self.worker, waits, "stuck"), False, "another report than the one that asks")
+            self.assertIs(cloudlink.record_report(NAME, self.worker, waits, "stuck"), False)
+        self.assertEqual((store.read_dict(store.path("workers", f"{NAME}.json"))["state"], store.read_dict(store.path("workers", f"{NAME}.json"))["report"]["waiting"]), ("blocked", "hq-ask #3"))
+
     def test_the_same_report_twice_is_recorded_once(self):
         with mock.patch.object(cloud, "_open_pr", return_value=URL):
             self.assertIsNot(cloudlink.record_report(NAME, self.worker, self.REPORT, "fixed it"), False)
