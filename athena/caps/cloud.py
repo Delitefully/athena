@@ -452,6 +452,16 @@ def look(name, worker, now=None) -> dict:
     return data
 
 
+def _expire(ctx, worker) -> bool:
+    """A linked worker past its time, retired and told to HQ. Its own machine stops by itself at the same time, this Mac up or not."""
+    try:
+        caps.get("retire").retire(ctx, worker["name"])
+    except Exception as exc:  # HQ hears it once an hour at most, by the watch's own way with what keeps failing
+        raise CloudError(f"{worker['name']} is past its time and could not be retired: {exc}")
+    _link().tell_hq(f"cloud worker {worker['name']} was up for {_link().expiry_hours():g} h and was retired; its branch is as it left it")
+    return True
+
+
 def tick(ctx, now):
     """Each live cloud worker's branch, once every LOOK_EVERY seconds. Lines come from the watch's own diff of status."""
     failed = None
@@ -462,6 +472,8 @@ def tick(ctx, now):
         _looked[name] = now
         _revive_pane(ctx, worker, now)
         if _link() and _link().linked(worker):  # a backstop for a window that was closed: its reader lives in the pane
+            if _link().expired(worker, now) and _expire(ctx, worker):
+                continue
             try:
                 _link().tend(worker)
             except Exception:

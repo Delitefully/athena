@@ -476,14 +476,14 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     base = gitops.default_branch(repo)
     link = caps.get("cloudlink")
     linked = bool(link and environment and environment == link.link_environment())
-    text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr, linked=linked, setup=setup)
+    text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr, linked=linked, setup=None if linked else setup)
     record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title,
               "model": model or config.get("model"), "effort": effort or config.get("effort"),
               "backend": None, "label": label_for(name, title, linear, branch), "cloud": True}
     record.update({key: value for key, value in (("goal", goal), ("first_prompt", prompt)) if value})  # a handover gives it again
-    if linked:  # the session's own Claude only keeps the VM awake; the task is the first message of the Claude in its terminal
+    if linked:  # the worker is the Claude in its runner's terminal, which the environment's own hook starts on this same text
         record["link"] = "tailnet"
-        task, text = text, link.keeper_text(name)
+        text = link.first_prompt(repo, {**record, "name": name}, text)
     if no_pr:
         record["no_pr"] = True
     if environment:
@@ -503,7 +503,8 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
             os.replace(old, old.with_name(f"{name}.json.prev"))
         if linked:
             link.forget(name)  # a name used before: nothing of the earlier worker's link is the new one's
-            store.write_text(link.task_file(name), task)
+            link.publish(repo)
+            store.write_text(link.prompt_file(name), text)
         made = cloud.launch(repo, branch, text, environment=environment,
                             **({} if linked else {"model": record["model"], "effort": record["effort"]}))  # a linked one's go to its runner's Claude
     except (cloud.CloudError, gitops.GitError, OSError) as exc:

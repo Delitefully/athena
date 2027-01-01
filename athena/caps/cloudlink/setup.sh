@@ -3,9 +3,10 @@
 # worker"). Paste all of it into the environment's Setup script field at claude.ai/code.
 #
 # It runs as root before Claude starts, and only what it writes to disk survives into a session, so it starts nothing: it installs
-# Tailscale and the join script, and adds a SessionStart hook to the VM's own settings. Claude Code runs that hook at the start of
-# every session and each time a paused one wakes, and it puts the VM on its owner's tailnet in the background, as an ephemeral node
-# tagged tag:athena-cloud: the owner's athena can reach it over SSH, and it can reach nothing.
+# Tailscale and three small programs, and adds two hooks to the VM's own settings. Claude Code runs the SessionStart one at the start
+# of every session and each time a paused one wakes: it puts the VM on its owner's tailnet in the background, as an ephemeral node
+# tagged tag:athena-cloud, which the owner's athena can reach over SSH and which can reach nothing. It runs the UserPromptSubmit one
+# on each prompt: a worker of athena's is started in a terminal, and any other session goes on as if this were not here.
 #
 # The environment also needs: Network access "Limited" with tailscale.com, *.tailscale.com and *.tailscale.io allowed, and one
 # network secret for api.tailscale.com, path /api/v2/oauth/token, header Authorization, prefix Basic, value base64 of
@@ -71,10 +72,42 @@ JOIN
 cat >/usr/local/bin/athena-link-start <<'START'
 #!/bin/bash
 # The SessionStart hook: the join in the background, so a session never waits for it.
+[ -n "$ATHENA_TERMINAL" ] && exit 0
 setsid nohup /usr/local/bin/athena-join >>/var/log/athena-join.log 2>&1 </dev/null &
 exit 0
 START
-chmod 755 /usr/local/bin/athena-join /usr/local/bin/athena-link-start
+cat >/usr/local/bin/athena-prompt <<'PROMPT'
+#!/usr/bin/env python3
+"""The UserPromptSubmit hook. A prompt that athena launched a worker with starts with a line naming that worker and athena's own
+program for this machine, by the hash of its content; the program is fetched from the repository and given the prompt. It starts the
+worker in a terminal here and keeps the session open while that worker is wanted. Any other session is left as it is."""
+import json, os, re, subprocess, sys
+HOME, HEADER = "/var/lib/athena", "athena-worker:"
+if os.environ.get("ATHENA_TERMINAL"):  # the worker's own Claude
+    sys.exit(0)
+raw = sys.stdin.read()
+event = json.loads(raw)
+head = str(event.get("prompt") or "").partition("\n")[0]
+program = os.path.join(HOME, "agent.py")
+if head.startswith(HEADER):
+    ref = json.loads(head[len(HEADER):])["runner"]
+    found = re.fullmatch(r"refs/athena/runner/([0-9a-f]{40,64})", ref)
+    git = ["git", "-C", event["cwd"]]
+    if not found or subprocess.run([*git, "fetch", "-q", "origin", ref]).returncode:
+        print(json.dumps({"decision": "block", "reason": "athena's program for this machine could not be fetched: " + ref}))
+        sys.exit(0)
+    text = subprocess.run([*git, "cat-file", "blob", found[1]], stdout=subprocess.PIPE, check=True).stdout
+    os.makedirs(HOME, exist_ok=True)
+    with open(program, "wb") as f:
+        f.write(text)
+    os.chmod(program, 0o755)
+    if not os.path.lexists("/usr/local/bin/athena"):
+        os.symlink(program, "/usr/local/bin/athena")
+elif not os.path.exists(os.path.join(HOME, "worker.json")):
+    sys.exit(0)
+sys.exit(subprocess.run([sys.executable, program, "session"], input=raw, text=True).returncode)
+PROMPT
+chmod 755 /usr/local/bin/athena-join /usr/local/bin/athena-link-start /usr/local/bin/athena-prompt
 
 python3 - <<'HOOK' >>/var/log/athena-setup.log 2>&1
 import json, os
@@ -84,12 +117,13 @@ try:
         settings = json.load(f)
 except (OSError, ValueError):
     settings = {}
-command = "/usr/local/bin/athena-link-start"
-starts = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
-if not any(hook.get("command") == command for entry in starts for hook in entry.get("hooks") or []):
-    starts.append({"hooks": [{"type": "command", "command": command, "timeout": 20}]})
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(settings, f, indent=2)
+for event, command, timeout in (("SessionStart", "/usr/local/bin/athena-link-start", 20),
+                                ("UserPromptSubmit", "/usr/local/bin/athena-prompt", 30 * 24 * 3600)):
+    entries = settings.setdefault("hooks", {}).setdefault(event, [])
+    if not any(hook.get("command") == command for entry in entries for hook in entry.get("hooks") or []):
+        entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "w") as f:
+    json.dump(settings, f, indent=2)
 HOOK
 exit 0

@@ -329,12 +329,12 @@ class Rebuilt(LinkCase):
         told = [line for line in self.to_hq if "rebuilt" in line]
         self.assertEqual(len(told), 1, self.to_hq)
 
-    def test_the_task_and_the_agent_are_copied_to_it_again(self):
+    def test_the_agent_is_copied_to_it_again(self):
         with self.link._state() as state:
-            state.update(task_sent=1.0, agent=["digest", "100.64.0.7"])
+            state.update(agent=["digest", "100.64.0.7"])
         self.link.receive()
         state = self.link.read()
-        self.assertEqual((state.get("task_sent"), state.get("agent")), (None, None))
+        self.assertIsNone(state.get("agent"))
 
 
 class Wake(LinkCase):
@@ -349,7 +349,7 @@ class Wake(LinkCase):
         self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER)
         self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER + 30)
         self.assertEqual(len(self.fallbacks), 1)
-        self.assertIn("athena-join", self.fallbacks[0])
+        self.assertTrue(self.fallbacks[0].startswith("athena wake"))
         self.assertNotIn("athena send #", self.fallbacks[0], "a wake is no message for the worker's terminal")
         self.assertEqual(len(self.to_hq), 1)
         self.assertIn("w1", self.to_hq[0])

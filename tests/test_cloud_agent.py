@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -265,12 +266,6 @@ class Ensure(Base):
         self.assertLess(script.index("claude --permission-mode"), script.index(f"rm -f {mark}"))
         self.assertLess(script.index(f"rm -f {mark}"), script.index("exec bash -l"))
 
-    def test_the_worker_starts_with_the_sessions_own_environment(self):
-        """The proxy, its certificates and git's settings are the session's: the join saves them, the terminal starts with them."""
-        self.agent.ensure(cwd=self.dir)
-        self.assertIn(f". {self.dir}/session-env", self.script())
-        self.assertLess(self.script().index("session-env"), self.script().index("claude --permission-mode"))
-
     def test_a_running_terminal_is_left_alone(self):
         self.tmux.session = True
         self.assertEqual(self.agent.ensure(cwd=self.dir)["terminal"], "running")
@@ -413,23 +408,117 @@ class Shim(Base):
         self.assertEqual(self.tmux.pasted(), ["line one\nline two"])
         self.assertTrue(self.agent.deliver(1, "line one\nline two")["dup"])  # and the link's own retry of it is not pasted again
 
-    def test_release_leaves_the_mark_the_keepers_hold_looks_for(self):
-        self.call("release")
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "release")))
-        hold = (Path(cloudlink.__file__).parent / "hold.sh").read_text()
-        self.assertIn("/var/lib/athena/release", hold)
-        self.assertEqual(agent.HOME, "/var/lib/athena")
+    def test_athena_asking_over_ssh_never_starts_a_terminal(self):
+        """Only the session's hook has the session's environment: a Claude started over SSH would not be signed in."""
+        code, said = self.call("ensure", "--label", "w1", "--branch", "t/c")
+        self.assertEqual(json.loads(said)["terminal"], "none")
+        self.assertNotIn("new-session", self.tmux.verbs())
+
+
+class Hook(Base):
+    """What the session's prompt hook runs: the worker started on its task, and the machine held, with nobody else there."""
+    GIVEN = {"name": "c", "branch": "t/c", "model": "opus", "effort": "high", "git_name": "Ada", "git_email": "ada@example.com",
+             "runner": "refs/athena/runner/" + "a" * 40, "workdir": "refs/athena/workdir/" + "b" * 40}
+
+    def setUp(self):
+        super().setUp()
+        self.naps, self.during = 0, lambda nap: self.agent.release() if nap > 3 else None
+        self.agent.sleep = self.nap
+
+    def nap(self, seconds):
+        if seconds == agent.HOLD_EVERY:
+            self.naps += 1
+            self.during(self.naps)
+
+    def prompt(self, text):
+        return self.agent.session({"prompt": text, "cwd": self.dir})
+
+    def launch(self, **more):
+        head = json.dumps({**self.GIVEN, "until": time.time() + 48 * 3600, **more})
+        return self.prompt(f"{agent.HEADER} {head}\nFix the thing.\n\nYour goal: it is fixed")
+
+    def test_the_task_goes_to_the_terminals_claude_as_it_is_and_the_line_over_it_to_nobody(self):
+        self.assertEqual(self.launch(), "athena let it go")
+        self.assertEqual(Path(self.dir, "task.txt").read_text(), "Fix the thing.\n\nYour goal: it is fixed")
+        script = Path(self.dir, "start.sh").read_text()
+        self.assertIn("claude --permission-mode auto --model opus --effort high --session-id ", script)
+        self.assertIn("ATHENA_TERMINAL=1", script, "its own prompts are not taken by the hook")
+        asked = [argv for argv, _ in self.tmux.calls]
+        self.assertIn(["git", "-C", self.dir, "config", "user.email", "ada@example.com"], asked)
+        self.assertTrue(any(argv[:1] == ["python3"] and "setup" in argv for argv in asked), "its work folder is made")
+
+    def test_it_holds_until_it_is_let_go(self):
+        self.during = lambda nap: self.agent.release() if nap == 500 else None
+        self.launch()
+        self.assertEqual(self.naps, 500)
+
+    def test_its_time_ends_it_with_a_report_where_hq_finds_it_and_nobody_there(self):
+        now = time.time()
+        with mock.patch.object(agent.time, "time", lambda: now + self.naps * 3600):
+            self.during = lambda nap: None
+            self.assertEqual(self.launch(), "its time was up")
+        self.assertEqual(self.naps, 49)
+        self.assertFalse(self.tmux.session)
+        pushed = [argv for argv, _ in self.tmux.calls if argv[0] == "git" and "commit" in argv]
+        self.assertIn('"status": "BLOCKED"', pushed[0][-1])
+        self.assertIn("with no report filed", self.agent.outbox()[-1]["text"])
+        self.assertEqual(self.prompt("hello"), "this worker is finished")
+
+    def test_time_up_after_a_report_leaves_that_report_last(self):
+        self.agent.post("report", {"report": {"status": "DONE"}})
+        self.agent.expire()
+        self.assertFalse([argv for argv, _ in self.tmux.calls if "commit" in argv])
+
+    def test_a_terminal_that_is_gone_comes_back_on_its_own_conversation(self):
+        def during(nap):
+            if nap == 2:
+                self.tmux.session = False
+            elif nap == 4:
+                self.agent.release()
+        self.during = during
+        self.launch()
+        self.assertEqual(self.tmux.verbs().count("new-session"), 2)
+        self.assertIn("--resume ", Path(self.dir, "start.sh").read_text())
+
+    def test_a_later_prompt_is_a_message_for_the_terminal(self):
+        self.launch()
+        os.remove(Path(self.dir, "release"))
+        for text, pasted in (("check the empty state", "check the empty state"), (agent.sent(1, "two\nlines"), "two\nlines")):
+            self.naps = 0
+            self.prompt(text)
+            self.assertEqual(self.tmux.pasted()[-1], pasted)
+            os.remove(Path(self.dir, "release"))
+        count, until = len(self.tmux.pasted()), json.loads(Path(self.dir, "worker.json").read_text())["until"]
+        for wake in (lambda: self.prompt(agent.WAKE), lambda: self.launch(again=True, until=1.0)):
+            self.naps = 0
+            wake()
+            os.remove(Path(self.dir, "release"))
+        self.assertEqual(len(self.tmux.pasted()), count, "a wake is only a wake")
+        self.assertEqual(json.loads(Path(self.dir, "worker.json").read_text())["until"], until)
+
+    def test_a_rebuilt_machine_starts_the_worker_again(self):
+        self.launch(again=True)
+        self.assertEqual(Path(self.dir, "task.txt").read_text(), "Fix the thing.\n\nYour goal: it is fixed")
+        self.assertIn("new-session", self.tmux.verbs())
+
+    def test_what_goes_wrong_is_said_and_the_sessions_own_claude_still_gets_nothing(self):
+        with mock.patch.object(agent.sys, "stdin", io.StringIO('{"prompt": "athena-worker: {bad", "cwd": "/x"}')), \
+                mock.patch.object(agent.sys, "stdout", io.StringIO()) as out:
+            agent.main(["session"], self.agent)
+        said = json.loads(out.getvalue())
+        self.assertEqual(said["decision"], "block")
+        self.assertIn("could not start its worker", said["reason"])
 
 
 class Join(unittest.TestCase):
-    """join.sh runs on the runner; the name it gives the node has to be the one this side looks for."""
+    """The join in setup.sh runs on the runner; the name it gives the node has to be the one this side looks for."""
     NAMING = ['session=${CLAUDE_CODE_REMOTE_SESSION_ID:-$(hostname)}',
               'name="athena-$(printf \'%s\' "${session#*_}" | tr \'A-Z\' \'a-z\' | tr -cd \'a-z0-9-\' | cut -c1-50)"']
 
     def test_the_runner_names_its_node_as_this_side_expects(self):
         """The test sandbox runs no shell, so the script's two naming lines are pinned here word for word and their steps
         redone in Python: whoever changes one side changes this, and sees the other."""
-        script = (Path(cloudlink.__file__).parent / "join.sh").read_text()
+        script = (Path(cloudlink.__file__).parent / "setup.sh").read_text()
         self.assertEqual([line for line in script.splitlines() if line.startswith(("session=", "name="))], self.NAMING)
         for session in ("cse_01AbCdEfGh2345", "session_01AbCdEfGh2345", "session_01Ab_Cd-Ef.Gh" + "x" * 60):
             tail = session.split("_", 1)[1]                                    # ${session#*_}
@@ -437,7 +526,7 @@ class Join(unittest.TestCase):
             self.assertEqual("athena-" + kept[:50], cloudlink.node_name(session))  # cut -c1-50
 
     def test_the_token_and_the_key_are_never_on_a_command_line(self):
-        script = (Path(cloudlink.__file__).parent / "join.sh").read_text()
+        script = (Path(cloudlink.__file__).parent / "setup.sh").read_text()
         self.assertNotRegex(script, r'Bearer \$token|--auth-key="?\$key')
         self.assertIn("--auth-key=file:", script)
 
@@ -457,9 +546,10 @@ class CommitsAsTheHuman(Base):
 
 
 class EnvironmentSetup(unittest.TestCase):
-    """The script pasted into the cloud environment: the VM joins by a hook of its own, and no model is asked to do it."""
+    """The script pasted into the cloud environment: no model is asked to do any of the link's work."""
     def setUp(self):
         self.script = (Path(cloudlink.__file__).parent / "setup.sh").read_text()
+        self.home = tempfile.mkdtemp()
 
     def part(self, mark):
         return self.script.split(f"<<'{mark}'", 1)[1].split("\n", 1)[1].split(f"\n{mark}\n", 1)[0] + "\n"
@@ -468,22 +558,40 @@ class EnvironmentSetup(unittest.TestCase):
         for text in (self.script, self.part("JOIN"), self.part("START")):
             done = subprocess.run(["bash", "-n"], input=text, capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
+        compile(self.part("PROMPT"), "athena-prompt", "exec")
 
-    def test_the_hook_joins_the_settings_there_once(self):
-        with tempfile.TemporaryDirectory() as home:
-            path = Path(home) / ".claude" / "settings.json"
-            path.parent.mkdir()
-            path.write_text(json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": []}]}}))
-            for _ in range(2):
-                subprocess.run([sys.executable, "-c", self.part("HOOK")], env={**os.environ, "HOME": home}, check=True)
-            held = json.loads(path.read_text())
+    def test_the_hooks_join_the_settings_there_once(self):
+        path = Path(self.home) / ".claude" / "settings.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": []}]}}))
+        for _ in range(2):
+            subprocess.run([sys.executable, "-c", self.part("HOOK")], env={**os.environ, "HOME": self.home}, check=True)
+        held = json.loads(path.read_text())
         self.assertEqual((held["model"], held["hooks"]["Stop"]), ("x", [{"hooks": []}]))
-        self.assertEqual([hook["command"] for entry in held["hooks"]["SessionStart"] for hook in entry["hooks"]],
-                         ["/usr/local/bin/athena-link-start"])
+        hooks = {event: [hook for entry in held["hooks"][event] for hook in entry["hooks"]] for event in ("SessionStart", "UserPromptSubmit")}
+        self.assertEqual([hook["command"] for hook in hooks["SessionStart"]], ["/usr/local/bin/athena-link-start"])
+        self.assertEqual([hook["command"] for hook in hooks["UserPromptSubmit"]], ["/usr/local/bin/athena-prompt"])
+        self.assertGreater(hooks["UserPromptSubmit"][0]["timeout"], 48 * 3600, "Claude Code would cancel it after ten minutes")
+
+    def hook(self, prompt, **env):
+        """The prompt's hook as the VM runs it, its folder moved into a temp one."""
+        code = self.part("PROMPT").replace("/var/lib/athena", self.home).replace("/usr/local/bin/athena", f"{self.home}/athena")
+        return subprocess.run([sys.executable, "-c", code], input=json.dumps({"prompt": prompt, "cwd": self.home}), capture_output=True, text=True,
+                              env={**os.environ, **env})
+
+    def test_a_session_that_is_no_workers_and_the_workers_own_claude_are_left_alone(self):
+        for prompt, env in (("hello", {}), ("athena-worker: {}", {"ATHENA_TERMINAL": "1"})):
+            done = self.hook(prompt, **env)
+            self.assertEqual((done.returncode, done.stdout), (0, ""), prompt)
+
+    def test_it_runs_only_a_program_named_by_its_hash(self):
+        for ref in ("refs/heads/main", "refs/athena/runner/../../heads/x", "--upload-pack=x"):
+            said = json.loads(self.hook("athena-worker: " + json.dumps({"runner": ref})).stdout)
+            self.assertEqual(said["decision"], "block")
+        self.assertFalse(os.path.exists(f"{self.home}/agent.py"))
 
     def test_no_key_and_nothing_of_the_sessions_environment_is_written_down(self):
         self.assertNotIn("export -p", self.script)
-        self.assertNotIn("env >", self.script)
         self.assertNotRegex(self.script, r"tskey-|Basic [A-Za-z0-9+/=]{12}")
 
 

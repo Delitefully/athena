@@ -3,7 +3,7 @@
 it too, as `athena report` and `athena msg`. Standard library only, and nothing from the rest of athena: it has to run alone.
 
 It keeps three things in its folder (/var/lib/athena), each change under one lock, as several callers come at once (the link,
-the keeper passing a message on, the worker's own commands):
+the session's prompt hook, the worker's own commands):
 
 - the worker's terminal: one tmux session, `athena`, running Claude Code as it runs on a laptop. `ensure` starts it on the task
   the first time, under a session id of its own, and resumes that id after that, which is every time the VM comes back from a
@@ -21,6 +21,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -32,6 +33,11 @@ SESSION = "athena"
 READER_QUIET = 150  # seconds without a read of the outbox after which the link counts as down: the watch alone reads once a minute
 READY = ("auto mode on", "? for shortcuts", "bypass permissions on", "accept edits on", "plan mode on", "manual mode on")
 FIRST_RUN = ("Choose the text style", "Press Enter to continue")  # a new VM's Claude shows these once, before any prompt
+HEADER = "athena-worker:"  # starts the one line over a worker's task that is for this program
+WAKE = "athena wake"  # a prompt that only brings the machine back; so does a worker's first one sent `again`, to a machine that knows it
+HOLD_EVERY = 5
+JOIN_EVERY = 300
+_SENT = re.compile(r"athena send #(\d+)\n(.*)", re.S)
 STATUSES = ("DONE", "DONE_WITH_CONCERNS", "IN_PROGRESS", "NEEDS_CONTEXT", "BLOCKED")
 PASSING = ("DONE", "DONE_WITH_CONCERNS")
 CLAUDE = "claude --permission-mode auto"
@@ -48,6 +54,11 @@ def _run(argv, input=None):
     except subprocess.TimeoutExpired:
         return 124, f"{argv[0]}: timed out"
     return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def sent(seq, text) -> str:
+    """A message for the terminal as it goes through the session's own prompt, when the link is down."""
+    return f"athena send #{seq}\n{text}"
 
 
 class Agent:
@@ -251,11 +262,13 @@ class Agent:
         return False
 
     def ensure(self, cwd=None, task_file=None, label=None, branch=None, git_name=None, git_email=None, model=None,
-               effort=None) -> dict:
+               effort=None, start=True) -> dict:
         """The terminal, running. Started on the task the first time, resumed after that; what waited is pasted in. A terminal
         that is already there is not touched: no key is pressed in it. What is committed in the checkout, a report among it, is
         under the human's name, `git_name` and `git_email`: a VM's git is set up as Claude, which a repository may refuse. Claude runs on
-        `model` and `effort`, and again on those after a pause: with neither it takes a default of the VM's, which was Haiku."""
+        `model` and `effort`, and again on those after a pause: with neither it takes a default of the VM's, which was Haiku.
+        Without `start`, as athena asks over SSH, one that isn't there is only said to be missing: what starts it is the session's
+        hook, which has the session's environment."""
         self.ident()  # made before the lock below is taken: it takes the lock itself the first time
         with self._locked():
             state = self._read("terminal.json", {})
@@ -267,23 +280,24 @@ class Agent:
                     self._write("terminal.json", {**state, "branch": branch})
                 went = self._settle(self._inbox())
                 return {"terminal": "running", "ready": self.at_prompt(), "pasted": went, "runner": self.ident()}
+            if not start:
+                return {"terminal": "none", "ready": False, "pasted": 0, "runner": self.ident()}
             cwd = cwd or state.get("cwd") or _repo_dir()
             task_file = task_file or state.get("task_file")
             resume = state.get("claude_session") if state.get("started") else None
             session = resume or str(uuid.uuid4())
             model, effort = model or state.get("model"), effort or state.get("effort")
             claude = CLAUDE + "".join(f" --{key} {shlex.quote(value)}" for key, value in (("model", model), ("effort", effort)) if value)
-            if resume:  # its own conversation by id: the keeper's is in the same folder, and newer
+            if resume:  # its own conversation by id: the session has one in the same folder
                 line = f"{claude} --resume {session} || {claude}"
             elif task_file:
                 line = f'{claude} --session-id {session} "$(cat {shlex.quote(task_file)})"'
             else:
                 line = f"{claude} --session-id {session}"
             with open(self._path("start.sh"), "w") as f:
-                f.write(f"#!/bin/bash\n# written by athena's agent: the worker's Claude, as it runs on a laptop, with the session's own\n"
-                        f"# environment (its proxy, certificates and git settings), which `athena-join` saved\n"
-                        f"[ -r {self._path('session-env')} ] && . {self._path('session-env')}\n"
-                        f"cd {shlex.quote(cwd)}\nexport TERM=xterm-256color LANG=${{LANG:-C.UTF-8}}\n"
+                f.write(f"#!/bin/bash\n# written by athena's agent: the worker's Claude, as it runs on a laptop, in the environment of the\n"
+                        f"# session whose hook started it (its proxy, certificates and git settings)\n"
+                        f"cd {shlex.quote(cwd)}\nexport TERM=xterm-256color LANG=${{LANG:-C.UTF-8}} ATHENA_TERMINAL=1\n"
                         f"touch {self._path('claude.running')}\n{line}\nrm -f {self._path('claude.running')}\nexec bash -l\n")
             os.chmod(self._path("start.sh"), 0o755)
             with contextlib.suppress(OSError):  # a mark left by a pause: this start makes its own
@@ -301,8 +315,94 @@ class Agent:
             return {"terminal": "resumed" if resume else "started", "ready": ready, "pasted": self._settle(self._inbox()),
                     "runner": self.ident()}
 
+    # The session's own prompt hook: the worker started, and the machine held
+
+    def session(self, event) -> str:
+        """What the UserPromptSubmit hook runs (setup.sh), with the event it was given. The session's prompt is a worker's task: it goes to
+        a Claude in the terminal here, and never to the session's own. A later one is a message for that Claude. Then this stays, and
+        as a session whose prompt is still being taken is not idle, its VM is not paused: until athena lets go or the worker's time is
+        up. Nothing of it needs the Mac. Another prompt sent to the session meanwhile waits for that. Returns why it ended, which the
+        session shows."""
+        prompt, cwd = str(event.get("prompt") or ""), event.get("cwd")
+        head, _, rest = prompt.partition("\n")
+        new = head.startswith(HEADER)
+        if new:
+            given = json.loads(head[len(HEADER):])
+            new = not (given.get("again") and self._read("worker.json", None))
+        if new:
+            with open(self._path("task.txt"), "w") as f:
+                f.write(rest)
+            self._write("worker.json", given)
+            self._set_up(cwd, given)
+        worker = self._read("worker.json", {})
+        if time.time() > worker.get("until", 0) or os.path.exists(self._path("release")):
+            return "this worker is finished"
+        keys = {key: worker.get(key) for key in ("branch", "git_name", "git_email", "model", "effort")}
+        keys.update(cwd=cwd, task_file=self._path("task.txt"), label=worker.get("name"))
+        self.ensure(**keys)
+        if not head.startswith(HEADER) and not prompt.startswith(WAKE):
+            numbered = _SENT.fullmatch(prompt)
+            if numbered:
+                self.deliver(int(numbered[1]), numbered[2])
+            else:
+                self.say(prompt)
+        return self.hold(worker["until"], lambda: self.ensure(**keys))
+
+    def _set_up(self, cwd, given):
+        """The work folder and its guard (cloud/workdir.py), as an unlinked worker is told to do by hand."""
+        folder = os.path.join(cwd, ".athena")
+        os.makedirs(folder, exist_ok=True)
+        code, said = self.run(["git", "-C", cwd, "fetch", "-q", "origin", given["workdir"]])
+        if code == 0:
+            code, said = self.run(["git", "-C", cwd, "cat-file", "blob", "FETCH_HEAD"])
+        if code != 0:
+            raise RuntimeError(f"its work folder's helper could not be fetched: {said.strip()[-200:]}")
+        with open(os.path.join(folder, "workdir.py"), "w") as f:
+            f.write(said)
+        code, said = self.run(["python3", os.path.join(folder, "workdir.py"), "setup", "--name", given["name"], "--branch", given["branch"],
+                               "--git-name", given["git_name"], "--git-email", given["git_email"]])
+        if code != 0:
+            raise RuntimeError(f"its work folder could not be set up: {said.strip()[-200:]}")
+
+    def say(self, text):
+        """A message that came with no number: typed at the session's own page. In the terminal as soon as its prompt is there."""
+        with self._locked():
+            state = self._inbox()
+            state["waiting"].append({"seq": state["cursor"], "text": text})
+            self._write("inbox.json", state)
+            self._settle(state)
+
+    def hold(self, until, again=lambda: None) -> str:
+        """`again` brings back a terminal that is gone."""
+        joined = time.time()
+        while True:
+            if os.path.exists(self._path("release")):
+                return "athena let it go"
+            if time.time() > until:
+                self.expire()
+                return "its time was up"
+            if time.time() - joined > JOIN_EVERY:  # a tailnet that dropped this machine: it is back by itself when the Mac is
+                joined = time.time()
+                self.run(["athena-join"])
+            if self.has_terminal():
+                self.settle()
+            else:
+                again()
+            self._write("held.json", {"at": time.time(), "until": until})
+            self.sleep(HOLD_EVERY)
+
+    def expire(self):
+        """Its time is up, and nobody has to be there to say so: what HQ finds later is on its branch and in the outbox."""
+        reported = any(entry.get("kind") == "report" for entry in self._entries())
+        self.post("msg", {"text": "my time is up, so this machine shuts down now" + ("" if reported else ", with no report filed")})
+        if not reported:
+            self.commit_report({"status": "BLOCKED", "verify": "", "decisions": [], "concerns": ["its time was up before it reported"],
+                                "summary": "The worker's time was up before it filed a report."})
+        self.release()
+        self._tmux("kill-session", "-t", SESSION)
+
     def release(self):
-        """athena lets the keeper go: its `athena-hold` sees this file and ends."""
+        """athena lets the machine go: `hold` sees this file and ends."""
         with open(self._path("release"), "w") as f:
             f.write(str(time.time()))
 
@@ -371,6 +471,7 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("--git-email")
     p.add_argument("--model")
     p.add_argument("--effort")
+    sub.add_parser("session", help="what the session's prompt hook runs")
     sub.add_parser("release")
     sub.add_parser("status")
     args = parser.parse_args(argv)
@@ -402,7 +503,13 @@ def main(argv=None, agent=None) -> int:
         print("already there: nothing pasted" if out["dup"] else "passed on" if out["pasted"] else "kept until its turn at the prompt")
     elif args.verb == "ensure":
         print(json.dumps(agent.ensure(args.cwd, args.task_file, args.label, args.branch, args.git_name, args.git_email,
-                                      args.model, args.effort)))
+                                      args.model, args.effort, start=False)))
+    elif args.verb == "session":
+        try:
+            why = agent.session(json.load(sys.stdin))
+        except Exception as exc:  # the session's own Claude is never given the prompt instead: what went wrong is said there
+            why = f"athena could not start its worker: {exc}"
+        print(json.dumps({"decision": "block", "reason": why}))
     elif args.verb == "release":
         agent.release()
         print("released")

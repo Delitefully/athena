@@ -28,21 +28,22 @@ HELPER = store.ROOT / "cloud" / "workdir.py"
 FOLDER = ".athena"
 OWN = ("workdir.py", "worker.json", "started", "packed.json", "handover.json", ".gitignore")  # athena's own files there, cloud/workdir.py's list
 REFS = "refs/athena/workdir/"
+RUNNER_REFS = "refs/athena/runner/"
 RECORD = "record.json"  # in what comes back, beside the folder
 UNPACKED = 64 << 20  # the most a handover may unpack to; cloud/workdir.py packs at most half of it
 _PART = re.compile(r"^ATHENA-HANDOVER (\w+) ([0-9a-f]{16}) (\d+)/(\d+) ([A-Za-z0-9+/=]+)$", re.M)
 
 
-def helper_ref(repo) -> str:
-    """Where the helper is on origin: named by its content, so what a worker was told to fetch never changes under it."""
-    return REFS + gitops.git(repo, "hash-object", "--stdin", stdin=HELPER.read_text())
+def helper_ref(repo, path=HELPER, under=REFS) -> str:
+    """Where a file of athena's is on origin: named by its content, so what a worker was told to fetch never changes under it."""
+    return under + gitops.git(repo, "hash-object", "--stdin", stdin=path.read_text())
 
 
-def publish(repo):
-    """The helper on origin, for the VM to fetch. A file alone: nothing is committed."""
-    ref = helper_ref(repo)
+def publish(repo, path=HELPER, under=REFS):
+    """The helper, or another file, on origin for the VM to fetch. A file alone: nothing is committed."""
+    ref = helper_ref(repo, path, under)
     if not gitops.git(repo, "ls-remote", "origin", ref, fetches=True, timeout=60):
-        blob = gitops.git(repo, "hash-object", "-w", "--stdin", stdin=HELPER.read_text())
+        blob = gitops.git(repo, "hash-object", "-w", "--stdin", stdin=path.read_text())
         try:
             gitops.git(repo, "push", "--quiet", "origin", f"{blob}:{ref}", fetches=True)
         except gitops.GitError:  # another worker's launch put it there meanwhile, the same file by its name
@@ -58,12 +59,14 @@ def setup_command(repo, name, branch, late=False) -> str:
                                                                 "--git-email", who["email"]]) + (" --late" if late else ""))
 
 
-def rule(setup) -> str:
-    """The rule as the worker's first message says it. `setup` is its `setup_command`."""
+def rule(setup=None) -> str:
+    """The rule as the worker's first message says it. `setup` is its `setup_command`; None when its machine has run that already."""
+    start = (f"Before anything else, run this in the checkout: `{setup}`. It makes the folder and a hook that refuses writes outside, and "
+             f"sets the name and email this checkout commits under, which are" if setup else
+             "A hook refuses writes outside it. The name and email this checkout commits under are")
     return (f"Keep every work item (notes, reports, scripts, screenshots, research, drafts) inside your work folder, which is this "
             f"checkout. What belongs in no PR goes in `{FOLDER}/`, which git ignores, and never a secret. Only temporary files (/tmp) "
-            f"and tool caches may be elsewhere. Before anything else, run this in the checkout: `{setup}`. It makes the folder and a "
-            f"hook that refuses writes outside, and sets the name and email this checkout commits under, which are your owner's: "
+            f"and tool caches may be elsewhere. {start} your owner's: "
             f"commit as that, and don't change it. Before each report, run `python3 {FOLDER}/workdir.py outside`: it lists what was "
             f"written outside. Move those in, and name any that is left in your report's \"outside\".")
 

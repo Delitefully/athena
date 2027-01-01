@@ -265,7 +265,7 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         link = ctx.cap("cloudlink")
         if link and link.linked(worker):
             raise HandoverError(f"{name} is a linked cloud worker: its conversation is in a terminal on its runner, and the session a "
-                                f"handover would bring over is its keeper's, which did none of the work. Its window is that terminal "
+                                f"handover would bring over was never given anything. Its window is that terminal "
                                 f"already; to go on here, retire it and spawn a local worker on {worker.get('branch')}. Its "
                                 f"{_cloudwork.FOLDER}/ notes are only on its runner and go with it: ask it first for what must be kept")
         if not worker.get("cloud_session"):
