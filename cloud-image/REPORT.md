@@ -81,7 +81,7 @@ Anthropic keeps the setup result only if the script ends within about five minut
 | chromium | absent under that name | | `command -v chromium chromium-browser` |
 | chromedriver | present | 159.0.8154.36 | `chromedriver --version` |
 | playwright (Node) | present | 1.63.0 | `playwright --version` |
-| playwright browsers | Chromium and its headless shell, build 1243. No Firefox or WebKit | 159 | `ls /opt/pw-browsers` |
+| playwright browsers | Chromium and its headless shell, build 1243. No Firefox or WebKit | 159 | `ls "$PLAYWRIGHT_BROWSERS_PATH"` |
 | playwright (Python) | absent | | `python3 -c 'import playwright'` |
 | node | present | 22.24.0, and 24.24.0 in `/opt/node24/bin` | `node --version` |
 | npm | present | 10.9.9 | `check-tools` |
