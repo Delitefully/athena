@@ -1046,15 +1046,16 @@ def _pane_run(args):
 def _serve_linked(name) -> int:
     """A linked worker's tab: the terminal its runner holds, for as long as it is live. A connection that drops is taken up again where
     it was; until the first one, why there is none yet."""
-    link, terminal, said = _link(), tab.Tab(), None
+    link, terminal, said, relayed = _link(), tab.Tab(), None, threading.Event()
     threading.Thread(target=link.follow, args=(name,), daemon=True).start()  # its messages to HQ, as they are posted
+    threading.Thread(target=link.relay.keep, args=(name, relayed), daemon=True).start()
     with tab.raw(terminal):
         while True:
             worker = {**(ledger.get(name) or {}), "name": name}
             if worker.get("state") != "live":
                 return 0
             try:
-                link.ensure(name)
+                link.ensure(name, relayed=relayed)
                 terminal.follow(link.ssh_argv(link.node_of(worker), ["python3", link.AGENT, "pipe"]))
             except (link.LinkError, OSError) as exc:
                 if terminal.id is None and str(exc) != said:

@@ -7,7 +7,8 @@ before any model does, gives it to the Claude it starts in that terminal, and on
 and none of it needs this Mac once the session is launched. The VM joins the
 owner's tailnet as an ephemeral, tagged node (`tag:athena-cloud`), and athena joins as `tag:athena-hq` with a Tailscale of its own
 in userspace mode: nothing listens on this Mac, and nothing here needs root. The access rules let athena reach a runner's SSH and
-nothing else, and let a runner reach nothing.
+nothing else, and let a runner reach nothing. One thing of this Mac is lent to it over that SSH, when the config says so: the knowledge graph's
+MCP server, through a relay that keeps the sign-in here (relay.py).
 
 - The worker's window is an ordinary tab of the human's Rex, in its repo's session beside the local workers' (tab.py). The runner holds
   the terminal and sends what its program prints, byte for byte, over SSH; Rex here draws it and keeps what scrolled off. When the
@@ -42,7 +43,7 @@ from pathlib import Path
 from athena.cli import UserError
 from athena.caps import _cloudwork
 from athena.caps._cloudlive import plain
-from athena.caps.cloudlink import agent, answers, bundle
+from athena.caps.cloudlink import agent, answers, bundle, relay
 from athena.kernel import bus, caps, config, gitops, inbox, ledger, store
 from athena.kernel.backend import Place
 
@@ -58,6 +59,7 @@ RETRY = 3  # seconds between tries while the stream is down
 WAIT = 5  # how often the status view is redrawn while detached
 SENDER = "athena-cloud"
 SSH_TIMEOUT = 25
+RELAY_WAIT = 15  # the most seconds a worker's home bundle waits for the relay to be up
 WAKE_AFTER = 90  # seconds a runner may be off the tailnet before its session is woken: a join after a launch takes under a minute
 NEVER_AFTER = 600  # seconds after which one that never joined is taken not to: a first session after a new setup script builds for minutes
 WAKE_BACKOFF = (300, 600, 1200)  # how long until it is woken again if it stays away, each time; after the last, no more
@@ -135,19 +137,24 @@ def known_hosts(node) -> str:
     return "".join(f"{node['ip']} {key}\n" for key in node.get("host_keys") or [])
 
 
-def ssh_argv(node, command, tty=False, home=None) -> list:
+def ssh_argv(node, command, tty=False, home=None, to_relay=None) -> list:
     """SSH to the runner through athena's own Tailscale, its host key checked against the one the tailnet gives for that node. One
-    connection is kept and shared (ControlMaster), so a message costs a round trip, not a handshake."""
+    connection is kept and shared (ControlMaster), so a message costs a round trip, not a handshake.
+
+    `to_relay` names the relay's socket in `home` (relay.py), and makes the one connection that forwards anything: the runner's 127.0.0.1:7471 to it. It is
+    its own, so the port goes when it does. ClearAllForwardings would clear that too, so no config file is read, and none adds another."""
     home = home or run_dir()
 
     def path(name):  # SSH reads an option's value as words, so a path with a space in it is quoted
         return f'"{home}/{name}"' if re.search(r"\s", str(home)) else f"{home}/{name}"
     options = [f"ProxyCommand={shlex.quote(tool('tailscale'))} " + shlex.quote(f"--socket={home}/tailscaled.sock") + " nc %h %p", "StrictHostKeyChecking=yes",
-               f"UserKnownHostsFile={path('known_hosts-' + node['name'])}", "ControlMaster=auto", f"ControlPath={path('cm-%C')}",
-               "ControlPersist=120", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=2", "BatchMode=yes",
-               "ForwardAgent=no", "ClearAllForwardings=yes",  # nothing of this Mac goes to a machine the worker's Claude is root on
-               "LogLevel=ERROR"]
-    return ["ssh", *(part for option in options for part in ("-o", option)), *(["-tt"] if tty else []),
+               f"UserKnownHostsFile={path('known_hosts-' + node['name'])}", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=2",
+               "BatchMode=yes", "ForwardAgent=no", "LogLevel=ERROR"]
+    if to_relay:
+        options += ["ExitOnForwardFailure=yes", f"RemoteForward={relay.HOST}:{relay.PORT} {path(to_relay)}"]
+    else:  # nothing of this Mac goes to a machine the worker's Claude is root on
+        options += ["ClearAllForwardings=yes", "ControlMaster=auto", f"ControlPath={path('cm-%C')}", "ControlPersist=120"]
+    return ["ssh", *(["-F", "none"] if to_relay else []), *(part for option in options for part in ("-o", option)), *(["-tt"] if tty else []),
             f"root@{node['ip']}", shlex.join(command)]
 
 
@@ -620,7 +627,7 @@ def forget(name):
     Link(name, {"name": name}).forget()
     if progress := caps.get("progress"):
         progress.fresh(name)
-    for target in (prompt_file(name), store.path("run", f"cloudlink-measure-{name}.json")):
+    for target in (prompt_file(name), store.path("run", f"cloudlink-measure-{name}.json"), relay.socket_at(name)):
         target.unlink(missing_ok=True)
 
 
@@ -743,9 +750,9 @@ def _digest() -> str:
     return hashlib.sha256(AGENT_SOURCE.read_text().encode()).hexdigest()[:16]
 
 
-def ensure(name, worker=None, link=None) -> dict:
+def ensure(name, worker=None, link=None, relayed=None) -> dict:
     """The runner ready for its window: the agent there (copied when it changed), the worker's Claude running in its terminal (on
-    its task the first time, resumed after a pause), and anything queued sent."""
+    its task the first time, resumed after a pause), and anything queued sent. `relayed` is set while the relay can be reached."""
     worker = {**(worker or ledger.get(name) or {}), "name": name}
     link = link or link_for(name, worker)
     try:
@@ -781,6 +788,8 @@ def ensure(name, worker=None, link=None) -> dict:
         held["agent"] = [digest, node["ip"]]
     if worker.get("environment") and "setup" in answer:
         note_script(worker["environment"], answer["setup"], float(worker.get("spawned") or 0), joined=True)
+    if relayed and relay.wanted() and link.read().get("home") != link.read().get("runner"):
+        relayed.wait(RELAY_WAIT)  # its Claude looks for its MCP servers as it starts, which is when the bundle is there
     bundle.send(worker, link, node, answer.get("setup_failed") or ())  # its Claude's start waits for it
     bundle.start_copies(worker, link, node)
     try:
