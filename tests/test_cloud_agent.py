@@ -411,6 +411,15 @@ class Holder(unittest.TestCase):
             agent.main(["state", state], here)
             self.until(drawn, f"\x1b]7501;state={state}:app=claude-code\x1b\\".encode())
 
+    def test_a_resize_in_the_middle_of_a_write_does_not_stop_it(self):
+        tab_ = tab.Tab(out=1)
+        tab_.far = mock.Mock()
+        tab_.far.stdin.write.side_effect = lambda data: tab_.resize() if data[:1] == b"i" else None  # a signal lands inside it
+        done = threading.Thread(target=tab_.typed, args=(b"x",), daemon=True)
+        done.start()
+        done.join(3)
+        self.assertFalse(done.is_alive(), "it waited for itself")
+
     def test_the_window_sets_the_size(self):
         self.start("sleep 0.5; stty size; sleep 30\n")
         with mock.patch.object(tab.shutil, "get_terminal_size", return_value=os.terminal_size((123, 45))):
@@ -539,7 +548,7 @@ class Hook(Base):
 
     def launch(self, **more):
         head = json.dumps({**self.GIVEN, "until": self.now + 48 * 3600, **more})
-        return self.prompt(f"{agent.HEADER} {head}\nFix the thing.\n\nYour goal: it is fixed")
+        return self.prompt(f"{agent.HEADER} {head}\n{agent.ALONE}\nFix the thing.\n\nYour goal: it is fixed")
 
     def test_the_task_goes_to_the_terminals_claude_as_it_is_and_the_line_over_it_to_nobody(self):
         self.assertIn("in its terminal", self.launch())
@@ -586,6 +595,15 @@ class Hook(Base):
         self.agent.awake()
         self.assertEqual(len(self.terminal.starts), 2)
         self.assertIn("--resume ", Path(self.dir, "start.sh").read_text())
+        self.assertNotIn(agent.GO_ON, Path(self.dir, "start.sh").read_text(), "it was not at work")
+
+    def test_one_cut_off_at_work_is_told_to_go_on(self):
+        """Seen in review: resumed with no word, it sat at its prompt with its task half done, and nobody there to say so."""
+        self.launch()
+        agent.main(["state", "working"], self.agent)
+        self.terminal.session = False
+        self.agent.awake()
+        self.assertRegex(Path(self.dir, "start.sh").read_text(), r"--resume \S+ '" + re.escape(agent.GO_ON) + "'")
 
     def test_a_later_prompt_is_a_message_for_the_terminal(self):
         self.launch()
@@ -676,6 +694,8 @@ class EnvironmentSetup(unittest.TestCase):
         self.assertEqual([hook["command"] for hook in hooks["SessionStart"]], ["/usr/local/bin/athena-link-start"])
         self.assertEqual([hook["command"] for hook in hooks["UserPromptSubmit"]], ["/usr/local/bin/athena-prompt"])
         self.assertGreater(held["hooks"]["Stop"][1]["hooks"][0]["timeout"], agent.AWAKE_EVERY + 60)
+        self.assertEqual(held["env"]["CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"], "0", "seen live: without it, no word after the ninth")
+        self.assertEqual([hook.get("onFailure") for hook in hooks["UserPromptSubmit"]], ["block"], "a task whose hook fails goes to no model")
 
     def hook(self, prompt, **env):
         """The prompt's hook as the VM runs it, its folder moved into a temp one."""

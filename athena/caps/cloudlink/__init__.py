@@ -54,6 +54,7 @@ WAIT = 5  # how often the status view is redrawn while detached
 SENDER = "athena-cloud"
 SSH_TIMEOUT = 25
 WAKE_AFTER = 90  # seconds a runner may be off the tailnet before its session is woken: a join after a launch takes under a minute
+NEVER_AFTER = 600  # seconds after which one that never joined is taken not to: a first session after a new setup script builds for minutes
 WAKE_BACKOFF = (300, 600, 1200)  # how long until it is woken again if it stays away, each time; after the last, no more
 UP_RETRY = 300  # how often the watch's own look tries to bring athena's node up while it is down
 _tried = {}
@@ -289,7 +290,7 @@ def first_prompt(repo, worker, task) -> str:
     head = {"name": worker["name"], "branch": worker["branch"], "model": worker.get("model"), "effort": worker.get("effort"),
             "git_name": who["name"], "git_email": who["email"], "until": time.time() + expiry_hours() * 3600,
             "runner": _cloudwork.helper_ref(repo, AGENT_SOURCE, _cloudwork.RUNNER_REFS), "workdir": _cloudwork.helper_ref(repo)}
-    return f"{agent.HEADER} {json.dumps(head)}\n{task}"
+    return f"{agent.HEADER} {json.dumps(head)}\n{agent.ALONE}\n{task}"
 
 
 def prompt_file(name) -> Path:
@@ -406,7 +407,8 @@ class Link:
             wakes, last = int(state.get("wakes") or 0), state.get("woke") or 0
             most = len(WAKE_BACKOFF) + 1  # wakes in all: one at the threshold, one after each wait
             act = None
-            if state.get("gave_up") or now - since < WAKE_AFTER:
+            joined = bool(state.get("runner"))
+            if state.get("gave_up") or now - since < (WAKE_AFTER if joined else NEVER_AFTER):
                 pass
             elif wakes == 0 or (wakes < most and now - last >= WAKE_BACKOFF[wakes - 1]):
                 act = "wake"
@@ -414,7 +416,14 @@ class Link:
             elif wakes >= most and now - last >= WAKE_BACKOFF[-1]:
                 act = "stop"
                 state["gave_up"] = True
+            if act and not joined:
+                act = "never"
+                state["gave_up"] = True
         away = f"cloud worker {self.name}'s runner has been off the tailnet for {int(now - since)}s"
+        if act == "never":  # sending it its task again would only give it to whoever had it the first time
+            self.to_hq(f"cloud worker {self.name} never started: its machine has not joined the tailnet in {int(now - since)}s. Is athena's setup "
+                       f"script (athena/caps/cloudlink/setup.sh) in its cloud environment, as it is now? Look at its session, then retire it")
+            return
         if act == "stop":
             self.to_hq(f"{away}, and {wakes} wakes did not bring it back: athena stopped waking it ({plain(why)[:160]}). Look at "
                        f"its session; `athena send` still reaches it that way")

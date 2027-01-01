@@ -339,7 +339,24 @@ class Rebuilt(LinkCase):
 
 
 class Wake(LinkCase):
-    """A runner that stays off the tailnet was paused: its keeper stopped holding. Nobody has to notice: the session is woken."""
+    """A runner that stays off the tailnet was paused. Nobody has to notice: the session is woken."""
+    def setUp(self):
+        super().setUp()
+        with self.link._state() as state:
+            state["runner"] = "r1"  # it was there before
+
+    def test_one_that_never_joined_is_said_and_its_task_is_not_sent_again(self):
+        """Seen in review: with the setup script not in the environment, the session's own model had the task, and was sent it four times."""
+        with self.link._state() as state:
+            state["runner"] = None
+        for later in (0, cloudlink.WAKE_AFTER, cloudlink.NEVER_AFTER - 1):
+            self.link.missing("not on the tailnet yet", now=1000 + later)
+        self.assertEqual((self.fallbacks, self.to_hq), ([], []), "a first machine may take minutes to build")
+        for later in (0, 3600):
+            self.link.missing("not on the tailnet yet", now=1000 + cloudlink.NEVER_AFTER + later)
+        self.assertEqual((self.fallbacks, len(self.to_hq)), ([], 1))
+        self.assertIn("setup.sh", self.to_hq[0])
+
     def test_a_runner_missing_for_a_moment_is_only_waited_for(self):
         self.link.missing("not on the tailnet yet", now=1000)
         self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER - 1)

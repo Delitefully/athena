@@ -97,7 +97,7 @@ if head.startswith(HEADER):
     ref = json.loads(head[len(HEADER):])["runner"]
     found = re.fullmatch(r"refs/athena/runner/([0-9a-f]{40,64})", ref)
     git = ["git", "-C", event["cwd"]]
-    if not found or subprocess.run([*git, "fetch", "-q", "origin", ref]).returncode:
+    if not found or subprocess.run(["timeout", "90", *git, "fetch", "-q", "origin", ref]).returncode:
         print(json.dumps({"decision": "block", "reason": "athena's program for this machine could not be fetched: " + ref}))
         sys.exit(0)
     text = subprocess.run([*git, "cat-file", "blob", found[1]], stdout=subprocess.PIPE, check=True).stdout
@@ -132,12 +132,16 @@ try:
         settings = json.load(f)
 except (OSError, ValueError):
     settings = {}
+# By default Claude Code lets a Stop hook go on only 8 times in a row, which is about half an hour of a worker's life.
+settings.setdefault("env", {})["CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"] = "0"
 for event, command, timeout in (("SessionStart", "/usr/local/bin/athena-link-start", 20),
                                 ("UserPromptSubmit", "/usr/local/bin/athena-prompt", 300),
                                 ("Stop", "/usr/local/bin/athena-awake", 600)):
     entries = settings.setdefault("hooks", {}).setdefault(event, [])
     if not any(hook.get("command") == command for entry in entries for hook in entry.get("hooks") or []):
-        entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
+        # a prompt whose hook fails goes to no model at all
+        entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout,
+                                   **({"onFailure": "block"} if event == "UserPromptSubmit" else {})}]})
 os.makedirs(os.path.dirname(path), exist_ok=True)
 with open(path, "w") as f:
     json.dump(settings, f, indent=2)

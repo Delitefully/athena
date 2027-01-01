@@ -41,6 +41,9 @@ READER_QUIET = 150  # seconds without a read of the outbox after which the link 
 READY = ("auto mode on", "? for shortcuts", "bypass permissions on", "accept edits on", "plan mode on", "manual mode on")
 FIRST_RUN = ("Choose the text style", "Press Enter to continue")  # a new VM's Claude shows these once, before any prompt
 HEADER = "athena-worker:"  # starts the one line over a worker's task that is for this program
+ALONE = ("If you can read this line, this machine lacks athena's setup script, so the task below is not for you. Do none of it: reply only "
+         "\"athena's setup script is not in this cloud environment\", and stop.")  # the next line, taken off with it
+GO_ON = "This machine was restarted in the middle of your work, and your terminal with it. Go on from where you were."
 WAKE = "athena wake"  # a prompt that only brings the machine back; so does a worker's first one sent `again`, to a machine that knows it
 LOOK_EVERY = 5
 AWAKE_EVERY = 240  # under the five minutes after which an idle session's VM is paused
@@ -444,7 +447,8 @@ class Agent:
             model, effort = model or state.get("model"), effort or state.get("effort")
             claude = CLAUDE + "".join(f" --{key} {shlex.quote(value)}" for key, value in (("model", model), ("effort", effort)) if value)
             if resume:  # its own conversation by id: the session has one in the same folder
-                line = f"{claude} --resume {session} || {claude}"
+                busy = self._read("state.json", {}).get("state") == "working"  # cut off in a turn: nobody else may be there to say so
+                line = f"{claude} --resume {session}{' ' + shlex.quote(GO_ON) if busy else ''} || {claude}"
             elif task_file:
                 line = f'{claude} --session-id {session} "$(cat {shlex.quote(task_file)})"'
             else:
@@ -483,7 +487,7 @@ class Agent:
             new = not (given.get("again") and self._read("worker.json", None))
         if new:
             with open(self._path("task.txt"), "w") as f:
-                f.write(rest)
+                f.write(rest[len(ALONE) + 1:] if rest.startswith(ALONE) else rest)
             self._write("worker.json", given)
             self._set_up(cwd, given)
         worker = self._read("worker.json", {})
@@ -679,6 +683,7 @@ def main(argv=None, agent=None) -> int:
             why = f"athena could not start its worker: {exc}"
         print(json.dumps({"decision": "block", "reason": why}))
     elif args.verb == "state":  # Rex's program status (OSC 7501): the tab's badge
+        agent._write("state.json", {"state": args.state})
         agent._ask(b"o", f"\x1b]7501;state={args.state}:app=claude-code\x1b\\".encode())
     elif args.verb == "type":
         if not agent._ask(b"i", sys.stdin.read().encode()):

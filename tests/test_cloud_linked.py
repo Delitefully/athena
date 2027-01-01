@@ -56,7 +56,9 @@ class Launch(Linked):
     def test_the_prompt_is_the_task_under_one_line_and_says_nothing_of_the_link(self):
         out = self.launch(environment=HOSTED, effort="xhigh")
         self.assertEqual((out["link"], ledger.get(NAME)["link"]), ("tailnet", "tailnet"))
-        head, _, task = self.first_message().partition("\n")
+        head, _, rest = self.first_message().partition("\n")
+        alone, _, task = rest.partition("\n")
+        self.assertEqual(alone, agent.ALONE, "what stops a model that does read it")
         given = json.loads(head[len(agent.HEADER):])
         self.assertEqual({key: given[key] for key in ("name", "branch", "model", "effort", "git_name", "git_email")},
                          {"name": NAME, "branch": BRANCH, "model": "opus", "effort": "xhigh", "git_name": HUMAN["name"], "git_email": HUMAN["email"]})

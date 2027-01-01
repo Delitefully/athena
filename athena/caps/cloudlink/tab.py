@@ -22,7 +22,7 @@ NAMED = b"\x1b]7501;state=idle:app=claude-code\x1b\\"  # what this tab is, for R
 
 class Tab:
     def __init__(self, out=1):
-        self.out, self.id, self.at, self.far, self._lock = out, None, 0, None, threading.Lock()
+        self.out, self.id, self.at, self.far, self._lock = out, None, 0, None, threading.RLock()  # again from a resize's signal, which comes at any line
 
     def _write(self, data):
         while data:
