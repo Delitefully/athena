@@ -190,7 +190,7 @@ class LinkCase(unittest.TestCase):
 
     def make(self):
         return cloudlink.Link("w1", {"name": "w1", "cloud_session": SESSION}, remote=self.runner, state_path=self.state,
-                              fallback=lambda text: self.fallbacks.append(text) or "sent",
+                              fallback=lambda text: (text == agent.WORD or self.fallbacks.append(text)) and "sent" or "sent",
                               to_hq=self.to_hq.append, on_report=lambda report, summary: self.reports.append((report, summary)))
 
 
@@ -466,64 +466,6 @@ class Words(LinkCase):
         self.assertIn("down", words)
         self.assertIn("1 queued", words)
         self.assertIn("claude -p --cloud", words)
-
-
-class Pane(unittest.TestCase):
-    """What the worker's window does: the live terminal; when that stops, the status view and a retry; then the terminal again."""
-    def serve(self, attaches, keys=(), ensure=None):
-        out, calls = io.StringIO(), []
-        attaches, keys = iter(attaches), iter(keys)
-
-        def attach():
-            calls.append("attach")
-            return next(attaches)
-
-        def key_within(timeout):
-            calls.append(f"wait {timeout}")
-            return next(keys, None)
-
-        code = cloudlink.serve_pane("w1", attach=attach, ensure=ensure or (lambda: None), key_within=key_within, out=out,
-                                    view=lambda said: f"STATUS VIEW [{said}]", live=lambda: True, opener=lambda: "opened")
-        return code, out.getvalue(), calls
-
-    def test_it_attaches_first(self):
-        _, _, calls = self.serve([0], keys=["q"])
-        self.assertEqual(calls[0], "attach")
-
-    def test_a_lost_stream_says_so_shows_the_status_view_and_reconnects(self):
-        _, text, calls = self.serve([255, 0], keys=[None, "q"])
-        self.assertIn("stream stopped", text)
-        self.assertIn("STATUS VIEW", text)
-        self.assertEqual(calls.count("attach"), 2)
-        self.assertEqual(calls[1], f"wait {cloudlink.RETRY}")
-
-    def test_a_detach_waits_for_a_key_and_any_key_goes_back_in(self):
-        _, text, calls = self.serve([0, 0], keys=[None, "x", "q"])
-        self.assertIn("detached", text)
-        self.assertEqual(calls.count("attach"), 2)
-
-    def test_q_quits_and_enter_opens_the_browser(self):
-        code, text, calls = self.serve([0], keys=["\r", "q"])
-        self.assertEqual(code, 0)
-        self.assertIn("opened", text)
-        self.assertEqual(calls.count("attach"), 1)
-
-    def test_a_runner_that_is_not_there_yet_is_waited_for(self):
-        tries = iter([cloudlink.LinkError("its runner is not on the tailnet yet"), None])
-
-        def ensure():
-            failed = next(tries)
-            if failed:
-                raise failed
-        _, text, calls = self.serve([0], keys=[None, "q"], ensure=ensure)
-        self.assertIn("not on the tailnet yet", text)
-        self.assertEqual(calls.count("attach"), 1)
-
-    def test_a_retired_worker_ends_the_pane(self):
-        out = io.StringIO()
-        code = cloudlink.serve_pane("w1", attach=lambda: 255, ensure=lambda: None, key_within=lambda t: None, out=out,
-                                    view=lambda said: "gone", live=lambda: False, opener=lambda: "")
-        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

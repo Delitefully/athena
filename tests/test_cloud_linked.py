@@ -8,20 +8,9 @@ from unittest import mock
 
 from harness import HUMAN, git
 from test_cloud import BRANCH, GOAL, NAME, URL, Cloud
-from test_cloud import FakeFeed as _FakeFeed
 
 from athena.cli import UserError
-
-
-class FakeFeed(_FakeFeed):
-    def __init__(self):
-        super().__init__()
-        self.stops = 0
-
-    def stop(self, wait=5):
-        self.stops += 1
-
-from athena.caps import cloud, cloudlink, retire, status
+from athena.caps import cloud, cloudlink, retire, spawn, status
 from athena.caps.cloudlink import agent
 from athena.kernel import caps, gitops, ledger, store
 
@@ -296,30 +285,31 @@ class Terminal(Linked):
             return 0, screen if "capture-pane" in command else ""
         return mock.patch.object(cloudlink, "run_on", run_on)
 
-    def test_keys_are_named_as_tmux_names_them(self):
-        self.assertEqual(cloudlink.tmux_keys(["esc", "shift+tab", "ctrl+u", "enter", "down", "x"]),
-                         ["Escape", "BTab", "C-u", "Enter", "Down", "x"])
+    def test_keys_are_what_a_terminal_sends_for_them(self):
+        self.assertEqual(cloudlink.key_bytes(["esc", "shift+tab", "ctrl+u", "enter", "down", "x"]), "\x1b\x1b[Z\x15\r\x1b[Bx")
+        with self.assertRaisesRegex(UserError, "no key named"):
+            cloudlink.key_bytes(["hyper+q"])
 
-    def test_screen_prints_the_runners_terminal(self):
+    def test_screen_prints_its_tab_here(self):
+        """The tab is a terminal of this Mac's Rex: what it shows is read there, the runner there or not."""
         from athena.caps import send
-        out = io.StringIO()
-        with self.runner(), mock.patch("sys.stdout", out):
+        out, seen = io.StringIO(), []
+        with mock.patch.object(caps.CTX.backend, "screen", lambda place: seen.append(place) or "THE SCREEN\n"), mock.patch("sys.stdout", out):
             self.assertEqual(send._screen(argparse.Namespace(name=NAME)), 0)
-        self.assertEqual(out.getvalue(), "THE SCREEN\n")
-        self.assertEqual(self.asked[0][0][:3], ["tmux", "-u", "capture-pane"])
+        self.assertEqual((out.getvalue(), seen[0].block), ("THE SCREEN\n", ledger.get(NAME)["cloud_pane"]["block"]))
 
     def test_keys_are_pressed_in_the_runners_terminal(self):
         from athena.caps import send
         with self.runner():
             self.assertEqual(send._keys(argparse.Namespace(name=NAME, keys=["esc", "shift+tab"])), 0)
-        self.assertEqual(self.asked[0][0], ["tmux", "-u", "send-keys", "-t", "athena", "Escape", "BTab"])
+        self.assertEqual(self.asked[0], (["python3", cloudlink.AGENT, "type"], "\x1b\x1b[Z"))
 
     def test_a_slash_command_is_typed_and_confirmed_as_for_a_local_worker(self):
         from athena.caps import send
         with self.runner(), mock.patch("sys.stdout", io.StringIO()), mock.patch("time.sleep"):
             self.assertEqual(send._nudge(argparse.Namespace(name=NAME, text=["/compact"])), 0)
         self.assertEqual(json.loads(self.asked[0][1])["text"], "/compact")
-        self.assertEqual(self.asked[-1][0], ["tmux", "-u", "send-keys", "-t", "athena", "Enter"], "one more Enter: the first picks the menu's suggestion")
+        self.assertEqual(self.asked[-1][1], "\r", "one more Enter: the first picks the menu's suggestion")
 
     def test_a_slash_command_with_the_link_down_is_queued_without_an_error(self):
         """Seen in review: the message was queued and sent the session's way, then the Enter that follows failed loudly."""
@@ -337,35 +327,39 @@ class Terminal(Linked):
             send._screen(argparse.Namespace(name="plain"))
 
 
-class Fallback(Linked):
-    """With the stream stopped the window shows the session's events (the cloud pane's own live view), and says why."""
-    def setUp(self):
-        super().setUp()
+class Window(Linked):
+    def test_its_tab_is_beside_the_repos_local_workers(self):
         self.launch(environment=HOSTED)
+        self.launch(name="plain", branch="t/plain")
+        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+        linked, plain, local = ledger.get(NAME)["cloud_pane"], ledger.get("plain")["cloud_pane"], ledger.get("l")
+        self.assertEqual(len({linked["space"], plain["space"], local["space"]}), 1)
+        self.assertEqual(cloud.pane_label(NAME), f"\u2601\ufe0f {NAME}")
 
-    def test_a_stopped_stream_shows_the_sessions_events_and_says_so(self):
-        feed = FakeFeed()
-        view = cloud.LinkedView(NAME, feed=feed)
-        text = view("stream stopped (ssh exit 255): reconnecting every 3s")
-        self.assertIn("stream stopped (ssh exit 255)", text)
-        self.assertIn("make check", text, "the session's events, as the cloud pane draws them")
-        self.assertNotIn("refreshed", text, "not the status card")
-        self.assertEqual(feed.started, 1)
+    def serve(self, *rounds):
+        """The tab's loop: each round is what `ensure` does, then the worker is retired."""
+        self.launch(environment=HOSTED)
+        left, shown = list(rounds), []
 
-    def test_the_events_are_not_read_while_the_terminal_is_live(self):
-        feed = FakeFeed()
-        view = cloud.LinkedView(NAME, feed=feed)
-        view("stream stopped")
-        view.pause()
-        self.assertEqual(feed.stops, 1)
-        view("stream stopped again")
-        self.assertEqual(feed.started, 2)
+        def ensure(name):
+            step = left.pop(0)
+            if not left:
+                ledger.append("retire", NAME, removed=False)
+            if isinstance(step, Exception):
+                raise step
+        terminal = mock.Mock(id=None, say=shown.append)
+        with mock.patch.object(cloud.tab, "Tab", return_value=terminal), mock.patch.object(cloud.tab, "raw"), mock.patch.object(cloudlink, "follow"), \
+                mock.patch.object(cloudlink, "ensure", ensure), mock.patch.object(cloudlink, "node_of", return_value={"name": "n", "ip": "100.64.0.9"}), \
+                mock.patch.object(cloudlink, "ssh_argv", lambda node, command: command), mock.patch.object(cloud.time, "sleep"):
+            self.assertEqual(cloud._serve_linked(NAME), 0)
+        return terminal, shown
 
-    def test_a_retired_worker_gets_its_card(self):
-        view = cloud.LinkedView(NAME, feed=FakeFeed())
-        with mock.patch.object(cloudlink, "leave", return_value="left"), mock.patch.object(cloudlink, "run_on", return_value=(255, "")):
-            retire.retire(caps.CTX, NAME)
-        self.assertIn(f"{NAME} is retired", view(None))
+    def test_it_says_once_why_there_is_no_terminal_yet_then_follows_it(self):
+        waiting = cloudlink.LinkError("its Claude is starting")
+        terminal, shown = self.serve(waiting, waiting, None)
+        self.assertEqual(len(shown), 1)
+        self.assertIn("its Claude is starting", shown[0])
+        terminal.follow.assert_called_once_with(["python3", cloudlink.AGENT, "pipe"])
 
 
 class RebuiltRunner(Linked):

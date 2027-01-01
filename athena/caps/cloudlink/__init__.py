@@ -1,17 +1,17 @@
 """The tailnet link to a cloud worker's runner: its live terminal in its Rex window, and messages both ways, at once.
 
 A Claude Code cloud session has no terminal: its Claude runs headless (docs/research/cloud-stream.md). So a linked cloud worker is
-an interactive Claude Code in tmux on the session's VM, and the session's own Claude is never given anything. What makes that so is
-the environment's (setup.sh), two hooks of Claude Code's: one joins the tailnet as the session starts, one takes the session's prompt
-before any model does, gives it to the Claude it starts in tmux, and holds, which keeps the VM awake. No prompt mentions any of it,
+an interactive Claude Code in a terminal on the session's VM, and the session's own Claude is never given anything. What makes that so is
+the environment's (setup.sh), three hooks of Claude Code's: one joins the tailnet as the session starts, one takes the session's prompt
+before any model does, gives it to the Claude it starts in that terminal, and one keeps the session from going idle. No prompt mentions any of it,
 and none of it needs this Mac once the session is launched. The VM joins the
 owner's tailnet as an ephemeral, tagged node (`tag:athena-cloud`), and athena joins as `tag:athena-hq` with a Tailscale of its own
 in userspace mode: nothing listens on this Mac, and nothing here needs root. The access rules let athena reach a runner's SSH and
 nothing else, and let a runner reach nothing.
 
-- The worker's window runs `ssh -tt root@<runner> tmux attach`: Claude Code's own screen, typed into as on a laptop. When the
-  connection drops, the window says so, shows the status view it had before this, and attaches again when the runner is back;
-  tmux repaints the screen as it is, so nothing is shown twice.
+- The worker's window is an ordinary tab of the human's Rex, in its repo's session beside the local workers' (tab.py). The runner holds
+  the terminal and sends what its program prints, byte for byte, over SSH; Rex here draws it and keeps what scrolled off. When the
+  connection drops, the tab stays as it is and goes on from the byte it had.
 - `athena send` pastes into that terminal through the same connection (kept open by SSH's ControlMaster), numbered and
   acknowledged; what can't go now is queued, sent the old way meanwhile (`claude -p --cloud`), and never pasted twice.
 - The worker's `athena report` and `athena msg` on the runner land in a numbered outbox there; this side reads on from the last
@@ -25,7 +25,6 @@ import fcntl
 import hashlib
 import json
 import os
-import pty
 import re
 import select
 import shlex
@@ -42,6 +41,7 @@ from athena.caps import _cloudwork
 from athena.caps._cloudlive import plain
 from athena.caps.cloudlink import agent
 from athena.kernel import bus, caps, config, gitops, inbox, ledger, store
+from athena.kernel.backend import Place
 
 SUMMARY = "a cloud worker's live terminal and instant messages, over the owner's tailnet (spawn --cloud --environment)"
 TAG_RUNNER, TAG_HQ = "tag:athena-cloud", "tag:athena-hq"
@@ -49,7 +49,6 @@ AGENT_SOURCE = Path(__file__).with_name("agent.py")
 AGENT_DIR = "/var/lib/athena"
 AGENT = f"{AGENT_DIR}/agent.py"
 RUNNER_SOCKET = "/run/athena/tailscaled.sock"
-TMUX_SESSION = "athena"
 RETRY = 3  # seconds between tries while the stream is down
 WAIT = 5  # how often the status view is redrawn while detached
 SENDER = "athena-cloud"
@@ -425,7 +424,7 @@ class Link:
             if not self.fallback:
                 raise LinkError("it has no session to wake it through")
             self.fallback(wake_text(self.name))
-            self.fallback(agent.WORD)
+            self.fallback(agent.WORD)  # the last one may have been lost with the VM
             self.to_hq(f"{away}: woke its session so it joins again ({plain(why)[:120]})")
         except Exception as exc:
             self.to_hq(f"{away} and could not be woken ({exc}): look at its session")
@@ -710,40 +709,40 @@ def leave(name, worker) -> str:
 # The worker's terminal, from here: what a local worker's pane gives athena
 
 
-KEYS = {"enter": "Enter", "return": "Enter", "esc": "Escape", "escape": "Escape", "tab": "Tab", "shift+tab": "BTab", "space": "Space",
-        "backspace": "BSpace", "delete": "DC", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "home": "Home",
-        "end": "End", "pageup": "PPage", "pagedown": "NPage"}
+KEYS = {"enter": "\r", "return": "\r", "esc": "\x1b", "escape": "\x1b", "tab": "\t", "shift+tab": "\x1b[Z", "space": " ", "backspace": "\x7f",
+        "delete": "\x1b[3~", "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "home": "\x1b[H", "end": "\x1b[F",
+        "pageup": "\x1b[5~", "pagedown": "\x1b[6~"}
 
 
-def tmux_keys(names) -> list:
-    """`athena keys`' names (enter, esc, shift+tab, ctrl+u ...) as tmux names them; a single character is itself."""
-    out = []
+def key_bytes(names) -> str:
+    """`athena keys`' names (enter, esc, shift+tab, ctrl+u ...) as a terminal sends them; a single character is itself."""
+    out = ""
     for name in names:
         low = str(name).lower()
         if low in KEYS:
-            out.append(KEYS[low])
-        elif low.startswith("ctrl+") and len(low) == 6:
-            out.append(f"C-{low[-1]}")
-        elif low.startswith(("alt+", "meta+")) and len(low.split("+", 1)[1]) == 1:
-            out.append(f"M-{low[-1]}")
+            out += KEYS[low]
+        elif re.fullmatch(r"ctrl\+[a-z]", low):
+            out += chr(ord(low[-1]) & 31)
+        elif len(str(name)) == 1:
+            out += str(name)
         else:
-            out.append(str(name))
+            raise LinkError(f"no key named {name!r}")
     return out
 
 
 def screen(worker) -> str:
-    """What the worker's terminal shows now, as `athena screen` prints a local worker's."""
-    code, said = run_on(worker, ["tmux", "-u", "capture-pane", "-p", "-t", TMUX_SESSION])
-    if code != 0:
-        raise LinkError(f"its terminal can't be read now: {said.strip()[-200:] or 'no answer from its runner'}")
-    return said
+    """What the worker's terminal shows now, as `athena screen` prints a local worker's: its tab here is a terminal like any."""
+    pane = worker.get("cloud_pane") or {}
+    if not pane.get("space"):
+        raise LinkError("it has no tab here to read: `athena doctor --fix` makes it")
+    return caps.CTX.backend.screen(Place(**{key: pane.get(key) for key in ("space", "window", "block")}))
 
 
 def press(worker, names):
-    """Keys pressed in the worker's terminal, as `athena keys` presses them in a local worker's."""
-    code, said = run_on(worker, ["tmux", "-u", "send-keys", "-t", TMUX_SESSION, *tmux_keys(names)])
+    """Keys into the worker's terminal."""
+    code, said = run_on(worker, ["python3", AGENT, "type"], input=key_bytes(names))
     if code != 0:
-        raise LinkError(f"no key reached its terminal: {said.strip()[-200:] or 'no answer from its runner'}")
+        raise LinkError(f"the keys did not get there: {said.strip()[-200:] or 'no answer from its runner'}")
 
 
 def follow(name, stop=None):
@@ -799,90 +798,41 @@ def words_for(name, worker=None) -> str:
     return link_for(name, worker).words()
 
 
-# The worker's window
-
-
-def serve_pane(name, attach, ensure, key_within, out, view, live, opener) -> int:
-    """The window: the worker's live terminal; when it stops, why, with the status view under it, and the terminal again as soon
-    as the runner answers. Detaching (ctrl-b d) is the way to the status view on purpose: any key goes back in."""
-    def show(said):
-        out.write("\x1b[H\x1b[2J" + view(said) + "\n")
-        out.flush()
-
-    said, detached = None, False
-    while True:
-        if not live():
-            show(said)
-            return 0
-        if not detached:
-            try:
-                ensure()
-                code = attach()
-            except LinkError as exc:
-                code, said = None, f"waiting: {exc}. Trying again every {RETRY}s."
-            if code == 0:
-                detached, said = True, "detached from the live terminal: any key goes back in, Enter opens the browser, q quits"
-            elif code is not None:
-                said = f"stream stopped (ssh exit {code}): reconnecting every {RETRY}s. Until then this is the last known status."
-        show(said)
-        key = key_within(WAIT if detached else RETRY)
-        if key is None:
-            continue
-        if key in ("q", "Q"):
-            out.write("\x1b[H\x1b[2J")
-            out.flush()
-            return 0
-        if key in ("\r", "\n"):
-            said = opener()
-            detached = True  # the browser was asked for: stay on this view until a key says otherwise
-            continue
-        detached = False
-
-
 # Measuring
 
 
 def measure_keys(worker, count=50, settle=3.0) -> dict:
-    """Key to screen, from this Mac: a key typed into `ssh -tt … tmux attach` on a pseudo-terminal here, until the runner's
-    Claude has painted it back. Each sample types one character the screen does not hold yet and waits for its bytes to arrive."""
-    node = node_of(worker)
-    master, slave = pty.openpty()
-    proc = subprocess.Popen(ssh_argv(node, ["tmux", "-u", "attach", "-t", TMUX_SESSION], tty=True), stdin=slave, stdout=slave, stderr=slave,
-                            start_new_session=True)
-    os.close(slave)
+    """Key to screen, from this Mac: a key typed into the worker's terminal the way its tab types it, until the runner's Claude has
+    painted it back. Each types one character and waits for its bytes to arrive."""
+    far = subprocess.Popen(ssh_argv(node_of(worker), ["python3", AGENT, "pipe"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, bufsize=0)
 
-    def drain(seconds):
+    def until(mark, seconds):
         end, seen = time.monotonic() + seconds, b""
-        while True:
+        while mark not in seen or not mark:
             left = end - time.monotonic()
-            if left <= 0:
-                return seen
-            ready, _, _ = select.select([master], [], [], left)
-            if ready:
-                try:
-                    seen += os.read(master, 65536)
-                except OSError:
-                    return seen
+            if left <= 0 or not select.select([far.stdout], [], [], left)[0]:
+                return False
+            data = os.read(far.stdout.fileno(), 65536)
+            if not data:
+                return False
+            seen += data
+        return True
     samples = []
     try:
-        drain(settle)
+        far.stdin.write(b'{"after": 0}\n')
+        until(b"", settle)
         for n in range(count):
-            mark = "abcdefghijklmnopqrstuvwxyz"[n % 26].encode()
-            start = time.monotonic()
-            os.write(master, mark)
-            seen, deadline = b"", start + 3
-            while mark not in seen and time.monotonic() < deadline:
-                ready, _, _ = select.select([master], [], [], deadline - time.monotonic())
-                if ready:
-                    seen += os.read(master, 65536)
-            if mark in seen:
+            mark, start = "abcdefghijklmnopqrstuvwxyz"[n % 26].encode(), time.monotonic()
+            far.stdin.write(agent._frame(b"i", mark))
+            if until(mark, 3):
                 samples.append((time.monotonic() - start) * 1000)
-            drain(0.15)
-        os.write(master, b"\x15")  # ctrl-u: the typed marks are cleared from the worker's input box
-        drain(0.5)
+            until(b"", 0.15)
+        far.stdin.write(agent._frame(b"i", b"\x15"))  # ctrl+u: the typed marks are cleared from the worker's input box
+        until(b"", 0.5)
     finally:
-        proc.terminate()
-        os.close(master)
+        far.terminate()
+        far.wait()
     return _stats(samples, count)
 
 

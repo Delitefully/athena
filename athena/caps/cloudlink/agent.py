@@ -5,7 +5,7 @@ it too, as `athena report` and `athena msg`. Standard library only, and nothing 
 It keeps three things in its folder (/var/lib/athena), each change under one lock, as several callers come at once (the link,
 the session's prompt hook, the worker's own commands):
 
-- the worker's terminal: one tmux session, `athena`, running Claude Code as it runs on a laptop. `ensure` starts it on the task
+- the worker's terminal: a pseudo-terminal this program holds (`hold`), running Claude Code as it runs on a laptop. `ensure` starts it on the task
   the first time, under a session id of its own, and resumes that id after that, which is every time the VM comes back from a
   pause with its files but nothing running;
 - messages in: `deliver` pastes one into that terminal. Each has a number. A number already taken is answered as a duplicate
@@ -22,16 +22,21 @@ import fcntl
 import json
 import os
 import re
+import pty
 import shlex
-import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
+import termios
+import threading
 import time
 import uuid
 
 HOME = os.environ.get("ATHENA_AGENT_DIR", "/var/lib/athena")
-SESSION = "athena"
-REX_SOCKET = "/run/athena/rex.sock"  # this machine's own Rex server, which the human's Rex shows as a host
+TAIL = 65536  # bytes of what was printed that are looked at for where Claude is
+SHOWN = 4 << 20  # bytes of it a window that opens anew is given
 READER_QUIET = 150  # seconds without a read of the outbox after which the link counts as down: the watch alone reads once a minute
 READY = ("auto mode on", "? for shortcuts", "bypass permissions on", "accept edits on", "plan mode on", "manual mode on")
 FIRST_RUN = ("Choose the text style", "Press Enter to continue")  # a new VM's Claude shows these once, before any prompt
@@ -42,6 +47,8 @@ AWAKE_EVERY = 240  # under the five minutes after which an idle session's VM is 
 WORD = "Reply with the one word: ok"  # all the session's own model is ever asked
 JOIN_EVERY = 300
 _SENT = re.compile(r"athena send #(\d+)\n(.*)", re.S)
+DIALOG = ("Enter to confirm", "Esc to cancel", "Do you want to")
+_WORDS_ONLY = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|[\x00-\x1f]")
 STATUSES = ("DONE", "DONE_WITH_CONCERNS", "IN_PROGRESS", "NEEDS_CONTEXT", "BLOCKED")
 PASSING = ("DONE", "DONE_WITH_CONCERNS")
 CLAUDE = "claude --permission-mode auto"
@@ -49,8 +56,6 @@ CLAUDE = "claude --permission-mode auto"
 
 def _run(argv, input=None):
     """(exit code, what it printed) of a command; a missing one is exit 127."""
-    if argv and argv[0] == "tmux":  # UTF-8 whatever the locale says: without it the screen is drawn in underscores
-        argv = ["tmux", "-u", *argv[1:]]
     try:
         done = subprocess.run(argv, input=input, capture_output=True, text=True, errors="replace", timeout=60)
     except FileNotFoundError:
@@ -65,11 +70,122 @@ def sent(seq, text) -> str:
     return f"athena send #{seq}\n{text}"
 
 
+def _frame(kind, data=b"") -> bytes:
+    return kind + struct.pack(">I", len(data)) + data
+
+
+class Terminal:
+    """One program on a terminal of its own, and every byte it printed. Nothing is drawn or understood here: whoever watches says how many
+    bytes it has and is given the rest as they come, so a window that was away is exactly where it would have been. Frames come back: `i`
+    what was typed, `r` the window's size, `q` the end of it, and `n` nothing, to ask whether it is there."""
+    def __init__(self, argv, path, log):
+        self.path, self.log, self.size, self.more, self.id = path, log, 0, threading.Condition(), uuid.uuid4().hex[:12]
+        self.pid, self.master = pty.fork()
+        if self.pid == 0:
+            os.execvp(argv[0], argv)
+        self._resize(50, 160)
+
+    def _resize(self, rows, cols):
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", max(2, rows), max(10, cols), 0, 0))
+
+    def _printed(self):
+        with open(self.log, "wb", buffering=0) as log:
+            while True:
+                try:
+                    data = os.read(self.master, 65536)
+                except OSError:  # the program is gone
+                    data = b""
+                if not data:
+                    break
+                log.write(data)
+                with self.more:
+                    self.size += len(data)
+                    self.more.notify_all()
+        with contextlib.suppress(OSError):
+            os.unlink(self.path)
+        os._exit(0)
+
+    def _give(self, to, had, gone):
+        """`had`: {id, after}, what the window has of which terminal. First a line that says what it is given: of this one, from where."""
+        after = had["after"] if had.get("id") == self.id and 0 <= had["after"] <= self.size else max(0, self.size - SHOWN)
+        try:
+            to.sendall(json.dumps({"id": self.id, "at": after}).encode() + b"\n")
+            with open(self.log, "rb") as log:
+                log.seek(after)
+                while not gone.is_set():
+                    data = log.read(65536)
+                    if data:
+                        to.sendall(data)
+                        continue
+                    with self.more:
+                        if self.size <= log.tell():
+                            self.more.wait(5)
+        except OSError:
+            pass
+
+    def _client(self, there):
+        gone = threading.Event()
+        try:
+            with there, there.makefile("rb") as frames:
+                had = json.loads(frames.readline())
+                if had["after"] is not None:
+                    threading.Thread(target=self._give, args=(there, had, gone), daemon=True).start()
+                while True:
+                    head = frames.read(5)
+                    if len(head) < 5:
+                        break
+                    data = frames.read(struct.unpack(">I", head[1:])[0])
+                    if head[:1] == b"i":
+                        while data:
+                            data = data[os.write(self.master, data):]
+                    elif head[:1] == b"r":
+                        self._resize(*json.loads(data))
+                    elif head[:1] == b"q":
+                        os.killpg(self.pid, signal.SIGHUP)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        finally:
+            gone.set()
+
+    def serve(self):
+        with contextlib.suppress(OSError):
+            os.unlink(self.path)
+        here = socket.socket(socket.AF_UNIX)
+        here.bind(self.path)
+        os.chmod(self.path, 0o600)
+        here.listen(16)
+        threading.Thread(target=self._printed, daemon=True).start()
+        while True:
+            threading.Thread(target=self._client, args=(here.accept()[0],), daemon=True).start()
+
+
+def pipe(path):
+    """A window's end of it, over SSH: standard input to the terminal's holder, and what it gives to standard output."""
+    there = socket.socket(socket.AF_UNIX)
+    there.connect(path)
+
+    def up():
+        while True:
+            data = os.read(0, 65536)
+            if not data:
+                with contextlib.suppress(OSError):
+                    there.shutdown(socket.SHUT_WR)
+                return
+            there.sendall(data)
+    threading.Thread(target=up, daemon=True).start()
+    while True:
+        data = there.recv(65536)
+        if not data:
+            return
+        while data:
+            data = data[os.write(1, data):]
+
+
 class Agent:
-    def __init__(self, home=HOME, run=_run, sleep=time.sleep, rex=None):
-        """`rex`: whether the terminal is Rex's, and not tmux's; by default, when this machine has Rex."""
+    def __init__(self, home=HOME, run=_run, sleep=time.sleep, hold=None):
+        """`hold` starts the program that holds the terminal, given what runs in it."""
         self.home, self.run, self.sleep = home, run, sleep
-        self.rex = bool(shutil.which("rex")) if rex is None else rex
+        self.socket, self.hold = os.path.join(home, "pty.sock"), hold or self._hold
         os.makedirs(home, exist_ok=True)
 
     def _path(self, name):
@@ -182,90 +298,54 @@ class Agent:
 
     # The worker's terminal
 
-    def _tmux(self, *argv, input=None):
-        return self.run(["tmux", *argv], input)
-
-    def _rex(self, *argv, input=None):
-        return self.run(["rex", "-S", f"unix://{REX_SOCKET}", "--autostart=false", *argv], input)
-
-    def _place(self):
-        """The Rex session and block the worker's Claude is in: {session, block}, or None."""
-        return self._read("terminal.json", {}).get("rex") if self.rex else None
+    def _ask(self, kind, data=b"") -> bool:
+        """One frame to the program that holds the terminal. False when nobody holds one."""
+        try:
+            with socket.socket(socket.AF_UNIX) as there:
+                there.settimeout(5)
+                there.connect(self.socket)
+                there.sendall(json.dumps({"after": None}).encode() + b"\n" + _frame(kind, data))
+                there.shutdown(socket.SHUT_WR)
+                there.recv(1)  # until it has taken it
+            return True
+        except OSError:
+            return False
 
     def has_terminal(self) -> bool:
-        if self.rex:
-            place = self._place()
-            return bool(place) and self._rex("session", "inspect", place["session"], "--json")[0] == 0
-        return self._tmux("has-session", "-t", SESSION)[0] == 0
+        return self._ask(b"n")
 
-    def screen(self) -> str:
-        if self.rex:
-            place = self._place()
-            return self._rex("capture", "-s", place["session"], "-b", place["block"])[1] if place else ""
-        return self._tmux("capture-pane", "-p", "-t", SESSION)[1]
-
-    def _key(self, name):
-        """`Enter` or `Down`."""
-        if self.rex:
-            place = self._place()
-            self._rex("send-key", "-s", place["session"], "-b", place["block"], name.lower())
-        else:
-            self._tmux("send-keys", "-t", SESSION, name)
-
-    def _open(self, cwd, label):
-        """The terminal made, with start.sh in it. Returns its place in Rex, or None in tmux. Rex's server is started from here, so its
-        terminals have the environment of the session whose hook this is."""
-        script = self._path("start.sh")
-        if self.rex:
-            if self._rex("server", "status")[0] != 0:
-                self.run(["sh", "-c", f"mkdir -p {os.path.dirname(REX_SOCKET)}; setsid nohup rex server run --listen unix://{REX_SOCKET} "
-                          f"--restore=false --log-level warn >>{self._path('rex.log')} 2>&1 </dev/null &"])
-                for _ in range(20):
-                    if self._rex("server", "status")[0] == 0:
-                        break
-                    self.sleep(0.5)
-            code, said = self._rex("new", label or "cloud worker", "-c", cwd, "--json", "--", script)
-            try:
-                made = json.loads(said)
-                return {"session": made["session_id"], "block": made["initial_windows"][0]["block_ids"][0]}
-            except (ValueError, KeyError, IndexError, TypeError):
-                raise RuntimeError(f"Rex made no terminal: {said.strip()[-200:]}")
-        self._tmux("new-session", "-d", "-s", SESSION, "-x", "200", "-y", "50", "-c", cwd, script)
-        for option, value in (("status", "on"), ("status-left-length", "60"), ("status-right-length", "60"),
-                              ("status-left", f" \u2601 {label or 'cloud worker'} "),
-                              ("status-right", " ctrl-b d: back to athena "), ("mouse", "on"), ("history-limit", "50000")):
-            self._tmux("set-option", "-t", SESSION, option, value)
-        self._tmux("set-option", "-sa", "terminal-features", ",*:RGB:usstyle:strikethrough")  # every colour and underline as Claude sends it
-        return None
-
-    def _close(self):
-        if self.rex:
-            place = self._place()
-            if place:
-                self._rex("kill", place["session"])
-        else:
-            self._tmux("kill-session", "-t", SESSION)
+    def tail(self) -> str:
+        """The last of what the terminal's program printed, as words alone."""
+        try:
+            with open(self._path("pty.log"), "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - TAIL))
+                return _WORDS_ONLY.sub(" ", f.read().decode(errors="replace"))
+        except OSError:
+            return ""
 
     def at_prompt(self) -> bool:
-        """Whether a paste now lands in Claude's input: Claude is what runs in the terminal (not the shell left when it exits:
-        the start script keeps a mark for as long as its Claude runs, since tmux names the script, not Claude, as the pane's
-        program), and the foot of its screen is its own status line, which a dialog replaces. Text higher up, such as a file
-        on screen, is not looked at."""
-        if not self.has_terminal() or not os.path.exists(self._path("claude.running")):
+        """Whether a paste now lands in Claude's input: Claude is what runs (not the shell left when it exits: the start script keeps a
+        mark for as long as its Claude runs), and its own status line was drawn after any dialog was."""
+        if not os.path.exists(self._path("claude.running")):
             return False
-        foot = "\n".join([line for line in self.screen().splitlines() if line.strip()][-4:])
-        return any(mark in foot for mark in READY)
+        seen = re.sub(r"\s+", " ", self.tail())
+        line = max(seen.rfind(mark) for mark in READY)
+        return line >= 0 and line > max(seen.rfind(mark) for mark in DIALOG) and self.has_terminal()
+
+    def _hold(self, script):
+        """The holder, on its own: it outlives whoever started it, and has that one's environment."""
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "hold", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(40):
+            if self.has_terminal():
+                return
+            self.sleep(0.25)
+        raise RuntimeError("the terminal did not start")
 
     def _paste(self, text):
-        if self.rex:
-            place = self._place()
-            self._rex("api", "call", "-s", place["session"], "block.event", "-", input=json.dumps(
-                {"session_id": place["session"], "block_id": place["block"], "event": {"type": "paste", "payload": {"text": text}}}))
-        else:
-            self._tmux("load-buffer", "-b", "athena", "-", input=text)
-            self._tmux("paste-buffer", "-p", "-d", "-b", "athena", "-t", SESSION)
+        self._ask(b"i", b"\x1b[200~" + text.encode() + b"\x1b[201~")
         self.sleep(0.3)  # the paste lands before the key that submits it
-        self._key("Enter")
+        self._ask(b"i", b"\r")
 
     def _inbox(self):
         state = self._read("inbox.json", {})
@@ -315,15 +395,18 @@ class Agent:
     def _wait_ready(self, tries=80) -> bool:
         """Until a Claude that was just started is at its prompt, stepping through what a new VM shows first (the theme, the
         security notes) and answering the folder trust prompt. Only ever for a terminal this call started."""
+        answered = 0
         for _ in range(tries):
-            seen = self.screen()
-            if "rust this folder" in seen:
-                self._key("Down")
-                self._key("Enter")
-            elif any(mark in seen for mark in FIRST_RUN):
-                self._key("Enter")
-            elif self.at_prompt():
+            seen = re.sub(r"\s+", " ", self.tail())
+            if self.at_prompt():
                 return True
+            fresh = seen[answered:] if len(seen) > answered else ""
+            if "rust this folder" in fresh:
+                self._ask(b"i", b"\x1b[B\r")
+                answered = len(seen)
+            elif any(mark in fresh for mark in FIRST_RUN):
+                self._ask(b"i", b"\r")
+                answered = len(seen)
             self.sleep(0.5)
         return False
 
@@ -363,17 +446,19 @@ class Agent:
             with open(self._path("start.sh"), "w") as f:
                 f.write(f"#!/bin/bash\n# written by athena's agent: the worker's Claude, as it runs on a laptop, in the environment of the\n"
                         f"# session whose hook started it (its proxy, certificates and git settings)\n"
-                        f"cd {shlex.quote(cwd)}\nexport COLORTERM=truecolor LANG=${{LANG:-C.UTF-8}} ATHENA_TERMINAL=1"
-                        f"{'' if self.rex else ' TERM=xterm-256color'}\n"  # Rex names its own
+                        f"cd {shlex.quote(cwd)}\nexport TERM=xterm-256color COLORTERM=truecolor LANG=${{LANG:-C.UTF-8}} ATHENA_TERMINAL=1\n"
+                        "export CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1\n"  # so the terminal it is shown in scrolls it, not a round trip here
                         f"touch {self._path('claude.running')}\n{line}\nrm -f {self._path('claude.running')}\nexec bash -l\n")
             os.chmod(self._path("start.sh"), 0o755)
             with contextlib.suppress(OSError):  # a mark left by a pause: this start makes its own
                 os.remove(self._path("claude.running"))
             label = label or state.get("label")
-            place = self._open(cwd, label)
+            with contextlib.suppress(OSError):  # what an earlier terminal printed is not this one's: whoever watches starts over
+                os.remove(self._path("pty.log"))
+            self.hold(self._path("start.sh"))
             self._write("terminal.json", {"started": time.time(), "cwd": cwd, "task_file": task_file, "label": label,
                                           "branch": branch or state.get("branch"), "claude_session": session,
-                                          "model": model, "effort": effort, "rex": place})
+                                          "model": model, "effort": effort})
             ready = self._wait_ready()
             return {"terminal": "resumed" if resume else "started", "ready": ready, "pasted": self._settle(self._inbox()),
                     "runner": self.ident()}
@@ -469,7 +554,7 @@ class Agent:
             self.commit_report({"status": "BLOCKED", "verify": "", "decisions": [], "concerns": ["its time was up before it reported"],
                                 "summary": "The worker's time was up before it filed a report."})
         self.release()
-        self._close()
+        self._ask(b"q")
 
     def release(self):
         """athena lets the machine go: `awake` sees this file, and the session goes idle."""
@@ -542,6 +627,10 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("--model")
     p.add_argument("--effort")
     sub.add_parser("session", help="what the session's prompt hook runs")
+    sub.add_parser("type", help="standard input, as keys into the terminal")
+    sub.add_parser("pipe", help="the terminal, for a window over SSH")
+    p = sub.add_parser("hold", help="holds the terminal this runs in")
+    p.add_argument("script")
     sub.add_parser("awake", help="what the session's Stop hook runs")
     sub.add_parser("release")
     sub.add_parser("status")
@@ -581,6 +670,14 @@ def main(argv=None, agent=None) -> int:
         except Exception as exc:  # the session's own Claude is never given the prompt instead: what went wrong is said there
             why = f"athena could not start its worker: {exc}"
         print(json.dumps({"decision": "block", "reason": why}))
+    elif args.verb == "type":
+        if not agent._ask(b"i", sys.stdin.read().encode()):
+            print("no terminal is running")
+            return 1
+    elif args.verb == "pipe":
+        pipe(agent.socket)
+    elif args.verb == "hold":
+        Terminal([args.script], agent.socket, agent._path("pty.log")).serve()
     elif args.verb == "awake":
         if agent.awake():
             print(json.dumps({"decision": "block", "reason": WORD}))

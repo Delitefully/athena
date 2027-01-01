@@ -84,7 +84,12 @@ program for this machine, by the hash of its content; the program is fetched fro
 worker in a terminal here and keeps the session open while that worker is wanted. Any other session is left as it is."""
 import json, os, re, subprocess, sys
 HOME, HEADER = "/var/lib/athena", "athena-worker:"
-if os.environ.get("ATHENA_TERMINAL"):  # the worker's own Claude
+if os.environ.get("ATHENA_TERMINAL"):  # the worker's own Claude: its tab is told that it works (Rex's program status, OSC 7501)
+    try:
+        with open("/dev/tty", "w") as tty:
+            tty.write("\033]7501;state=working:app=claude-code\033\\")
+    except OSError:
+        pass
     sys.exit(0)
 raw = sys.stdin.read()
 event = json.loads(raw)
@@ -114,7 +119,10 @@ cat >/usr/local/bin/athena-awake <<'AWAKE'
 #!/bin/bash
 # The Stop hook: while a worker of athena's is wanted here, its session is not left idle, or its VM would be paused. Waits a few
 # minutes, then has the session's own small model say one word more. Any other session ends its turn as usual.
-[ -n "$ATHENA_TERMINAL" ] && exit 0
+if [ -n "$ATHENA_TERMINAL" ]; then # the worker's own Claude: its tab is told that it is done
+	{ printf '\033]7501;state=done:app=claude-code\033\\' >/dev/tty; } 2>/dev/null
+	exit 0
+fi
 [ -e /var/lib/athena/worker.json ] || exit 0
 exec python3 /var/lib/athena/agent.py awake
 AWAKE

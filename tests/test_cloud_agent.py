@@ -1,5 +1,5 @@
 """The program athena puts on a cloud worker's runner (athena/caps/cloudlink/agent.py): its queues, the terminal it keeps and the
-worker's own `athena report`. tmux, Claude and git are stood in for; everything else is the real code on a temp folder."""
+worker's own `athena report`. Claude and git are stood in for; everything else is the real code on a temp folder."""
 import fcntl
 import io
 import json
@@ -8,21 +8,33 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from athena.caps import cloudlink
-from athena.caps.cloudlink import agent
+from athena.caps.cloudlink import agent, tab
 
 PROMPT = "\u276f \n\u2500\u2500\u2500\u2500\n  \u23f5\u23f5 auto mode on (shift+tab to cycle)"
 
 
-class FakeTmux:
-    """Answers the tmux and git calls the agent makes, and keeps what it was asked."""
+class FakeTerminal:
+    """The program that holds the terminal, and git: what was typed, and what the terminal printed (`screen`)."""
     def __init__(self, session=False, screen=PROMPT, home=None):
-        self.session, self.screen, self.home, self.calls, self.during_paste = session, screen, home, [], None
+        self.session, self.home, self.calls, self.typed, self.starts, self.during_paste = session, home, [], [], [], None
+        self.screen = screen
+
+    @property
+    def screen(self):
+        return self._screen
+
+    @screen.setter
+    def screen(self, text):
+        self._screen = text
+        with open(os.path.join(self.home, "pty.log"), "a") as f:
+            f.write(text)
 
     def claude(self, running):
         """What the start script does: a mark for as long as its Claude runs."""
@@ -34,41 +46,42 @@ class FakeTmux:
 
     def __call__(self, argv, input=None):
         self.calls.append((list(argv), input))
-        if argv[0] == "git":
-            return 0, ""
-        verb = argv[1] if len(argv) > 1 else ""
-        if verb == "has-session":
-            return (0 if self.session else 1), ""
-        if verb == "new-session":
-            self.session = True
-            self.claude(True)
-            return 0, ""
-        if verb == "capture-pane":
-            return 0, self.screen
-        if verb == "load-buffer" and self.during_paste:
-            self.during_paste()
-        if verb == "kill-session":
-            self.session = False
         return 0, ""
 
-    def verbs(self):
-        return [argv[1] for argv, _ in self.calls if argv[0] == "tmux"]
+    def hold(self, script):
+        self.starts.append(script)
+        self.session = True
+        self.claude(True)
+        self.screen = self._screen
+
+    def ask(self, kind, data=b""):
+        if not self.session:
+            return False
+        if kind == b"i":
+            if data.startswith(b"\x1b[200~") and self.during_paste:
+                self.during_paste()
+            self.typed.append(data.decode())
+        elif kind == b"q":
+            self.session = False
+        return True
 
     def pasted(self):
-        return [given for argv, given in self.calls if argv[:2] == ["tmux", "load-buffer"]]
+        return [text[6:-6] for text in self.typed if text.startswith("\x1b[200~")]
 
     def keys(self):
-        return [argv[-1] for argv, _ in self.calls if argv[:2] == ["tmux", "send-keys"]]
+        return [text for text in self.typed if not text.startswith("\x1b[200~")]
 
 
 class Base(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.tmux = FakeTmux(home=self.dir)
+        self.terminal = FakeTerminal(home=self.dir)
         self.agent = self.make()
 
     def make(self, **more):
-        return agent.Agent(self.dir, run=self.tmux, sleep=lambda s: None, **{"rex": False, **more})
+        made = agent.Agent(self.dir, run=self.terminal, sleep=lambda s: None, hold=self.terminal.hold, **more)
+        made._ask = self.terminal.ask
+        return made
 
 
 class Outbox(Base):
@@ -121,15 +134,15 @@ class Identity(Base):
         self.assertEqual(self.agent.status()["runner"], first)
 
     def test_a_rebuilt_runner_has_another(self):
-        other = agent.Agent(tempfile.mkdtemp(), run=self.tmux, sleep=lambda s: None)
+        other = agent.Agent(tempfile.mkdtemp(), run=self.terminal, sleep=lambda s: None)
         self.assertNotEqual(other.ident(), self.agent.ident())
 
     def test_a_message_numbered_for_an_earlier_runner_is_refused_not_kept(self):
-        self.tmux.session = True
-        self.tmux.claude(True)
+        self.terminal.session = True
+        self.terminal.claude(True)
         out = self.agent.deliver(7, "for the runner that was", runner="0123456789ab")
         self.assertEqual((out["ack"], out["stale"], out["runner"]), (None, True, self.agent.ident()))
-        self.assertEqual(self.tmux.pasted(), [])
+        self.assertEqual(self.terminal.pasted(), [])
         self.assertEqual(self.agent.status()["waiting"], 0, "nothing waits under a number that will never come up")
         self.assertTrue(self.agent.deliver(1, "for this one", runner=self.agent.ident())["pasted"])
 
@@ -137,65 +150,65 @@ class Identity(Base):
 class Deliver(Base):
     def setUp(self):
         super().setUp()
-        self.tmux.session = True
-        self.tmux.claude(True)
+        self.terminal.session = True
+        self.terminal.claude(True)
 
     def test_a_message_is_pasted_into_the_terminal_and_submitted(self):
         out = self.agent.deliver(1, "hello\nworld")
         self.assertEqual((out["ack"], out["dup"], out["pasted"]), (1, False, True))
-        self.assertEqual(self.tmux.pasted(), ["hello\nworld"])
-        self.assertEqual(self.tmux.keys(), ["Enter"])
+        self.assertEqual(self.terminal.pasted(), ["hello\nworld"])
+        self.assertEqual(self.terminal.keys(), ["\r"])
 
     def test_the_same_number_twice_is_pasted_once(self):
         self.agent.deliver(1, "hello")
         out = self.agent.deliver(1, "hello")
         self.assertEqual((out["dup"], out["pasted"]), (True, False))
-        self.assertEqual(self.tmux.pasted(), ["hello"])
+        self.assertEqual(self.terminal.pasted(), ["hello"])
 
     def test_a_later_number_waits_for_the_one_before_it_and_nothing_is_lost(self):
         """Seen in review: #2 came the session's way while #1 was still queued on the link; #1 must not read as a duplicate."""
         out = self.agent.deliver(2, "two")
         self.assertEqual((out["ack"], out["dup"], out["pasted"]), (2, False, False))
-        self.assertEqual(self.tmux.pasted(), [])
+        self.assertEqual(self.terminal.pasted(), [])
         out = self.agent.deliver(1, "one")
         self.assertEqual((out["dup"], out["pasted"]), (False, True))
-        self.assertEqual(self.tmux.pasted(), ["one", "two"])
+        self.assertEqual(self.terminal.pasted(), ["one", "two"])
         self.assertTrue(self.agent.deliver(2, "two")["dup"])
 
     def test_with_no_terminal_it_is_kept_and_pasted_when_one_starts(self):
-        self.tmux.session = False
+        self.terminal.session = False
         out = self.agent.deliver(1, "while asleep")
         self.assertEqual((out["ack"], out["pasted"]), (1, False))
         self.agent.ensure(cwd=self.dir)
-        self.assertEqual(self.tmux.pasted(), ["while asleep"])
+        self.assertEqual(self.terminal.pasted(), ["while asleep"])
         self.agent.ensure(cwd=self.dir)  # and not again
-        self.assertEqual(self.tmux.pasted(), ["while asleep"])
+        self.assertEqual(self.terminal.pasted(), ["while asleep"])
 
     def test_it_is_not_pasted_into_a_shell_after_claude_has_exited(self):
         """The terminal falls back to a root shell when Claude exits: a message there would be run as a command."""
-        self.tmux.claude(False)
+        self.terminal.claude(False)
         self.assertFalse(self.agent.deliver(1, "please run `rm -rf build` and retry")["pasted"])
-        self.assertEqual(self.tmux.pasted(), [])
+        self.assertEqual(self.terminal.pasted(), [])
 
     def test_it_waits_while_a_dialog_has_the_screen_and_goes_in_before_the_next_one(self):
-        self.tmux.screen = " Allow this command?\n \u276f Yes\n   No\n Enter to confirm \u00b7 Esc to cancel"
+        self.terminal.screen = " Allow this command?\n \u276f Yes\n   No\n Enter to confirm \u00b7 Esc to cancel"
         self.assertFalse(self.agent.deliver(1, "first")["pasted"])
-        self.tmux.screen = PROMPT
+        self.terminal.screen = PROMPT
         self.agent.deliver(2, "second")
-        self.assertEqual(self.tmux.pasted(), ["first", "second"])
+        self.assertEqual(self.terminal.pasted(), ["first", "second"])
 
     def test_words_on_screen_that_only_look_like_a_dialog_do_not_hold_it(self):
         """A worker reading a file that says "Enter to confirm" is still at its prompt: only the foot of the screen counts."""
-        self.tmux.screen = "  12  FIRST_RUN = ('Choose the text style', 'Press Enter to continue', 'Enter to confirm')\n" + PROMPT
+        self.terminal.screen = "  12  FIRST_RUN = ('Choose the text style', 'Press Enter to continue', 'Enter to confirm')\n" + PROMPT
         self.assertTrue(self.agent.deliver(1, "hello")["pasted"])
 
     def test_settle_pastes_what_waited_once_the_prompt_is_back(self):
-        self.tmux.claude(False)
+        self.terminal.claude(False)
         self.agent.deliver(1, "held")
         self.assertEqual(self.agent.settle(), 0)
-        self.tmux.claude(True)
+        self.terminal.claude(True)
         self.assertEqual(self.agent.settle(), 1)
-        self.assertEqual(self.tmux.pasted(), ["held"])
+        self.assertEqual(self.terminal.pasted(), ["held"])
         self.assertEqual(self.agent.settle(), 0)
 
     def test_the_cursor_outlives_a_restart(self):
@@ -213,7 +226,7 @@ class Deliver(Base):
                     seen.append("free")
                 except OSError:
                     seen.append("held")
-        self.tmux.during_paste = try_lock
+        self.terminal.during_paste = try_lock
         self.agent.deliver(1, "x")
         self.assertEqual(seen, ["held"])
 
@@ -232,8 +245,9 @@ class Ensure(Base):
         task = self.task()
         out = self.agent.ensure(cwd=self.dir, task_file=task, label="w1")
         self.assertEqual((out["terminal"], out["ready"]), ("started", True))
-        new = next(argv for argv, _ in self.tmux.calls if argv[:2] == ["tmux", "new-session"])
-        self.assertIn(self.dir, new)
+        self.assertEqual(self.terminal.starts, [f"{self.dir}/start.sh"])
+        self.assertIn(f"cd {self.dir}\n", self.script())
+        self.assertIn("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1", self.script(), "so Rex scrolls it, and not a round trip")
         self.assertRegex(self.script(), r'claude --permission-mode auto --session-id [0-9a-f-]{36} "\$\(cat ' + task + r'\)"')
         self.assertNotIn("--resume", self.script())
 
@@ -241,7 +255,7 @@ class Ensure(Base):
         """The keeper's own conversation lives in the same folder and is the newer one, so `--continue` could pick it."""
         self.agent.ensure(cwd=self.dir, task_file=self.task())
         started = self.script().split("--session-id ")[1].split()[0]
-        self.tmux.session = False  # the VM slept: the terminal is gone, the files are not
+        self.terminal.session = False  # the VM slept: the terminal is gone, the files are not
         out = self.agent.ensure()
         self.assertEqual(out["terminal"], "resumed")
         self.assertIn(f"--resume {started}", self.script())
@@ -252,7 +266,7 @@ class Ensure(Base):
         flags = "claude --permission-mode auto --model 'opus[1m]' --effort high"
         self.agent.ensure(cwd=self.dir, task_file=self.task(), model="opus[1m]", effort="high")
         self.assertIn(f"\n{flags} --session-id ", self.script())
-        self.tmux.session = False
+        self.terminal.session = False
         self.agent.ensure()
         self.assertRegex(self.script(), rf"\n{re.escape(flags)} --resume \S+ \|\| {re.escape(flags)}\n")
 
@@ -267,53 +281,131 @@ class Ensure(Base):
         self.assertLess(script.index(f"rm -f {mark}"), script.index("exec bash -l"))
 
     def test_a_running_terminal_is_left_alone(self):
-        self.tmux.session = True
+        self.terminal.session = True
         self.assertEqual(self.agent.ensure(cwd=self.dir)["terminal"], "running")
-        self.assertNotIn("new-session", self.tmux.verbs())
+        self.assertFalse(self.terminal.starts)
 
     def test_no_key_is_pressed_in_a_running_terminal_whatever_it_shows(self):
         """Seen in review: Enter pressed into a running worker's dialog, or after what a person had half typed."""
-        self.tmux.session = True
-        self.tmux.screen = " Run this command?\n Enter to confirm \u00b7 Esc to cancel\n\u276f half a senten"
+        self.terminal.session = True
+        self.terminal.screen = " Run this command?\n Enter to confirm \u00b7 Esc to cancel\n\u276f half a senten"
         self.agent.ensure(cwd=self.dir)
-        self.assertEqual(self.tmux.keys(), [])
+        self.assertEqual(self.terminal.keys(), [])
 
     def screens(self, *screens):
-        """An agent whose terminal shows these screens one after another, then Claude's prompt."""
-        left = iter(screens)
-        real = self.tmux.__call__
+        """A terminal that shows these one after another, the next at each Enter, then Claude's prompt."""
+        left, ask = [*screens[1:], PROMPT], self.terminal.ask
 
-        def run(argv, input=None):
-            if argv[:2] == ["tmux", "capture-pane"]:
-                self.tmux.calls.append((list(argv), input))
-                return 0, next(left, PROMPT)
-            return real(argv, input)
-        self.agent = agent.Agent(self.dir, run=run, sleep=lambda s: None)
+        def typed(kind, data=b""):
+            if kind == b"i" and data.endswith(b"\r") and left:
+                self.terminal.screen = left.pop(0)
+            return ask(kind, data)
+        self.terminal._screen = screens[0]
+        self.agent._ask = typed
 
     def test_a_new_vms_first_run_screens_are_stepped_through(self):
         """Seen on a real runner: the theme chooser, then the security notes, before any prompt."""
         self.screens(" Let's get started.\n Choose the text style that looks best with your terminal\n \u276f Auto",
                      " Security notes:\n Press Enter to continue")
         out = self.agent.ensure(cwd=self.dir)
-        self.assertEqual(self.tmux.keys(), ["Enter", "Enter"])
+        self.assertEqual(self.terminal.keys(), ["\r", "\r"])
         self.assertTrue(out["ready"])
 
     def test_a_trust_prompt_is_answered_yes(self):
         self.screens("Trust this folder?\n\u276f No, exit\n  Yes, I trust this folder")
         self.agent.ensure(cwd=self.dir)
-        self.assertEqual(self.tmux.keys()[:2], ["Down", "Enter"])
+        self.assertEqual(self.terminal.keys(), ["\x1b[B\r"])
 
-    def test_tmux_is_asked_for_utf8_so_the_screen_is_not_drawn_in_underscores(self):
-        seen = []
-        with mock.patch.object(agent.subprocess, "run", lambda argv, **kw: seen.append(argv) or mock.Mock(returncode=0, stdout="", stderr="")):
-            agent._run(["tmux", "has-session", "-t", "athena"])
-        self.assertEqual(seen[0][:2], ["tmux", "-u"])
 
-    def test_the_status_line_names_the_worker_and_the_way_back(self):
-        self.agent.ensure(cwd=self.dir, label="w1")
-        options = " ".join(" ".join(argv) for argv, _ in self.tmux.calls if argv[:2] == ["tmux", "set-option"])
-        self.assertIn("w1", options)
-        self.assertIn("ctrl-b d", options)
+class Holder(unittest.TestCase):
+    """The terminal itself and a window on it, both real: a program on a pseudo-terminal, its holder, and the Mac's tab at the far end."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        place = os.environ.get("ATHENA_SANDBOX_SOCKETS") or self.dir
+        self.socket, self.log = os.path.join(place, f"p{os.getpid()}-{id(self) % 9999}"), os.path.join(self.dir, "pty.log")
+        self.held = None
+
+    def tearDown(self):
+        if self.held and self.held.poll() is None:
+            self.held.terminate()
+            self.held.wait()
+
+    def start(self, script):
+        path = os.path.join(self.dir, "run.sh")
+        Path(path).write_text("#!/bin/sh\n" + script)
+        os.chmod(path, 0o755)
+        code = ("import sys; sys.path.insert(0, %r)\nfrom athena.caps.cloudlink import agent\n"
+                "agent.Terminal([%r], %r, %r).serve()" % (str(Path(cloudlink.__file__).parents[3]), path, self.socket, self.log))
+        self.held = subprocess.Popen([sys.executable, "-B", "-c", code])
+        for _ in range(200):
+            if os.path.exists(self.socket):
+                return
+            time.sleep(0.02)
+        self.fail("nothing holds it")
+
+    def window(self, known=None):
+        """A tab, following until told otherwise: (the tab, what it drew so far, a way to cut its connection)."""
+        out, into = os.pipe()
+        tab_ = known or tab.Tab(out=into)
+        tab_.out = into
+        code = ("import sys; sys.path.insert(0, %r)\nfrom athena.caps.cloudlink import agent\nagent.pipe(%r)"
+                % (str(Path(cloudlink.__file__).parents[3]), self.socket))
+        threading.Thread(target=tab_.follow, args=([sys.executable, "-B", "-c", code],), daemon=True).start()
+        drawn = bytearray()
+
+        def read():
+            while True:
+                data = os.read(out, 65536)
+                if not data:
+                    return
+                drawn.extend(data)
+        threading.Thread(target=read, daemon=True).start()
+        return tab_, drawn
+
+    def until(self, drawn, words):
+        for _ in range(500):
+            if words in bytes(drawn):
+                return
+            time.sleep(0.01)
+        self.fail(f"{words!r} never came: {bytes(drawn)[-300:]!r}")
+
+    def test_what_is_printed_comes_as_it_is_and_what_is_typed_goes_there(self):
+        self.start("printf '\\033[38;2;1;2;3mred\\033[0m \\342\\217\\272\\n'; read line; echo \"got $line\"; sleep 30\n")
+        tab_, drawn = self.window()
+        self.until(drawn, b"\x1b[38;2;1;2;3mred\x1b[0m \xe2\x8f\xba")
+        tab_.typed(b"hello\r")
+        self.until(drawn, b"got hello")
+        self.assertIn(b"app=claude-code", bytes(drawn), "its tab is Claude's to Rex, not its carrier's")
+
+    def test_a_dropped_connection_goes_on_from_the_byte_it_had(self):
+        self.start("i=0; while [ $i -lt 400 ]; do echo line-$i-; i=$((i+1)); sleep 0.005; done; sleep 30\n")
+        tab_, first = self.window()
+        self.until(first, b"line-50-")
+        tab_.far.kill()
+        time.sleep(0.3)
+        tab_, second = self.window(tab_)
+        self.until(second, b"line-399-")
+        whole = (bytes(first) + bytes(second)).replace(tab.RESET + tab.NAMED, b"")
+        self.assertEqual(whole.replace(b"\r", b"").split(), [f"line-{n}-".encode() for n in range(400)], "nothing twice, nothing lost")
+
+    def test_another_terminal_starts_clean(self):
+        self.start("echo one; sleep 30\n")
+        tab_, first = self.window()
+        self.until(first, b"one")
+        self.held.terminate()
+        self.held.wait()
+        os.remove(self.socket)
+        time.sleep(0.2)
+        self.start("echo two; sleep 30\n")
+        tab_, second = self.window(tab_)
+        self.until(second, b"two")
+        self.assertTrue(bytes(second).startswith(tab.RESET))
+
+    def test_the_window_sets_the_size(self):
+        self.start("sleep 0.5; stty size; sleep 30\n")
+        with mock.patch.object(tab.shutil, "get_terminal_size", return_value=os.terminal_size((123, 45))):
+            _, drawn = self.window()
+            self.until(drawn, b"45 123")
 
 
 class Shim(Base):
@@ -329,7 +421,7 @@ class Shim(Base):
                          "--concern", "CI not run", "--summary", "fixed it", *more)
 
     def git(self):
-        return [argv for argv, _ in self.tmux.calls if argv[0] == "git"]
+        return [argv for argv, _ in self.terminal.calls if argv[0] == "git"]
 
     def test_a_report_goes_to_the_outbox_whole(self):
         self.agent.touch_reader()
@@ -387,32 +479,32 @@ class Shim(Base):
 
     def test_outbox_also_pastes_what_waited(self):
         """With the window attached nothing else would: the reader's own channel is what comes by."""
-        self.tmux.session = True
+        self.terminal.session = True
         self.agent.deliver(1, "held")
-        self.tmux.claude(True)
+        self.terminal.claude(True)
         self.call("outbox")
-        self.assertEqual(self.tmux.pasted(), ["held"])
+        self.assertEqual(self.terminal.pasted(), ["held"])
 
     def test_deliver_reads_its_message_as_json_on_standard_input(self):
-        self.tmux.session = True
-        self.tmux.claude(True)
+        self.terminal.session = True
+        self.terminal.claude(True)
         code, said = self.call("deliver", stdin=json.dumps({"seq": 1, "text": "hi", "runner": self.agent.ident()}))
         self.assertEqual(json.loads(said)["ack"], 1)
-        self.assertEqual(self.tmux.pasted(), ["hi"])
+        self.assertEqual(self.terminal.pasted(), ["hi"])
 
     def test_the_keeper_passes_on_a_message_that_came_the_old_way(self):
-        self.tmux.session = True
-        self.tmux.claude(True)
+        self.terminal.session = True
+        self.terminal.claude(True)
         code, said = self.call("relay", "1", stdin="line one\nline two\n")
         self.assertEqual(code, 0)
-        self.assertEqual(self.tmux.pasted(), ["line one\nline two"])
+        self.assertEqual(self.terminal.pasted(), ["line one\nline two"])
         self.assertTrue(self.agent.deliver(1, "line one\nline two")["dup"])  # and the link's own retry of it is not pasted again
 
     def test_athena_asking_over_ssh_never_starts_a_terminal(self):
         """Only the session's hook has the session's environment: a Claude started over SSH would not be signed in."""
         code, said = self.call("ensure", "--label", "w1", "--branch", "t/c")
         self.assertEqual(json.loads(said)["terminal"], "none")
-        self.assertNotIn("new-session", self.tmux.verbs())
+        self.assertFalse(self.terminal.starts)
 
 
 class Hook(Base):
@@ -445,7 +537,7 @@ class Hook(Base):
         script = Path(self.dir, "start.sh").read_text()
         self.assertIn("claude --permission-mode auto --model opus --effort high --session-id ", script)
         self.assertIn("ATHENA_TERMINAL=1", script, "its own prompts are not taken by the hook")
-        asked = [argv for argv, _ in self.tmux.calls]
+        asked = [argv for argv, _ in self.terminal.calls]
         self.assertIn(["git", "-C", self.dir, "config", "user.email", "ada@example.com"], asked)
         self.assertTrue(any(argv[:1] == ["python3"] and "setup" in argv for argv in asked), "its work folder is made")
 
@@ -454,7 +546,7 @@ class Hook(Base):
         start = self.now
         self.assertTrue(self.agent.awake())
         self.assertLess(self.now - start, 300, "an idle session's VM is paused after five minutes")
-        self.assertEqual(sum(argv == ["athena-join"] for argv, _ in self.tmux.calls), 1)
+        self.assertEqual(sum(argv == ["athena-join"] for argv, _ in self.terminal.calls), 1)
         self.during = self.agent.release
         self.assertFalse(self.agent.awake())
 
@@ -467,8 +559,8 @@ class Hook(Base):
         while self.agent.awake():
             stretches += 1
         self.assertAlmostEqual(stretches * agent.AWAKE_EVERY / 3600, 48, delta=0.2)
-        self.assertFalse(self.tmux.session)
-        pushed = [argv for argv, _ in self.tmux.calls if argv[0] == "git" and "commit" in argv]
+        self.assertFalse(self.terminal.session)
+        pushed = [argv for argv, _ in self.terminal.calls if argv[0] == "git" and "commit" in argv]
         self.assertIn('"status": "BLOCKED"', pushed[0][-1])
         self.assertIn("with no report filed", self.agent.outbox()[-1]["text"])
         self.assertEqual(self.prompt("hello"), "this worker is finished")
@@ -476,30 +568,30 @@ class Hook(Base):
     def test_time_up_after_a_report_leaves_that_report_last(self):
         self.agent.post("report", {"report": {"status": "DONE"}})
         self.agent.expire()
-        self.assertFalse([argv for argv, _ in self.tmux.calls if "commit" in argv])
+        self.assertFalse([argv for argv, _ in self.terminal.calls if "commit" in argv])
 
     def test_a_terminal_that_is_gone_comes_back_on_its_own_conversation(self):
         self.launch()
-        self.tmux.session = False
+        self.terminal.session = False
         self.agent.awake()
-        self.assertEqual(self.tmux.verbs().count("new-session"), 2)
+        self.assertEqual(len(self.terminal.starts), 2)
         self.assertIn("--resume ", Path(self.dir, "start.sh").read_text())
 
     def test_a_later_prompt_is_a_message_for_the_terminal(self):
         self.launch()
         for text, pasted in (("check the empty state", "check the empty state"), (agent.sent(1, "two\nlines"), "two\nlines")):
             self.prompt(text)
-            self.assertEqual(self.tmux.pasted()[-1], pasted)
-        count, until = len(self.tmux.pasted()), json.loads(Path(self.dir, "worker.json").read_text())["until"]
+            self.assertEqual(self.terminal.pasted()[-1], pasted)
+        count, until = len(self.terminal.pasted()), json.loads(Path(self.dir, "worker.json").read_text())["until"]
         self.prompt(agent.WAKE)
         self.launch(again=True, until=1.0)
-        self.assertEqual(len(self.tmux.pasted()), count, "a wake is only a wake")
+        self.assertEqual(len(self.terminal.pasted()), count, "a wake is only a wake")
         self.assertEqual(json.loads(Path(self.dir, "worker.json").read_text())["until"], until)
 
     def test_a_rebuilt_machine_starts_the_worker_again(self):
         self.launch(again=True)
         self.assertEqual(Path(self.dir, "task.txt").read_text(), "Fix the thing.\n\nYour goal: it is fixed")
-        self.assertIn("new-session", self.tmux.verbs())
+        self.assertTrue(self.terminal.starts)
 
     def test_what_goes_wrong_is_said_and_the_sessions_own_claude_still_gets_nothing(self):
         with mock.patch.object(agent.sys, "stdin", io.StringIO('{"prompt": "athena-worker: {bad", "cwd": "/x"}')), \
@@ -508,81 +600,6 @@ class Hook(Base):
         said = json.loads(out.getvalue())
         self.assertEqual(said["decision"], "block")
         self.assertIn("could not start its worker", said["reason"])
-
-
-class FakeRex:
-    """Rex's CLI on the runner, as the agent calls it: one server, its sessions, and what was typed."""
-    PLACE = {"session_id": "session:1", "initial_windows": [{"block_ids": ["block:1"]}]}
-
-    def __init__(self, home):
-        self.home, self.up, self.sessions, self.calls, self.typed = home, False, set(), [], []
-
-    def __call__(self, argv, input=None):
-        self.calls.append(list(argv))
-        if argv[:2] == ["sh", "-c"] and "rex server run" in argv[2]:
-            self.up = True
-        if argv[0] != "rex":
-            return 0, ""
-        verb = argv[4:]
-        if not self.up:
-            return 1, "no Rex server is running"
-        if verb[0] == "new":
-            self.sessions.add("session:1")
-            open(os.path.join(self.home, "claude.running"), "w").close()
-            return 0, json.dumps(self.PLACE)
-        if verb[:2] == ["session", "inspect"]:
-            return (0 if verb[2] in self.sessions else 3), ""
-        if verb[0] == "capture":
-            return 0, PROMPT
-        if verb[0] == "api":
-            self.typed.append(json.loads(input)["event"]["payload"]["text"])
-        if verb[0] == "send-key":
-            self.typed.append(verb[-1])
-        if verb[0] == "kill":
-            self.sessions.discard(verb[1])
-        return 0, ""
-
-
-class InRex(unittest.TestCase):
-    """The same worker with its terminal in the runner's own Rex server."""
-    def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.rex = FakeRex(self.dir)
-        self.agent = agent.Agent(self.dir, run=self.rex, sleep=lambda s: None, rex=True)
-        Path(self.dir, "task.txt").write_text("the task")
-
-    def start(self):
-        return self.agent.ensure(cwd=self.dir, task_file=f"{self.dir}/task.txt", label="w1", model="opus")
-
-    def test_it_starts_the_server_once_and_its_claude_in_it(self):
-        out = self.start()
-        self.assertEqual((out["terminal"], out["ready"]), ("started", True))
-        self.start()
-        self.assertEqual(sum("rex server run" in " ".join(call) for call in self.rex.calls), 1)
-        made = [call for call in self.rex.calls if "new" in call[4:5]]
-        self.assertEqual([call[4:] for call in made], [["new", "w1", "-c", self.dir, "--json", "--", f"{self.dir}/start.sh"]])
-        script = Path(self.dir, "start.sh").read_text()
-        self.assertIn("COLORTERM=truecolor", script)
-        self.assertNotIn("TERM=xterm-256color", script, "Rex names its own terminal")
-        self.assertFalse([call for call in self.rex.calls if call[0] == "tmux"])
-
-    def test_a_message_is_pasted_whole_then_entered(self):
-        self.start()
-        self.assertTrue(self.agent.deliver(1, "two\nlines")["pasted"])
-        self.assertEqual(self.rex.typed, ["two\nlines", "enter"])
-
-    def test_a_restarted_machine_resumes_in_a_new_server(self):
-        self.start()
-        first = Path(self.dir, "start.sh").read_text().split("--session-id ")[1].split()[0]
-        self.rex.up, self.rex.sessions = False, set()
-        self.assertFalse(self.agent.has_terminal())
-        self.assertEqual(self.start()["terminal"], "resumed")
-        self.assertIn(f"--resume {first}", Path(self.dir, "start.sh").read_text())
-
-    def test_a_rex_that_makes_no_terminal_is_said(self):
-        self.rex.PLACE = {}
-        with self.assertRaisesRegex(RuntimeError, "Rex made no terminal"):
-            self.start()
 
 
 class Join(unittest.TestCase):
@@ -609,15 +626,16 @@ class Join(unittest.TestCase):
 class CommitsAsTheHuman(Base):
     def test_the_checkout_gets_the_humans_identity_before_claude_starts_and_when_it_already_runs(self):
         for running in (False, True):
-            self.tmux.calls.clear()
-            self.tmux.session = running
+            self.terminal.calls.clear()
+            self.terminal.session = running
             self.agent.ensure(cwd=self.dir, git_name="Ada Human", git_email="ada@example.com")
-            asked = [argv for argv, _ in self.tmux.calls]
+            asked = [argv for argv, _ in self.terminal.calls]
             for key, value in (("name", "Ada Human"), ("email", "ada@example.com")):
                 self.assertIn(["git", "-C", self.dir, "config", f"user.{key}", value], asked)
             if not running:
                 self.assertLess(asked.index(["git", "-C", self.dir, "config", "user.email", "ada@example.com"]),
-                                next(i for i, argv in enumerate(asked) if argv[1] == "new-session"))
+                                len(asked), "before its Claude is started")
+                self.assertEqual(len(self.terminal.starts), 1)
 
 
 class EnvironmentSetup(unittest.TestCase):
