@@ -28,6 +28,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import statistics
 import subprocess
@@ -46,6 +47,8 @@ from athena.kernel.backend import Place
 SUMMARY = "a cloud worker's live terminal and instant messages, over the owner's tailnet (spawn --cloud --environment)"
 TAG_RUNNER, TAG_HQ = "tag:athena-cloud", "tag:athena-hq"
 AGENT_SOURCE = Path(__file__).with_name("agent.py")
+SETUP_SCRIPT = Path(__file__).with_name("setup.sh")
+STAMP = re.compile(r"^setup_version=.*\n", re.M)
 AGENT_DIR = "/var/lib/athena"
 AGENT = f"{AGENT_DIR}/agent.py"
 RUNNER_SOCKET = "/run/athena/tailscaled.sock"
@@ -137,7 +140,7 @@ def ssh_argv(node, command, tty=False, home=None) -> list:
 
     def path(name):  # SSH reads an option's value as words, so a path with a space in it is quoted
         return f'"{home}/{name}"' if re.search(r"\s", str(home)) else f"{home}/{name}"
-    options = ["ProxyCommand=tailscale " + shlex.quote(f"--socket={home}/tailscaled.sock") + " nc %h %p", "StrictHostKeyChecking=yes",
+    options = [f"ProxyCommand={shlex.quote(tool('tailscale'))} " + shlex.quote(f"--socket={home}/tailscaled.sock") + " nc %h %p", "StrictHostKeyChecking=yes",
                f"UserKnownHostsFile={path('known_hosts-' + node['name'])}", "ControlMaster=auto", f"ControlPath={path('cm-%C')}",
                "ControlPersist=120", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=2", "BatchMode=yes",
                "ForwardAgent=no", "ClearAllForwardings=yes",  # nothing of this Mac goes to a machine the worker's Claude is root on
@@ -149,11 +152,24 @@ def ssh_argv(node, command, tty=False, home=None) -> list:
 # athena's own Tailscale
 
 
+def programs_dir() -> Path:
+    """Where `cloud-link setup` puts Tailscale's two programs on a Mac that has none."""
+    return store.path("cloudlink", "bin")
+
+
+def tool(name) -> str:
+    """`tailscale` or `tailscaled`: PATH's when both are there, as the two belong together (the app brings only the first), else athena's own."""
+    if all(shutil.which(one) for one in ("tailscale", "tailscaled")):
+        return name
+    own = programs_dir() / name
+    return str(own) if own.exists() else name
+
+
 def _ts(*args, timeout=20):
     try:
-        done = subprocess.run(["tailscale", f"--socket={run_dir()}/tailscaled.sock", *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+        done = subprocess.run([tool("tailscale"), f"--socket={run_dir()}/tailscaled.sock", *args], capture_output=True, text=True, errors="replace", timeout=timeout)
     except FileNotFoundError:
-        raise LinkError("tailscale is not installed here: the link to cloud workers needs its `tailscale` and `tailscaled`")
+        raise LinkError("tailscale is not installed here, and the link to cloud workers needs it: run athena cloud-link setup")
     except subprocess.TimeoutExpired:
         return 124, "tailscale did not answer"
     return done.returncode, (done.stdout or "") + (done.stderr or "")
@@ -189,11 +205,11 @@ def up() -> dict:
         if now is None:
             log = open(home() / "tailscaled.log", "ab")
             try:
-                proc = subprocess.Popen(["tailscaled", "--tun=userspace-networking", f"--statedir={home()}",
+                proc = subprocess.Popen([tool("tailscaled"), "--tun=userspace-networking", f"--statedir={home()}",
                                          f"--state={home()}/tailscaled.state", f"--socket={run_dir()}/tailscaled.sock"],
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
             except FileNotFoundError:
-                raise LinkError("tailscaled is not installed here: the link to cloud workers needs it")
+                raise LinkError("tailscaled is not installed here, and the link to cloud workers needs it: run athena cloud-link setup")
             finally:
                 log.close()
             store.write_text(home() / "tailscaled.pid", str(proc.pid))
@@ -203,7 +219,8 @@ def up() -> dict:
                 time.sleep(0.25)
         secret = secret_file()
         if not secret.exists():
-            raise LinkError(f"no Tailscale credential at {secret}: an OAuth client secret scoped to auth keys for {TAG_HQ}, mode 0600")
+            raise LinkError(f"no Tailscale credential at {secret}: an OAuth client secret scoped to auth keys for {TAG_HQ}, mode 0600. "
+                            "`athena cloud-link setup` makes it")
         code, said = _ts(*up_argv(secret), timeout=60)
         now = status()
         if not now or now.get("BackendState") != "Running":
@@ -645,6 +662,60 @@ def record_report(name, worker, report, summary):
     return True
 
 
+# Which setup script the environment has
+
+
+def script_version(text=None) -> str:
+    """The sha256 of setup.sh without the one line that holds it. The script can't see how it is run, so it can't hash itself: it
+    carries this, and writes it on the machine it sets up."""
+    return hashlib.sha256(STAMP.sub("", SETUP_SCRIPT.read_text() if text is None else text, count=1).encode()).hexdigest()
+
+
+def _environments() -> Path:
+    return store.path("cloudlink", "environments.json")
+
+
+def note_script(environment, version, at, joined=False):
+    """What a worker launched at `at` says its environment's script was, or the person pasted then. An older worker says nothing of the
+    environment as it is now: its machine was made with the script of its day."""
+    with store.locked("locks/cloudlink-environments.lock"):
+        every = store.read_dict(_environments())
+        had = every.get(environment) or {}
+        new = dict(had)
+        if at >= float(had.get("at") or 0) or version == script_version():
+            new.update(script=version, at=max(at, float(had.get("at") or 0)))
+        if joined:
+            new["joined"] = True
+        if new != had:
+            store.write_json(_environments(), {**every, environment: new}, indent=1)
+
+
+def script_is_old(environment):
+    """Whether the environment's script is another than this athena's, as the last worker there said; None when none has."""
+    known = (store.read_dict(_environments()).get(environment) or {}).get("script")
+    return None if known is None else known != script_version()
+
+
+def has_joined(environment) -> bool:
+    """Whether a worker of that environment was ever on the tailnet, which takes its network secret."""
+    return bool((store.read_dict(_environments()).get(environment) or {}).get("joined")) or any(
+        linked(worker) and worker.get("environment") == environment
+        and store.read_dict(store.path("run", f"cloudlink-{worker['name']}.json")).get("runner") for worker in ledger.live())
+
+
+def checks(ctx):
+    """An old script has a name of its own, there only while it is old. `athena update` goes back to the release before when a check that
+    passed fails, and a release that brings a new setup.sh must not undo itself over it."""
+    environment = link_environment()
+    old = script_is_old(environment) if environment else None
+    if old is None:
+        return []
+    if old:
+        return [caps.Check("cloud-link-script", False, "the environment's setup script is older than this athena: run athena cloud-link setup",
+                           short="old cloud setup script")]
+    return [caps.Check("cloud-link", True, "the cloud environment's setup script is this athena's")]
+
+
 # Bringing the runner's side up
 
 
@@ -689,6 +760,8 @@ def ensure(name, worker=None, link=None) -> dict:
     link.runner_is(answer.get("runner"))  # a new runner: this side's numbers and what it had copied start over
     with link._state() as held:
         held["agent"] = [digest, node["ip"]]
+    if worker.get("environment") and "setup" in answer:
+        note_script(worker["environment"], answer["setup"], float(worker.get("spawned") or 0), joined=True)
     try:
         who = gitops.identity(worker["repo"]) if worker.get("repo") else {}
     except gitops.GitError as exc:
@@ -908,12 +981,17 @@ def measure_messages(name, worker, count=20, sends=3) -> dict:
 
 
 def _configure(p):
-    p.add_argument("action", choices=("status", "up", "down", "ensure", "measure"))
+    from athena.caps.cloudlink import setup
+    p.add_argument("action", choices=("setup", "status", "up", "down", "ensure", "measure"))
     p.add_argument("worker", nargs="?")
     p.add_argument("--count", type=int, default=50, help="measure: how many keys to type and time")
+    setup.configure(p)
 
 
 def _run(args):
+    if args.action == "setup":
+        from athena.caps.cloudlink import setup
+        return setup.run(args)
     if args.action == "up":
         now = rise()
         print(f"athena's Tailscale is up as {(now.get('Self') or {}).get('HostName')}, shields up: it takes no connection")
@@ -943,5 +1021,5 @@ def _run(args):
 
 
 def commands():
-    return {"cloud-link": caps.Command("the tailnet link to cloud workers: its state, athena's own node up or down, a measure",
+    return {"cloud-link": caps.Command("the tailnet link to cloud workers: set it up, its state, athena's own node up or down, a measure",
                                        _configure, _run)}
