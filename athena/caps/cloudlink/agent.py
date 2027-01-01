@@ -970,6 +970,15 @@ def _report(agent, args) -> int:
     return 0
 
 
+def _guard() -> int:
+    event = json.load(sys.stdin)
+    why = refused((event.get("tool_input") or {}).get("command")) if event.get("tool_name") == "Bash" else ""
+    if why:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                 "permissionDecisionReason": f"athena rule: {why}"}}))
+    return 0
+
+
 def _asked(agent, kind, body) -> int:
     """A request to the Mac, and its answer as the command's own output."""
     found = agent.request(kind, body)
@@ -1104,6 +1113,8 @@ def main(argv=None, agent=None) -> int:
     sub.add_parser("release")
     sub.add_parser("status")
     args = parser.parse_args(argv)
+    if args.verb == "guard":  # before anything that can fail: a hook that fails refuses nothing
+        return _guard()
     agent = agent or Agent()
     if args.verb == "report":
         return _report(agent, args)
@@ -1146,12 +1157,6 @@ def main(argv=None, agent=None) -> int:
             return 0
         agent.turn(args.state)
         agent._ask(b"o", f"\x1b]7501;state={args.state}:app=claude-code\x1b\\".encode())
-    elif args.verb == "guard":
-        event = json.load(sys.stdin)
-        why = refused((event.get("tool_input") or {}).get("command")) if event.get("tool_name") == "Bash" else ""
-        if why:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                                     "permissionDecisionReason": f"athena rule: {why}"}}))
     elif args.verb == "threads":
         if args.worker not in (None, agent._read("worker.json", {}).get("name")):
             print("only your own PR's threads can be read from here", file=sys.stderr)

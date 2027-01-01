@@ -299,6 +299,14 @@ class Guard(Runner):
             self.assertIsNone(self.guard(command), command)
         self.assertIsNone(self.guard("git push --force", tool="Read"))
 
+    def test_it_refuses_with_no_folder_of_the_agents_to_be_had(self):
+        """Seen live: it made the folder first, failed where it may not, and a hook that fails lets the command through."""
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": self.REFUSED[0]}})
+        done = subprocess.run([sys.executable, agent.__file__, "guard"], input=event, capture_output=True, text=True,
+                              env={**os.environ, "ATHENA_AGENT_DIR": "/dev/null/none"})
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertIn('"deny"', done.stdout)
+
     def test_it_says_what_athenas_own_rules_say(self):
         for command in self.REFUSED + self.FINE + ("git push 'unclosed", "git push origin main <<'X'\nit's\nX"):
             self.assertEqual(agent.refused(command), rules.refused(command), command)
