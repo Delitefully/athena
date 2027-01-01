@@ -1,6 +1,7 @@
 """The tailnet link to a cloud worker's runner (athena/caps/cloudlink): finding its node in what `tailscale status --json`
 prints, the SSH command, the two message queues, and the pane's attach, fall back and reconnect. The runner is stood in for by
 a function; no tailscale, ssh or network runs."""
+import calendar
 import io
 import json
 import os
@@ -8,13 +9,14 @@ import shlex
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from harness import Case
 
-from athena.caps import cloudlink, watch
+from athena.caps import cloudlink, limits, watch
 from athena.caps.cloudlink import agent
 from athena.kernel import caps
 
@@ -344,6 +346,7 @@ class Wake(LinkCase):
         super().setUp()
         with self.link._state() as state:
             state["runner"] = "r1"  # it was there before
+        self.session_says((0, "ok"))
 
     def test_one_that_never_joined_is_said_and_its_task_is_not_sent_again(self):
         """Seen in review: with the setup script not in the environment, the session's own model had the task, and was sent it four times."""
@@ -413,6 +416,94 @@ class Wake(LinkCase):
         self.link.found()
         self.link.missing("gone", now=1000 + cloudlink.WAKE_AFTER + 1)
         self.assertEqual(self.fallbacks, [])
+
+    LIMIT = "You've hit your 5-hour limit \u00b7 resets 5:50am (UTC)"  # as a real session ended, at 05:16 UTC
+    HIT = calendar.timegm((2027, 1, 1, 5, 16, 0))
+    RESET = calendar.timegm((2027, 1, 1, 5, 50, 0))
+
+    def session_says(self, *said):
+        """What the session's events end with, each (minutes after HIT, text); counts the reads."""
+        self.reads = 0
+
+        def newest(session, pages=1):
+            self.reads += 1
+            self.assertEqual(session, SESSION)
+            if said and isinstance(said[0], Exception):
+                raise said[0]
+            events = []
+            for after, text in said:
+                at = None if after is None else time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.HIT + 60 * after))
+                events += [{"kind": "told", "what": "message to Claude", "at": at, "text": "Stop hook feedback:\n" + agent.AGAIN},
+                           {"kind": "said", "what": "Claude", "at": at, "text": text}]
+            return events + [{"kind": "other", "what": "turn stopped or failed", "at": None, "text": ""}]
+        patch = mock.patch.object(cloudlink._cloudevents, "newest", newest)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def away(self, *times):
+        for when in times:
+            self.link.missing("not on the tailnet", now=when)
+
+    def test_one_stopped_by_a_usage_limit_is_woken_when_it_resets_and_not_before(self):
+        self.session_says((-5, "ok"), (0, self.LIMIT))
+        start = self.HIT + 60
+        self.away(start, start + cloudlink.WAKE_AFTER, *range(start + 600, self.RESET, 300))
+        self.assertEqual((self.fallbacks, self.reads, len(self.to_hq)), ([], 1, 1), "read once, said once, and no wake that could not work")
+        self.assertIn("usage limit", self.to_hq[0])
+        self.assertIn(time.strftime("%H:%M", time.localtime(self.RESET)), self.to_hq[0])
+        after = self.RESET + cloudlink.LIMIT_MARGIN
+        self.away(after)
+        self.assertEqual(len(self.fallbacks), 1)
+        self.away(*[after + sum(cloudlink.WAKE_BACKOFF[:n]) for n in (1, 2, 3)])
+        self.assertEqual(len(self.fallbacks), 4, "its tries all come after the reset")
+
+    def test_a_limit_hit_again_after_a_wake_is_waited_for_again(self):
+        self.session_says((0, self.LIMIT))
+        self.away(self.HIT + 60, self.HIT + 200)
+        self.link.found()
+        self.session_says((0, self.LIMIT), (40, "You've hit your 5-hour limit \u00b7 resets 10:50am (UTC)"))
+        back = self.HIT + 45 * 60
+        self.away(back, back + cloudlink.WAKE_AFTER, back + 4 * 3600)
+        self.assertEqual(self.fallbacks, [])
+        self.away(self.RESET + 5 * 3600 + cloudlink.LIMIT_MARGIN)
+        self.assertEqual(len(self.fallbacks), 1)
+
+    def test_a_limit_that_names_no_time_is_tried_again_hourly_and_never_given_up_for_it(self):
+        for text in ("You've hit your weekly limit \u00b7 resets Jan 4, 5am (UTC)", "You've hit your 5-hour limit \u00b7 resets soon",
+                     "You've hit your weekly limit \u00b7 resets 5am (UTC)"):  # 05:00 had passed: some other day's
+            with self.subTest(text=text):
+                self.link.forget()
+                self.fallbacks.clear()
+                with self.link._state() as state:
+                    state["runner"] = "r1"
+                for hour in range(6):  # a wake that only meets the limit again leaves its words again
+                    self.session_says((60 * hour, text))
+                    at = self.HIT + 3600 * hour + 60
+                    self.away(at, at + cloudlink.WAKE_AFTER, at + 1800)
+                    self.assertEqual(len(self.fallbacks), hour)
+                    self.away(self.HIT + 3600 * (hour + 1))
+                    self.assertEqual(len(self.fallbacks), hour + 1)
+                    self.link.found()
+
+    def test_an_old_limit_or_a_quoted_one_or_none_to_be_read_is_no_reason_to_wait(self):
+        for said in ([(-60, self.LIMIT), (0, "ok")], [(0, f"The row reads: {self.LIMIT}")], [(-120, self.LIMIT.replace("5:50", "3:50"))], [(None, self.LIMIT)], [],
+                     [cloudlink._cloudevents.EventsError("no answer in 30s")]):
+            with self.subTest(said=str(said)[:60]):
+                self.link.forget()
+                self.fallbacks.clear()
+                with self.link._state() as state:
+                    state["runner"] = "r1"
+                self.session_says(*said)
+                self.away(self.HIT + 60, self.HIT + 60 + cloudlink.WAKE_AFTER)
+                self.assertEqual(len(self.fallbacks), 1)
+
+    def test_when_its_session_cant_be_read_the_limit_the_fleet_is_parked_for_counts(self):
+        self.session_says(cloudlink._cloudevents.EventsError("no answer in 30s"))
+        with mock.patch.object(limits, "parked", lambda now: self.RESET if now < self.RESET else None):
+            self.away(self.HIT + 60, self.HIT + 200, self.RESET - 1)
+            self.assertEqual(self.fallbacks, [])
+            self.away(self.RESET + cloudlink.LIMIT_MARGIN)
+            self.assertEqual(len(self.fallbacks), 1)
 
     def test_a_wake_that_cannot_be_sent_is_not_fatal(self):
         self.link.fallback = mock.Mock(side_effect=RuntimeError("claude is not signed in"))

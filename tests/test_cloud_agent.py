@@ -644,6 +644,17 @@ class Hook(Base):
         self.during = self.agent.release
         self.assertFalse(self.agent.awake())
 
+    def test_what_the_hook_has_it_answer_says_what_it_is(self):
+        """Seen live: asked for one word again and again with no reason given, Haiku took the hook for a broken one and refused it."""
+        self.launch()
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            agent.main(["awake"], self.agent)
+        said = json.loads(out.getvalue())
+        self.assertEqual((said["decision"], said["reason"]), ("block", agent.AGAIN))
+        self.assertNotEqual(agent.AGAIN, agent.WORD)
+        for words in ("timer", "paused", "every few minutes"):
+            self.assertIn(words, agent.AGAIN)
+
     def test_a_session_with_no_worker_is_left_to_end_its_turn(self):
         self.assertFalse(self.agent.awake())
 

@@ -253,17 +253,20 @@ ordinary cloud worker. What changes from a cloud worker without the link:
   (why); 2 queued; messages go by `claude -p --cloud` and reports by the branch meanwhile`.
 - **Kept awake, without this Mac.** Anthropic pauses a VM about five minutes after its session goes idle, and stopped one whose
   session only waited after about 24 (both seen). So a Stop hook on the VM waits four minutes, then has the session's own model, Haiku
-  at low effort, say one word, and again, for as long as the worker is wanted. The same loop brings back a terminal that died, and the
+  at low effort, answer a short message that says what it is for, and again, for as long as the worker is wanted. The same loop brings back a terminal that died, and the
   tailnet if it dropped. Claude Code ends a turn that a Stop hook has held eight times in a row, so the setup script lifts that
-  (`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0`). **Seen live for 78 minutes:** 17 such words on one boot, with a worker pushing throughout
-  and nothing from this Mac after a look in the first minutes. The full 48 hours, not yet.
-- **What keeping awake uses.** Each word reads the session's conversation again from the cache, about 80,000 tokens in that run, and
-  the conversation grows a little each time. At Haiku 5.5's API prices that comes to an estimated $1.60 for a worker's first 24 hours
-  and $3.20 for the next, as prompts over 100,000 tokens cost more. It counts as usage of your Claude plan, beside the worker's own.
+  (`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0`). **Seen live for 3 hours 43 minutes**, with nothing from this Mac after a look in the
+  first minutes. That run was meant to last 48 hours, and ended as the account reached its 5-hour usage limit: a turn that fails on a
+  limit runs no Stop hook, so the session went idle and its VM went. See "A VM that stopped" below. The full 48 hours, not yet.
+- **What keeping awake uses.** Each answer reads the session's conversation again from the cache, about 80,000 tokens at the start, and
+  the conversation grows a little each time. At Haiku 5.5's API prices that comes to an estimated $1.80 for a worker's first 24 hours
+  and $3.60 for the next, as prompts over 100,000 tokens cost more. It counts as usage of your Claude plan, beside the worker's own.
 - **Its time.** A linked worker ends `rex.cloud_expiry_hours` (48) after its launch. The VM does it by itself: it posts a message,
   pushes a BLOCKED report if none was filed, and lets its session go idle. athena retires the worker at the same time, and tells HQ.
 - **A VM that stopped.** A runner off the tailnet for 90 seconds is woken through its session, by the watch, and HQ is told; then again
-  after 5, 10 and 20 minutes, and then no more. Its Claude resumes its own conversation (`claude --resume <id>`), and is told to go on
+  after 5, 10 and 20 minutes, and then no more. One whose session stopped at a usage limit is left until the limit resets, as its last
+  words say, and woken then; where they give no time that can be read, it is tried once an hour. This takes this Mac: with the Mac off or
+  asleep, the worker stays paused until it is back. Its Claude resumes its own conversation (`claude --resume <id>`), and is told to go on
   if it was cut off at work. One that never joined is not woken: after ten minutes HQ is told to look at the setup script.
 - **A rebuilt VM.** A paused VM can be reclaimed, and comes back with none of its files. The worker starts again from its task and its
   branch, for no longer than it had, both sides' message numbers start over, and HQ is told. What was only on the old VM is gone.
@@ -418,7 +421,7 @@ within about 30 s. A worker with nothing connected to it went on committing and 
 
 **What it is not.** What a runner prints reaches Rex as it is, as over any SSH session. A runner can read the names of the devices
 allowed to reach it, though it can open no connection to them. The session at claude.ai/code, its events and `claude -p --cloud`
-show the hooks and the one word, not the worker; the worker's transcript is a file on the VM until it is retired. Running a second Claude on the session's
+show the hooks and those short answers, not the worker; the worker's transcript is a file on the VM until it is retired. Running a second Claude on the session's
 sign-in is documented nowhere and can stop working without notice, and nothing is documented about keeping a VM awake.
 
 ## `athena spawn --start <ref>`
