@@ -250,24 +250,68 @@ has painted it back, and times messages both ways (median and p95); it types thr
 
 **What it needs, once.**
 
-1. In the tailnet's access rules: the tags `tag:athena-cloud` (a runner) and `tag:athena-hq` (athena here); a grant from
-   `tag:athena-hq` to `tag:athena-cloud` on `tcp:22`; an SSH rule accepting `root` on `tag:athena-cloud` from `tag:athena-hq`
-   (and from your own user, if you want to SSH in from your other devices); and **no rule whose source covers the runners**.
-   The default policy's allow-all has `"src": ["*"]`, which does cover them: make it `"src": ["autogroup:member"]`, which is
-   your own devices. A `tests` block that denies `tag:athena-cloud` everything keeps it that way on every save.
-2. Two OAuth clients scoped to auth keys, one per tag. The `tag:athena-hq` one's secret goes in
-   `~/.config/athena/tailscale-hq.secret`, mode 0600 (`rex.cloud_link_secret` names another place).
-3. A Claude Code cloud environment at claude.ai/code: network access **Limited** with `tailscale.com`, `*.tailscale.com` and
-   `*.tailscale.io` allowed; all of `athena/caps/cloudlink/setup.sh` as its setup script; and one **network secret** for
-   `api.tailscale.com`, path `/api/v2/oauth/token`, header `Authorization`, prefix `Basic`, value the base64 of `<client id>:<client
-   secret>` of the `tag:athena-cloud` client. Its id (`env_…`) goes in `rex.cloud_link_environment`. Environments can only be edited
-   there, not from the CLI, so a new version of the script is pasted again. What the script does: it installs Tailscale and adds three
-   hooks to the VM's own `~/.claude/settings.json`. SessionStart joins the tailnet. UserPromptSubmit takes a prompt that starts with
-   `athena-worker:`, fetches athena's program for the VM (`agent.py`, from `refs/athena/runner/<its hash>` in the repository) and
-   starts the worker in its terminal. Stop keeps the session awake. Any other session in the environment is left as it is. Without the
-   script no worker starts: the prompt's second line tells the session's model to do nothing and say so, and HQ hears after ten minutes.
-4. `tailscale` and `tailscaled` on this Mac's PATH. athena runs its own in userspace mode under its state directory: no root,
-   no system VPN, and your own Tailscale, if you run one, is not touched.
+```
+athena cloud-link setup [--check] [--yes] [--skip-probe] [--probe-repo <path>] [--no-claude-sign-in]
+```
+
+It looks at each thing below, says `ok, already` or what it will change, asks, does it, and ends with a throwaway worker that proves the
+link. Run it again at any time: what is right is left alone. It stops at the first step that can't go on, names it and exits 1. `--check`
+only looks, asks nothing, and exits 1 when there is something to do; the tailnet's steps need a credential in `TAILSCALE_API_KEY` then, and
+are listed as not checked without one.
+
+What you still do by hand, and why:
+
+- **Make one Tailscale credential**, for this run only: an API access token from the
+  [Keys page](https://login.tailscale.com/admin/settings/keys), as an owner or admin (1 day is enough). Only you can give a program access to
+  your tailnet. An OAuth client's secret with the scopes `policy_file` and `oauth_keys` does too. It is asked for without being shown, or read
+  from `TAILSCALE_API_KEY`, sent only to Tailscale, and kept nowhere; revoke it afterwards. Enter goes on without one, and then the
+  access rules and OAuth clients are yours to make (below).
+- **Paste the network secret** into the environment at claude.ai/code. Claude Code has no command or call that adds one. The command makes
+  the value, puts it on your clipboard, says which field is which, and puts back what you had copied. athena never stores it, and it can't
+  be read back: a worker that joined the tailnet is what shows it is there. A clipboard manager may keep a copy.
+- **Paste a newer `setup.sh`** when an athena release changes it, the same way. Claude Code has no call that edits an environment.
+  `athena doctor` says when it is time: each machine tells athena which version of the script made it, so the first worker after an
+  update is what shows it.
+- **Make the environment**, only if Claude Code's service doesn't take the call that makes it (below).
+
+What it does:
+
+1. **Tailscale's programs.** `tailscale` and `tailscaled` from your PATH, when both are there. Otherwise it builds both into athena's
+   state folder, because Tailscale publishes no command-line build for macOS, only the app. The build is `go install` of Tailscale's stable
+   release, every module checked against Go's public checksum database. Without Go, it fetches one from go.dev, checks its sha256 and removes
+   it after. No root, no app, and nothing outside that folder. `brew install --formula tailscale` beforehand works too. athena runs its
+   own node in userspace mode, so a Tailscale of yours is not touched.
+2. **The tailnet's access rules**, through Tailscale's API. It adds to your policy file, whose comments and rules stay as they are: the
+   tags `tag:athena-cloud` (a runner) and `tag:athena-hq` (athena here); a grant from `tag:athena-hq` to `tag:athena-cloud` on `tcp:22`; an
+   SSH rule accepting `root` there; and a `tests` entry, so a policy under which a runner reaches athena, another runner or a tag of yours
+   can't be saved. **No rule's source may cover the runners**: a source of `"*"`, as in the default allow-all, becomes
+   `autogroup:member`, which is your own devices, and the other tags you have. A source such as `autogroup:tagged` stops the command, as
+   only you know what it was for. Tailscale checks the result, you see the diff, and it is written only on your yes and only over the
+   version you were shown.
+3. **athena's OAuth client**, which can only make keys for `tag:athena-hq`. Its secret goes in `~/.config/athena/tailscale-hq.secret`, mode
+   0600 (`rex.cloud_link_secret` names another place).
+4. **athena's own node**, brought up on the tailnet.
+5. **The cloud environment**, its id in `rex.cloud_link_environment`. With none set, it makes one named `athena-cloud`, with `setup.sh` as its
+   setup script and `tailscale.com`, `*.tailscale.com` and `*.tailscale.io` allowed, and reads it back. One that is set is read and
+   compared. Then the network secret: the OAuth client for `tag:athena-cloud`, which it makes.
+   **This uses two calls that are documented nowhere**, the ones Claude Code's own command line lists and makes environments with, and your
+   Claude Code sign-in, read from the Keychain for this run and sent only to Anthropic. They can stop working without notice; the command
+   then says what to do by hand. `--no-claude-sign-in` leaves them out.
+6. **The proof:** after a yes, a worker on a scratch branch of this folder's repository (or `--probe-repo`). It waits until its machine has
+   joined the tailnet and its terminal answers, then retires it and deletes the branch. It takes one cloud session and about 2 minutes, more
+   the first time an environment builds. `--skip-probe` leaves it out.
+
+**All of it by hand**, if you would rather: the rules of step 2 in the [access rules](https://login.tailscale.com/admin/acls/file); two
+[OAuth clients](https://login.tailscale.com/admin/settings/trust-credentials) scoped to auth keys, one per tag; the file of step 3; and at
+claude.ai/code an environment with network access **Limited**, those three hosts allowed, all of `athena/caps/cloudlink/setup.sh` as its setup
+script, and one **network secret** for `api.tailscale.com`, path `/api/v2/oauth/token`, header `Authorization`, prefix `Basic`, value the base64
+of `<client id>:<client secret>` of the `tag:athena-cloud` client.
+
+What the setup script does: it installs Tailscale and adds three hooks to the VM's own `~/.claude/settings.json`. SessionStart joins the
+tailnet. UserPromptSubmit takes a prompt that starts with `athena-worker:`, fetches athena's program for the VM (`agent.py`, from
+`refs/athena/runner/<its hash>` in the repository) and starts the worker in its terminal. Stop keeps the session awake. Any other session
+in the environment is left as it is. Without the script no worker starts: the prompt's second line tells the session's model to do nothing
+and say so, and HQ hears after ten minutes.
 
 **Where the key is.** The `tag:athena-cloud` credential is never in the VM: Anthropic's proxy adds it to the one token request
 after that request has left. What the VM does hold, briefly, is a token good for an hour that can only make keys for that tag,

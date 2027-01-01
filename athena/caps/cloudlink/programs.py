@@ -72,8 +72,9 @@ def install(into, say=print, run=_run) -> str:
         env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp, "GOENV": "off", "GOBIN": made, "GOPATH": os.path.join(tmp, "path"),
                "GOCACHE": os.path.join(tmp, "cache"), "GOFLAGS": "-modcacherw -trimpath", "GOTOOLCHAIN": "auto", "CGO_ENABLED": "0",
                "GOPROXY": "https://proxy.golang.org", "GOSUMDB": "sum.golang.org"}
-        say(f"building Tailscale {release} from its source, which takes a few minutes")
-        code, said = run([go, "install", *(f"tailscale.com/cmd/{name}@v{release}" for name in NAMES)], env=env, timeout=1800)
+        say(f"building Tailscale {release} from its source, which takes a minute or two")
+        stamps = " ".join(f"-X tailscale.com/version.{name}Stamp={release}" for name in ("long", "short"))  # as Tailscale's build_dist.sh does
+        code, said = run([go, "install", f"-ldflags={stamps}", *(f"tailscale.com/cmd/{name}@v{release}" for name in NAMES)], env=env, timeout=1800)
         if code != 0:
             raise ProgramError(f"Tailscale did not build: {said.strip()[-400:]}")
         given = version(made, run)

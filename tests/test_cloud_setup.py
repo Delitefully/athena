@@ -282,6 +282,7 @@ class Programs(Case):
     def test_it_builds_the_stable_release_with_every_module_checked_and_keeps_only_the_programs(self):
         self.assertEqual(self.install(), "1.106.6")
         argv, env = next((argv, env) for argv, env in self.ran if argv[1] == "install")
+        self.assertIn("-X tailscale.com/version.shortStamp=1.106.6", argv.pop(2))
         self.assertEqual(argv, ["/x/go", "install", "tailscale.com/cmd/tailscale@v1.106.6", "tailscale.com/cmd/tailscaled@v1.106.6"])
         self.assertEqual((env["GOSUMDB"], env["GOENV"]), ("sum.golang.org", "off"))
         self.assertFalse({"GONOSUMDB", "GOPRIVATE", "GOINSECURE", "GONOSUMCHECK"} & set(env))

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+If you have the cloud link, paste its setup script once more after this update, as `setup.sh` changed: `athena cloud-link setup` puts it on
+your clipboard.
+
+- **`athena cloud-link setup` sets up cloud workers' real terminal.** One command installs Tailscale's programs if you have none, merges
+  athena's rules into your tailnet's policy after showing you the diff, makes the OAuth clients and the cloud environment, and proves the
+  link with a throwaway worker. You make one Tailscale token for it and paste one secret at claude.ai/code. It can be run again at any
+  time, and `--check` only looks. Making the environment uses Claude Code's own undocumented calls, and falls back to steps by hand. See
+  "What it needs, once" in `docs/commands.md`.
+- **The doctor says when the environment's setup script is old.** Each cloud machine tells athena which version of the script made it, and
+  `athena doctor` says to run `athena cloud-link setup` when that is not the installed one.
+
 ## 1.1.1
 
 To give cloud workers a real terminal, set up the link once; without it they run as ordinary cloud workers. It takes your
