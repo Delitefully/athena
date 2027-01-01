@@ -250,7 +250,11 @@ ordinary cloud worker. What changes from a cloud worker without the link:
   session only waited after about 24 (both seen). So a Stop hook on the VM waits four minutes, then has the session's own model, Haiku
   at low effort, say one word, and again, for as long as the worker is wanted. The same loop brings back a terminal that died, and the
   tailnet if it dropped. Claude Code ends a turn that a Stop hook has held eight times in a row, so the setup script lifts that
-  (`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0`). **Seen live up to that cap, about half an hour; past it, not yet.**
+  (`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0`). **Seen live for 78 minutes:** 17 such words on one boot, with a worker pushing throughout
+  and nothing from this Mac after a look in the first minutes. The full 48 hours, not yet.
+- **What keeping awake uses.** Each word reads the session's conversation again from the cache, about 80,000 tokens in that run, and
+  the conversation grows a little each time. At Haiku 5.5's API prices that comes to an estimated $1.60 for a worker's first 24 hours
+  and $3.20 for the next, as prompts over 100,000 tokens cost more. It counts as usage of your Claude plan, beside the worker's own.
 - **Its time.** A linked worker ends `rex.cloud_expiry_hours` (48) after its launch. The VM does it by itself: it posts a message,
   pushes a BLOCKED report if none was filed, and lets its session go idle. athena retires the worker at the same time, and tells HQ.
 - **A VM that stopped.** A runner off the tailnet for 90 seconds is woken through its session, by the watch, and HQ is told; then again
