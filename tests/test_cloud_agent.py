@@ -84,6 +84,7 @@ class Base(unittest.TestCase):
         made = agent.Agent(self.dir, run=self.terminal, sleep=lambda s: None, hold=self.terminal.hold, **more)
         made._ask = self.terminal.ask
         made.has_terminal = lambda: self.terminal.session  # its lock, which a holder of this kind has none of
+        made.claude = os.path.join(self.dir, "dot-claude")
         return made
 
 
@@ -251,7 +252,7 @@ class Ensure(Base):
         self.assertEqual(self.terminal.starts, [f"{self.dir}/start.sh"])
         self.assertIn(f"cd {self.dir}\n", self.script())
         self.assertIn("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1", self.script(), "so Rex scrolls it, and not a round trip")
-        self.assertRegex(self.script(), r'claude --permission-mode auto --session-id [0-9a-f-]{36} "\$\(cat ' + task + r'\)"')
+        self.assertRegex(self.script(), r'claude --permission-mode auto .*"\)?" --session-id [0-9a-f-]{36} "\$\(cat ' + task + r'\)"')
         self.assertNotIn("--resume", self.script())
 
     def test_a_start_after_a_pause_resumes_that_conversation_not_the_keepers(self):
@@ -266,7 +267,7 @@ class Ensure(Base):
 
     def test_claude_runs_on_the_model_and_effort_it_was_given_after_a_pause_too(self):
         """Seen live: started with neither, a linked worker ran on Haiku."""
-        flags = "claude --permission-mode auto --model 'opus[1m]' --effort high"
+        flags = f"claude --permission-mode auto {self.agent._flags(self.dir)} --model 'opus[1m]' --effort high"
         self.agent.ensure(cwd=self.dir, task_file=self.task(), model="opus[1m]", effort="high")
         self.assertIn(f"\n{flags} --session-id ", self.script())
         self.terminal.session = False
@@ -513,7 +514,7 @@ class Shim(Base):
                          "--concern", "CI not run", "--summary", "fixed it", *more)
 
     def git(self):
-        return [argv for argv, _ in self.terminal.calls if argv[0] == "git"]
+        return [argv for argv, _ in self.terminal.calls if argv[0] == "git" and "rev-parse" not in argv]  # which only looks
 
     def test_a_report_goes_to_the_outbox_whole(self):
         self.agent.touch_reader()
@@ -627,7 +628,7 @@ class Hook(Base):
         self.assertIn("in its terminal", self.launch())
         self.assertEqual(Path(self.dir, "task.txt").read_text(), "Fix the thing.\n\nYour goal: it is fixed")
         script = Path(self.dir, "start.sh").read_text()
-        self.assertIn("claude --permission-mode auto --model opus --effort high --session-id ", script)
+        self.assertIn(f"claude --permission-mode auto {self.agent._flags(self.dir)} --model opus --effort high --session-id ", script)
         self.assertIn("ATHENA_TERMINAL=1", script, "its own prompts are not taken by the hook")
         asked = [argv for argv, _ in self.terminal.calls]
         self.assertIn(["git", "-C", self.dir, "config", "user.email", "ada@example.com"], asked)
@@ -782,12 +783,13 @@ class EnvironmentSetup(unittest.TestCase):
 
     def test_every_part_of_it_parses(self):
         """`sh`, which is what the canary lets a test run: these keep to the grammar POSIX has, so what it takes bash takes too."""
-        for text in (self.script, self.part("JOIN"), self.part("START"), self.part("AWAKE")):
+        for text in (self.script, self.part("JOIN"), self.part("START"), self.part("AWAKE"), self.part("THREAD")):
             shell = re.sub(r"<<'(\w+)'(.*?)\n.*?\n\1\n", r"\2\n", text, flags=re.S)  # without the programs it holds
-            self.assertNotRegex(shell, r"\[\[|<<<|<\(|\(\(|(?m:^\s*function )", "nothing of bash's own")
+            self.assertNotRegex(shell, r"\[\[|<<<|<\(|(?<!\$)\(\(|(?m:^\s*function )", "nothing of bash's own")
             done = subprocess.run(["sh", "-n"], input=text, capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
-        compile(self.part("PROMPT"), "athena-prompt", "exec")
+        for mark in ("PROMPT", "GH", "SIPS", "HOOK"):
+            compile(self.part(mark), mark, "exec")
 
     def test_the_hooks_join_the_settings_there_once(self):
         path = Path(self.home) / ".claude" / "settings.json"

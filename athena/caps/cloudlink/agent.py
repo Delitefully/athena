@@ -14,21 +14,33 @@ the session's prompt hook, the worker's own commands):
   not into the shell left behind when Claude exits; what waits goes in, in order, when the prompt is back;
 - messages out: `report` and `msg` append to outbox.jsonl, numbered; `outbox --after N` gives what came after N, so the reader
   keeps its own place and nothing is read twice or missed across a dropped connection. When nobody has read for a while the
-  link is down, and a report then also goes the old way, as a commit on the worker's branch.
+  link is down, and a report then also goes the old way, as a commit on the worker's branch. What only the Mac can do (`threads`,
+  `review-thread`, `file`) is asked for the same way, and its answer comes back as a file here (`answer`). `hq-ask` asks a person's
+  helper, HQ, for what no runner may do itself; HQ's answer is an ordinary message.
+
+What the worker's Claude starts with is the home bundle (`home`): the human's CLAUDE.md, skills, plugins, auto-mode rules, notes and MCP
+servers, which the Mac sends before it starts. Two hooks hold it to the standing orders: `guard`, before a command, and the gate at the
+end of a turn (`state done --gate`). `pack` gives its transcript and work folder back when it is retired.
 """
 import argparse
+import base64
 import contextlib
 import fcntl
+import fnmatch
+import hashlib
+import io
 import json
 import os
 import re
 import pty
 import shlex
+import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import termios
 import threading
 import time
@@ -56,6 +68,56 @@ _WORDS_ONLY = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x0
 STATUSES = ("DONE", "DONE_WITH_CONCERNS", "IN_PROGRESS", "NEEDS_CONTEXT", "BLOCKED")
 PASSING = ("DONE", "DONE_WITH_CONCERNS")
 CLAUDE = "claude --permission-mode auto"
+HOME_WAIT = 120  # seconds a new worker's start waits for the home bundle: it starts without, as the Mac may be asleep
+ANSWER_WAIT = 120  # seconds a command waits for the Mac's answer
+MAX_BLOCKS = 3  # times in a row a turn with no report is sent back
+SENDABLE = 64 << 20  # bytes of one file, and of all that `pack` gives
+ASKS = ("prod-db", "slack", "aside", "cluster")
+SECRETS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "credentials", "credentials.*", "*.credentials",
+           "*.keychain*")
+CACHES = (".git", "node_modules", ".venv", "venv", "__pycache__", ".cache")
+SYSTEM = """You are on a cloud runner: a Linux machine of your own, not your owner's Mac. What your instructions say of that Mac's folders, \
+apps, browser, sign-ins and worktrees does not hold here. What does:
+
+- `gh pr view`, `list`, `checks`, `diff`, `create`, `edit` and `comment` work. Other `gh` commands that need GraphQL are refused here; \
+use `gh api` with REST paths.
+- `athena threads` lists your PR's unresolved review threads. `gh-review-thread reply <id> <file|->` answers one and `gh-review-thread \
+resolve <id>` resolves one that a bot started.
+- `athena file <path> [--note "<what it is>"]` sends a file, such as a screenshot or a report, to your chief of staff.
+- Screenshots and UI tests of a page that this machine serves need nobody: `google-chrome --headless=new --screenshot=<file> <url>` or \
+Playwright, launched with `channel: 'chrome'` where a project pins another version of it. A page that needs the human's sign-in goes to HQ \
+(below).
+- Docker runs. PostgreSQL 16 is installed: `service postgresql start`.
+- `athena heavy -- <command>` runs the command at once: nobody shares this machine.
+- `/root/Developer/<repo>` holds read-only copies of other repositories' default branches, where you were given any. They may arrive a \
+minute or two after you start.
+
+## Escalating to HQ
+
+Some things only your chief of staff, HQ, can do, on the human's Mac. Ask for them with `athena hq-ask`, which takes four kinds:
+
+- prod-db: read-only SQL reads of production data.
+- slack: reading a Slack message or thread.
+- aside: a UI test or a screenshot in the human's own signed-in browser.
+- cluster: read-only cluster and cloud-provider lookups (kubectl get, describe and logs, AWS reads).
+
+1. Never try these here: no production or other remote database, no cluster or cloud-provider read, no Slack, no browser session that is \
+signed in as the human. Don't probe, don't check whether you have access, and don't install a client to try. They are not on this \
+machine, and trying wastes turns.
+2. Use HQ sparingly, and in batches. Gather everything the task needs from HQ and send it as one request, an item for each need:
+   `athena hq-ask prod-db --goal "<goal>" --outcome "<result>" "<context>" --and slack --goal "<goal>" --outcome "<result>" "<context>"`
+3. Put as much context as you can in each item, so that HQ can act without asking back:
+   - the goal: what you want to achieve, and why;
+   - the exact target: tenant, cluster and namespace, channel and thread, page or URL, ids, time range;
+   - a draft of the query or command you would run, if you can write one;
+   - the result you want: which fields, roughly how much, in what format;
+   - what to do if the target is ambiguous or the first try finds nothing: fallbacks, and what else would do;
+   - how the answer changes your next step.
+4. No back-and-forth. Don't send a follow-up to clarify or narrow a request: send a new one only when an answer shows something really \
+new. Once it is sent, carry on with other work. Don't wait idle, and don't poll: one reply to the whole batch is typed into this terminal.
+5. When nothing else can move without the answer, file your report as waiting on HQ and name the request: \
+`athena report --status BLOCKED --concern "waiting on HQ: hq-ask #<number>"`.
+"""
 
 
 def _run(argv, input=None):
@@ -67,6 +129,110 @@ def _run(argv, input=None):
     except subprocess.TimeoutExpired:
         return 124, f"{argv[0]}: timed out"
     return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def unpack(data, target, most=8 * SENDABLE) -> list:
+    """The plain files of a gzipped tar, under `target`, by names inside it. Anything else in it is left out; the names of what was."""
+    left, size = [], 0
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for member in tar:
+            if member.isdir():
+                continue
+            if not member.isfile() or member.name.startswith("/") or ".." in member.name.split("/"):
+                left.append(member.name)
+                continue
+            size += member.size
+            if size > most:
+                raise ValueError("it unpacks to more than it may")
+            path = os.path.join(target, member.name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                shutil.copyfileobj(tar.extractfile(member), f)
+            os.chmod(path, 0o755 if member.mode & 0o100 else 0o644)
+    return left
+
+
+def add_file(tar, name, data, executable=False):
+    entry = tarfile.TarInfo(name)
+    entry.size, entry.mode, entry.mtime = len(data), 0o755 if executable else 0o644, int(time.time())
+    tar.addfile(entry, io.BytesIO(data))
+
+
+def secret_name(name) -> bool:
+    return any(fnmatch.fnmatchcase(name.lower(), shape) for shape in SECRETS)
+
+
+def project_folder(cwd) -> str:
+    """How Claude Code names a project's folder under ~/.claude/projects."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+# The standing orders on git: a copy of what athena holds its own workers to (caps/rules.py), as this file runs alone. The tests hold the
+# two to the same answers.
+
+SEPARATORS = {";", "&", "&&", "|", "||", "(", ")", "\n", ";;", "|&"}
+LEADS = {"sudo", "env", "nohup", "time", "exec", "command", "then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "nice", "caffeinate"}
+SHELLS = {"sh", "bash", "zsh", "dash"}
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _words(line) -> list:
+    """Each command of the line, as a list of words. A line a shell couldn't read either, as with a heredoc, is taken word by word per line."""
+    lexer = shlex.shlex(line.replace("`", " ; "), posix=True, punctuation_chars="();&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = []
+        for row in line.splitlines():
+            tokens += row.split() + ["\n"]
+    commands, current = [], []
+    for token in tokens:
+        if token in SEPARATORS or set(token) <= set("();&|\n"):
+            if current:
+                commands.append(current)
+            current = []
+        else:
+            current.append(token)
+    return commands + ([current] if current else [])
+
+
+def _git_rule(args) -> str:
+    at = 0
+    while at < len(args) and args[at].startswith("-"):
+        at += 2 if args[at] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+    if at >= len(args) or args[at] != "push":
+        return ""
+    options = [word for word in args[at + 1:] if word.startswith("-") and word != "--"]
+    positional = [word for word in args[at + 1:] if not word.startswith("-")]
+    if "--force" in options or any(re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", word) for word in options) or any(word.startswith("+") for word in positional):
+        return "no force-push. After a rebase the chief of staff asked for, `git push --force-with-lease`"
+    if any(word.rsplit(":", 1)[-1].replace("refs/heads/", "") in ("main", "master") for word in positional[1:]):
+        return "never push the default branch. Push your own and open a PR"
+    return ""
+
+
+def refused(command) -> str:
+    """Why this command line may not run, or an empty string."""
+    for words in _words(str(command or "")):
+        while words and (words[0] in LEADS or _ASSIGN.match(words[0])):
+            words = words[1:]
+        if not words:
+            continue
+        program, args, why = os.path.basename(words[0]), words[1:], ""
+        if program in SHELLS and "-c" in args[:-1]:
+            why = refused(args[args.index("-c") + 1])
+        elif program == "eval":
+            why = refused(" ".join(args))
+        elif program == "git":
+            why = _git_rule(args)
+        elif program == "gh" and args[:2] == ["pr", "merge"] and "--admin" in args:
+            why = "never --admin: it goes round the reviews"
+        if why:
+            return why
+    return ""
 
 
 def sent(seq, text) -> str:
@@ -206,9 +372,10 @@ def pipe(path):
 
 
 class Agent:
-    def __init__(self, home=HOME, run=_run, sleep=time.sleep, hold=None):
-        """`hold` starts the program that holds the terminal, given what runs in it."""
+    def __init__(self, home=HOME, run=_run, sleep=time.sleep, hold=None, claude=None):
+        """`hold` starts the program that holds the terminal, given what runs in it. `claude` is Claude Code's own folder."""
         self.home, self.run, self.sleep = home, run, sleep
+        self.claude = claude or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
         self.socket, self.hold = os.path.join(home, "pty.sock"), hold or self._hold
         os.makedirs(home, exist_ok=True)
 
@@ -305,6 +472,144 @@ class Agent:
             return time.time() - os.path.getmtime(self._path("reader")) < READER_QUIET
         except OSError:
             return False
+
+    # What the worker asks of the Mac
+
+    def request(self, kind, body):
+        """One entry in the outbox that the Mac answers: {"ok", "text"}, or None when no answer came in time. The request stands then,
+        and its answer is typed into the terminal when it comes."""
+        seq = self.post(kind, body)["seq"]
+        for _ in range(ANSWER_WAIT * 2):
+            found = self._read(f"answers/{seq}.json", None)
+            if found is not None:
+                return found
+            self.sleep(0.5)
+        os.makedirs(self._path("answers"), exist_ok=True)
+        with self._locked():
+            found = self._read(f"answers/{seq}.json", None)
+            if found is None:
+                open(self._path(f"answers/{seq}.late"), "w").close()
+        return found
+
+    def answer(self, message) -> dict:
+        """The Mac's answer to a request, for the command that waits for it, or for the terminal when that one gave up."""
+        seq = int(message["seq"])
+        found = {"ok": bool(message.get("ok")), "text": str(message.get("text") or "")}
+        os.makedirs(self._path("answers"), exist_ok=True)
+        with self._locked():
+            late = os.path.exists(self._path(f"answers/{seq}.late"))
+            self._write(f"answers/{seq}.json", found)
+        if late:
+            self.say(f"The answer to your request #{seq}, which came late: {found['text']}")
+        return {"ack": seq, "late": late}
+
+    # What its Claude starts with
+
+    def take_home(self, data):
+        """The home bundle, as the Mac packed it: in place of an earlier one, its `claude/` in Claude Code's own folder."""
+        new, here = self._path("home.new"), self._path("home")
+        shutil.rmtree(new, ignore_errors=True)
+        unpack(data, new)
+        shutil.rmtree(here, ignore_errors=True)
+        os.rename(new, here)
+        if os.path.isdir(os.path.join(here, "claude")):
+            shutil.copytree(os.path.join(here, "claude"), self.claude, dirs_exist_ok=True)
+        self._write("home.json", {"at": time.time()})
+
+    def _await_home(self):
+        for _ in range(HOME_WAIT * 2):
+            if os.path.exists(self._path("home.json")):
+                return
+            self.sleep(0.5)
+        self.post("msg", {"text": f"no home bundle came in {HOME_WAIT}s, so I start without your CLAUDE.md, skills, plugins and MCP servers"})
+
+    def _flags(self, cwd) -> str:
+        """What its Claude is started with: the standing orders' hook always, and what the home bundle brought. An option that takes
+        several values never comes last, as the task would read as one more."""
+        given = self._read("home/settings.json", {})
+        settings = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": f"python3 {shlex.quote(os.path.abspath(__file__))} guard", "timeout": 10}]}]}}
+        if given.get("autoMode"):
+            settings["autoMode"] = given["autoMode"]
+        self._write("settings.json", settings)
+        with open(self._path("system.md"), "w") as f:
+            f.write(SYSTEM)
+        flags, plugins = [], self._path("home/plugins")
+        for name in sorted(os.listdir(plugins)) if os.path.isdir(plugins) else []:
+            flags.append("--plugin-dir " + shlex.quote(os.path.join(plugins, name)))
+        if os.path.exists(self._path("home/mcp.json")):
+            flags.append("--mcp-config " + shlex.quote(self._path("home/mcp.json")))
+        flags.append("--settings " + shlex.quote(self._path("settings.json")))
+        flags.append(f'--append-system-prompt "$(cat {shlex.quote(self._path("system.md"))})"')
+        notes, mine = self._path("home/memory"), os.path.join(self.claude, "projects", project_folder(cwd), "memory")
+        if os.path.isdir(notes) and not os.path.isdir(mine):  # a resumed worker's own notes stay as they are
+            shutil.copytree(notes, mine)
+        return " ".join(flags)
+
+    def pack(self) -> bytes:
+        """Its transcript, with its notes, and its work folder, as a gzipped tar. What is left out is named in it."""
+        cwd = self._read("terminal.json", {}).get("cwd") or _repo_dir()
+        out, left, size = io.BytesIO(), [], 0
+        with tarfile.open(fileobj=out, mode="w:gz") as tar:
+            for name, root in (("transcript", os.path.join(self.claude, "projects", project_folder(cwd))), ("athena", os.path.join(cwd, ".athena"))):
+                for folder, dirs, files in os.walk(root):
+                    dirs[:] = sorted(d for d in dirs if d not in CACHES)
+                    for file in sorted(files):
+                        path = os.path.join(folder, file)
+                        at = os.path.join(name, os.path.relpath(path, root))
+                        if os.path.islink(path) or not os.path.isfile(path) or secret_name(file) or size + os.path.getsize(path) > SENDABLE:
+                            left.append(at)
+                            continue
+                        with open(path, "rb") as f:
+                            data = f.read()
+                        size += len(data)
+                        add_file(tar, at, data, os.access(path, os.X_OK))
+            if left:
+                add_file(tar, "left-out.txt", ("\n".join(left) + "\n").encode())
+        return out.getvalue()
+
+    # The gate at the end of a turn
+
+    def _head(self) -> str:
+        code, said = self.run(["git", "-C", self._read("terminal.json", {}).get("cwd") or _repo_dir(), "rev-parse", "HEAD"])
+        return said.strip() if code == 0 else ""
+
+    def filed(self, seq, status):
+        """A report went out: which, and the commit it was filed at."""
+        self._write("filed.json", {"seq": seq, "status": status, "head": self._head()})
+
+    def turn(self, state):
+        """The worker's Claude started a turn, or ended one."""
+        if state == "working":
+            entries = self._entries()
+            self._write("state.json", {"state": state, "seq": entries[-1]["seq"] if entries else 0})
+            self._write("gate.json", {"blocks": 0})
+        else:
+            self._write("state.json", {**self._read("state.json", {}), "state": state})
+
+    def gate(self, event) -> str:
+        """Why the turn may not end yet, or nothing: it ends with a report filed in it, and a DONE is of the last commit. Only for the
+        worker's own conversation, not for a `claude -p` it runs itself."""
+        worker, mine = self._read("worker.json", None), self._read("terminal.json", {}).get("claude_session")
+        if not worker or not mine or event.get("session_id") != mine:
+            return ""
+        filed, why = self._read("filed.json", {}), ""
+        if filed.get("seq", 0) <= self._read("state.json", {}).get("seq", 0):
+            why = ("No report was filed this turn. File one with IN_PROGRESS if background work is still running, BLOCKED with your question "
+                   "as a --concern if you are stuck, or carry on and file it when done. Run: athena report --status "
+                   f"{'|'.join(STATUSES)} --verify \"<command> -> pass|fail\" [--decision \"...\"]... [--concern \"...\"]... --summary "
+                   "\"<a sentence or two>\", then end your turn with a short plain summary.")
+        elif filed.get("status") in PASSING and filed.get("head"):
+            head = self._head()
+            if head and head != filed["head"]:
+                why = (f"Your report was filed at {filed['head'][:12]}, and this checkout is at {head[:12]}: a commit came after it. Push, run "
+                       "VERIFY on that commit, and file the report again.")
+        blocks = self._read("gate.json", {}).get("blocks", 0)
+        if why and blocks >= MAX_BLOCKS:
+            self.post("msg", {"text": f"I stopped without a report that counts, after {blocks} reminders"})
+            why = ""
+        self._write("gate.json", {"blocks": blocks + 1 if why else 0})
+        return why
 
     def commit_report(self, report) -> str:
         """The report as the last commit on the worker's branch, the way a cloud worker without the link files it."""
@@ -471,7 +776,7 @@ class Agent:
             resume = state.get("claude_session") if state.get("started") else None
             session = resume or str(uuid.uuid4())
             model, effort = model or state.get("model"), effort or state.get("effort")
-            claude = CLAUDE + "".join(f" --{key} {shlex.quote(value)}" for key, value in (("model", model), ("effort", effort)) if value)
+            claude = f"{CLAUDE} {self._flags(cwd)}" + "".join(f" --{key} {shlex.quote(value)}" for key, value in (("model", model), ("effort", effort)) if value)
             if resume:  # its own conversation by id: the session has one in the same folder
                 busy = self._read("state.json", {}).get("state") == "working"  # cut off in a turn: nobody else may be there to say so
                 line = f"{claude} --resume {session}{' ' + shlex.quote(GO_ON) if busy else ''} || {claude}"
@@ -514,6 +819,8 @@ class Agent:
                 f.write(rest[len(ALONE) + 1:] if rest.startswith(ALONE) else rest)
             self._write("worker.json", given)
             self._set_up(cwd, given)
+            if given.get("home"):
+                self._await_home()
         worker = self._read("worker.json", {})
         if time.time() > worker.get("until", 0) or os.path.exists(self._path("release")):
             return "this worker is finished"
@@ -613,7 +920,7 @@ class Agent:
         entries = self._entries()
         return {"terminal": self.has_terminal(), "in_cursor": inbox["cursor"], "waiting": len(inbox["waiting"]) + len(inbox["ahead"]),
                 "out_last": entries[-1]["seq"] if entries else 0, "released": os.path.exists(self._path("release")),
-                "now": time.time(), "runner": self.ident(), "setup": self._setup()}
+                "now": time.time(), "runner": self.ident(), "setup": self._setup(), "setup_failed": self._setup_failed()}
 
     def _setup(self) -> str:
         """Which setup script made this machine, as the script itself wrote it; "" for one from before it did."""
@@ -622,6 +929,15 @@ class Agent:
                 return f.read().strip()
         except OSError:
             return ""
+
+
+    def _setup_failed(self) -> list:
+        """What the setup script could not install, as it wrote it down."""
+        try:
+            with open(self._path("setup.failed")) as f:
+                return [line.strip() for line in f if line.strip()][:20]
+        except OSError:
+            return []
 
 
 def _repo_dir() -> str:
@@ -648,9 +964,84 @@ def _report(agent, args) -> int:
               "summary": args.summary or ""}
     entry = agent.post("report", {"report": report})
     how = "on its way to HQ" if agent.reader_recent() else agent.commit_report(report)
+    agent.filed(entry["seq"], args.status)  # after that commit, which is the report's own
     print(f"report filed: {args.status} (#{entry['seq']}; {how}), verify {report['verify'] or 'none'}. "
           "End your turn with a short plain summary.")
     return 0
+
+
+def _asked(agent, kind, body) -> int:
+    """A request to the Mac, and its answer as the command's own output."""
+    found = agent.request(kind, body)
+    if found is None:
+        print(f"no answer in {ANSWER_WAIT}s: your chief of staff's Mac may be asleep. The request stands, so don't send it again: its answer is "
+              "typed into this terminal when it comes", file=sys.stderr)
+        return 75
+    print(found["text"], file=sys.stdout if found["ok"] else sys.stderr)
+    return 0 if found["ok"] else 1
+
+
+def _send_file(agent, args) -> int:
+    path = os.path.realpath(args.path)
+    if not os.path.isfile(path):
+        print(f"{args.path} is not a file here. Pack a folder first: tar czf /tmp/<name>.tgz <folder>", file=sys.stderr)
+        return 1
+    size = os.path.getsize(path)
+    if size > SENDABLE or secret_name(os.path.basename(path)):
+        print(f"{args.path} " + (f"is {size >> 20} MB, over {SENDABLE >> 20}" if size > SENDABLE else "reads as a secret by its name") + ": not sent",
+              file=sys.stderr)
+        return 1
+    with open(path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    return _asked(agent, "file", {"path": path, "name": os.path.basename(path), "size": size, "sha256": digest, "note": args.note or ""})
+
+
+ASK_USAGE = (f"athena hq-ask <{'|'.join(ASKS)}> --goal \"<goal>\" --outcome \"<intended outcome>\" [\"<details>\"] "
+             "[--and <kind> --goal ... --outcome ...]...")
+
+
+def _ask_items(words) -> list:
+    """A batch for HQ: each item, parted by --and, with its own kind, goal and outcome."""
+    parser = argparse.ArgumentParser(prog="athena hq-ask", usage=ASK_USAGE, allow_abbrev=False)
+    parser.add_argument("tool", choices=ASKS)
+    parser.add_argument("--goal", required=True, help="what you want to find or prove, and why")
+    parser.add_argument("--outcome", required=True, help="what the answer should look like")
+    parser.add_argument("text", nargs="*", help="what HQ needs to know besides: the tenant, page, service or link")
+    parts = [[]]
+    for word in words:
+        if word == "--and":
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    items = []
+    for part in parts:
+        args = parser.parse_intermixed_args(part)
+        if not args.goal.strip() or not args.outcome.strip():
+            parser.error("each item needs its goal and its outcome in words")
+        items.append({"tool": args.tool, "goal": args.goal, "outcome": args.outcome, "text": " ".join(args.text)})
+    return items
+
+
+def _review_thread(agent, args) -> int:
+    """`gh-review-thread`, as on a laptop: reply <PRRT_id> <body-file|->, or resolve <PRRT_id>."""
+    if not re.fullmatch(r"PRRT_[\w-]+", args.thread) or (args.action == "reply") != bool(args.body):
+        print("usage: gh-review-thread reply <PRRT_id> <body-file|-> | resolve <PRRT_id>", file=sys.stderr)
+        return 2
+    body = ""
+    if args.action == "reply":
+        try:
+            if args.body == "-":
+                body = sys.stdin.read()
+            else:
+                with open(args.body, encoding="utf-8") as f:
+                    body = f.read()
+        except OSError as exc:
+            print(f"cannot read the body: {exc}", file=sys.stderr)
+            return 1
+        if not body.strip():
+            print("the reply is empty", file=sys.stderr)
+            return 1
+    return _asked(agent, "review-thread", {"action": args.action, "thread": args.thread, "body": body})
 
 
 def main(argv=None, agent=None) -> int:
@@ -684,6 +1075,27 @@ def main(argv=None, agent=None) -> int:
     sub.add_parser("session", help="what the session's prompt hook runs")
     p = sub.add_parser("state", help="what the worker's Claude is doing, for its tab")
     p.add_argument("state", choices=("working", "done"))
+    p.add_argument("--gate", action="store_true", help="done: with the Stop event on standard input, whether the turn may end")
+    sub.add_parser("guard", help="what the worker's PreToolUse hook runs")
+    p = sub.add_parser("threads", help="your PR's unresolved review threads")
+    p.add_argument("worker", nargs="?", help="your own name: only your own PR's are given")
+    p = sub.add_parser("review-thread", help="what gh-review-thread runs")
+    p.add_argument("action", choices=("reply", "resolve"))
+    p.add_argument("thread")
+    p.add_argument("body", nargs="?")
+    p = sub.add_parser("file", help="send a file to HQ")
+    p.add_argument("path")
+    p.add_argument("--note")
+    p = sub.add_parser("heavy", help="runs the command: nobody shares this machine")
+    p.add_argument("--wait", type=float)
+    p.add_argument("--status", action="store_true")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("hq-ask", help="ask HQ to run what this machine can't: sparingly, and in one batch", usage=ASK_USAGE)
+    p.add_argument("items", nargs=argparse.REMAINDER)
+    sub.add_parser("answer", help="the Mac's answer to a request, on standard input")
+    sub.add_parser("home", help="the home bundle, in base64 on standard input")
+    sub.add_parser("give", help="a file, in base64").add_argument("path")
+    sub.add_parser("pack", help="the transcript and the work folder, in base64")
     sub.add_parser("type", help="standard input, as keys into the terminal")
     sub.add_parser("pipe", help="the terminal, for a window over SSH")
     p = sub.add_parser("hold", help="holds the terminal this runs in")
@@ -728,8 +1140,52 @@ def main(argv=None, agent=None) -> int:
             why = f"athena could not start its worker: {exc}"
         print(json.dumps({"decision": "block", "reason": why}))
     elif args.verb == "state":  # Rex's program status (OSC 7501): the tab's badge
-        agent._write("state.json", {"state": args.state})
+        why = agent.gate(json.load(sys.stdin)) if args.gate and args.state == "done" else ""
+        if why:
+            print(json.dumps({"decision": "block", "reason": why}))
+            return 0
+        agent.turn(args.state)
         agent._ask(b"o", f"\x1b]7501;state={args.state}:app=claude-code\x1b\\".encode())
+    elif args.verb == "guard":
+        event = json.load(sys.stdin)
+        why = refused((event.get("tool_input") or {}).get("command")) if event.get("tool_name") == "Bash" else ""
+        if why:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                     "permissionDecisionReason": f"athena rule: {why}"}}))
+    elif args.verb == "threads":
+        if args.worker not in (None, agent._read("worker.json", {}).get("name")):
+            print("only your own PR's threads can be read from here", file=sys.stderr)
+            return 1
+        return _asked(agent, "threads", {})
+    elif args.verb == "review-thread":
+        return _review_thread(agent, args)
+    elif args.verb == "file":
+        return _send_file(agent, args)
+    elif args.verb == "heavy":
+        command = args.command[1:] if args.command[:1] == ["--"] else args.command
+        if args.status or not command:
+            print("nothing waits here: this machine is yours alone. athena heavy -- <command> runs it at once")
+            return 0 if args.status else 2
+        try:
+            return subprocess.call(command)
+        except OSError as exc:
+            print(f"{command[0]}: {exc.strerror or exc}", file=sys.stderr)
+            return 127
+    elif args.verb == "hq-ask":
+        items = _ask_items(args.items)
+        entry = agent.post("hq-ask", {"items": items})
+        print(f"sent to HQ as hq-ask #{entry['seq']}, {len(items)} item{'s' if len(items) > 1 else ''}. Carry on with other work: the answer is "
+              "typed into this terminal")
+    elif args.verb == "answer":
+        print(json.dumps(agent.answer(json.load(sys.stdin))))
+    elif args.verb == "home":
+        agent.take_home(base64.b64decode(sys.stdin.read()))
+        print(json.dumps({"home": "taken"}))
+    elif args.verb == "give":
+        with open(args.path, "rb") as f:
+            print(base64.b64encode(f.read()).decode())
+    elif args.verb == "pack":
+        print(base64.b64encode(agent.pack()).decode())
     elif args.verb == "type":
         if not agent._ask(b"i", sys.stdin.read().encode()):
             print("no terminal is running")

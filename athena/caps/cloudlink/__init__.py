@@ -15,7 +15,10 @@ nothing else, and let a runner reach nothing.
 - `athena send` pastes into that terminal through the same connection (kept open by SSH's ControlMaster), numbered and
   acknowledged; what can't go now is queued, sent the old way meanwhile (`claude -p --cloud`), and never pasted twice.
 - The worker's `athena report` and `athena msg` on the runner land in a numbered outbox there; this side reads on from the last
-  number it took, so a drop loses nothing and repeats nothing, and tells HQ as each arrives.
+  number it took, so a drop loses nothing and repeats nothing, and tells HQ as each arrives. What the worker asks for there is done here
+  and answered (answers.py).
+- Before its Claude starts it gets the human's CLAUDE.md, skills, plugins, rules, notes and MCP servers, then copies of other repositories,
+  and at retire its transcript and work folder come back (bundle.py).
 
 The program on the runner is agent.py, one file. The prompt's hook fetches it from origin by the hash of its content, and athena
 copies it over SSH when it has a newer one.
@@ -39,7 +42,7 @@ from pathlib import Path
 from athena.cli import UserError
 from athena.caps import _cloudwork
 from athena.caps._cloudlive import plain
-from athena.caps.cloudlink import agent
+from athena.caps.cloudlink import agent, answers, bundle
 from athena.kernel import bus, caps, config, gitops, inbox, ledger, store
 from athena.kernel.backend import Place
 
@@ -304,7 +307,8 @@ def first_prompt(repo, worker, task) -> str:
     who = gitops.identity(repo)
     head = {"name": worker["name"], "branch": worker["branch"], "model": worker.get("model"), "effort": worker.get("effort"),
             "git_name": who["name"], "git_email": who["email"], "until": time.time() + expiry_hours() * 3600,
-            "runner": _cloudwork.helper_ref(repo, AGENT_SOURCE, _cloudwork.RUNNER_REFS), "workdir": _cloudwork.helper_ref(repo)}
+            "runner": _cloudwork.helper_ref(repo, AGENT_SOURCE, _cloudwork.RUNNER_REFS), "workdir": _cloudwork.helper_ref(repo),
+            "home": True}  # a home bundle is on its way: its start waits for it, for a while
     return f"{agent.HEADER} {json.dumps(head)}\n{agent.ALONE}\n{task}"
 
 
@@ -351,7 +355,7 @@ def expired(worker, now=None) -> bool:
 class Link:
     """One worker's link: what is queued for it, where reading its outbox stands, and whether the last try got through. `remote`
     runs one of the agent's commands on the runner and returns (exit code, output); everything else is here and on disk."""
-    def __init__(self, name, worker, remote=None, state_path=None, fallback=None, to_hq=None, on_report=None):
+    def __init__(self, name, worker, remote=None, state_path=None, fallback=None, to_hq=None, on_report=None, answer=None):
         self.name, self.worker = name, worker
         self.path = Path(state_path) if state_path else store.path("run", f"cloudlink-{name}.json")
         self.remote = remote or (lambda argv, input=None, timeout=SSH_TIMEOUT: run_on(worker, ["python3", AGENT, *argv], input, timeout))
@@ -359,6 +363,7 @@ class Link:
         self.delivered, self.restarted = {}, False  # what the last flush got through, by a message's own key; a rebuilt runner seen
         self.to_hq = to_hq or tell_hq
         self.on_report = on_report or (lambda report, summary: record_report(name, worker, report, summary))
+        self.answer = answer or (lambda entry: threading.Thread(target=answers.answer, args=(self, entry), daemon=True).start())  # the reader reads on
 
     @contextlib.contextmanager
     def _state(self):
@@ -404,7 +409,7 @@ class Link:
             self.restarted = True
             queue = sorted(state["queue"], key=lambda m: m["seq"])
             state.update(in_cursor=0, out_seq=len(queue), queue=[{**m, "seq": at} for at, m in enumerate(queue, 1)],
-                         agent=None)
+                         agent=None, asks={})
         self.to_hq(f"cloud worker {self.name}'s runner was rebuilt (its VM was reclaimed, and what was only on it is gone): its link "
                    f"starts over, and its Claude starts again from its task and its branch")
         return False
@@ -471,6 +476,7 @@ class Link:
             state["out_seq"] += 1
             seq = state["out_seq"]
             state["queue"].append({"seq": seq, "text": text, "ts": time.time(), "key": key})
+            answers.note_answer(state, text)
         self.flush()
         if key in self.delivered:
             seq, pasted = self.delivered[key]
@@ -560,11 +566,17 @@ class Link:
                                f"{summary or plain(report.get('verify')) or 'no summary'}")
         elif entry.get("kind") == "msg":
             self.to_hq(f"message from cloud worker {self.name}: {plain(entry.get('text'))}")
+        elif entry.get("kind") == "hq-ask":
+            answers.ask(self, entry)
+        elif entry.get("kind") in answers.KINDS:
+            self.answer(entry)
 
     def words(self) -> str:
         """The link in a line, for status and the pane: which way messages go now."""
         state = self.read()
         queued = f"{len(state['queue'])} queued" if state["queue"] else "nothing queued"
+        asked = len(answers.waiting(state))
+        queued += f"; {asked} hq-ask waiting for HQ" if asked else ""
         if state["up"]:
             return f"tailnet, up since {_clock(state['since'])}; {queued}"
         if state["up"] is None:
@@ -760,6 +772,8 @@ def ensure(name, worker=None, link=None) -> dict:
         held["agent"] = [digest, node["ip"]]
     if worker.get("environment") and "setup" in answer:
         note_script(worker["environment"], answer["setup"], float(worker.get("spawned") or 0), joined=True)
+    bundle.send(worker, link, node, answer.get("setup_failed") or ())  # its Claude's start waits for it
+    bundle.start_copies(worker, link, node)
     try:
         who = gitops.identity(worker["repo"]) if worker.get("repo") else {}
     except gitops.GitError as exc:
@@ -780,10 +794,12 @@ def ensure(name, worker=None, link=None) -> dict:
 
 
 def leave(name, worker) -> str:
-    """At retire: the machine let go, and the runner off the tailnet now, not when its ephemeral node times out."""
+    """At retire: its transcript and work folder brought here, the machine let go, and the runner off the tailnet now, not when its
+    ephemeral node times out."""
+    kept = bundle.bring_back(name, worker)
     code, said = run_on(worker, ["sh", "-c", f"python3 {AGENT} release; (sleep 1; tailscale --socket={RUNNER_SOCKET} logout) "
                                  ">/dev/null 2>&1 &"], timeout=15)
-    return "left the tailnet" if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself"
+    return ("left the tailnet" if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself") + f"; {kept}"
 
 
 # The worker's terminal, from here: what a local worker's pane gives athena
@@ -1009,7 +1025,7 @@ def _run(args):
         raise LinkError(f"no linked cloud worker named {args.worker}")
     worker = {**worker, "name": args.worker}
     if args.action == "status":
-        print(words_for(args.worker, worker))
+        print("\n".join([words_for(args.worker, worker), *(f"  {line}" for line in answers.waiting(link_for(args.worker, worker).read()))]))
     elif args.action == "ensure":
         print(json.dumps(ensure(args.worker, worker)))
     elif args.action == "measure":
