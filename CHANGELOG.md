@@ -10,6 +10,14 @@ your clipboard.
   link with a throwaway worker. You make one Tailscale token for it and paste one secret at claude.ai/code. It can be run again at any
   time, and `--check` only looks. Making the environment uses Claude Code's own undocumented calls, and falls back to steps by hand. See
   "What it needs, once" in `docs/commands.md`.
+- **A linked cloud worker starts with your setup.** It gets your `CLAUDE.md`, skills, auto-mode rules and notes on the project, and the plugins,
+  MCP servers and read-only copies of other repositories you name in `rex.cloud_plugins`, `rex.cloud_mcp_servers` and `rex.cloud_repos`;
+  `rex.cloud_skip_skills` keeps a skill here. They go over athena's SSH connection to your own machine in the cloud, and what reads as a secret stays here.
+- **It has the commands its brief names.** `gh pr view`, `list`, `checks`, `diff`, `create`, `edit`, `comment` and `ready` work in a cloud session, and so do
+  `athena threads`, `gh-review-thread` and `athena heavy`. `athena file` sends you a file, and `athena hq-ask` asks HQ, in one batch, for what only your
+  Mac can do: production data, Slack, your signed-in browser, a cluster. The setup script also installs a few small tools, and says which one failed.
+- **It is held to the same rules.** Force-pushes, pushes to `main` and `--admin` merges are refused on its machine, and a turn without a report is
+  sent back. When it is retired, its transcript and work folder are copied here. See "A linked cloud worker" in `docs/commands.md`.
 - **The doctor says when the environment's setup script is old.** Each cloud machine tells athena which version of the script made it, and
   `athena doctor` says to run `athena cloud-link setup` when that is not the installed one.
 

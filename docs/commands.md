@@ -239,9 +239,53 @@ ordinary cloud worker. What changes from a cloud worker without the link:
   if it was cut off at work. One that never joined is not woken: after ten minutes HQ is told to look at the setup script.
 - **A rebuilt VM.** A paused VM can be reclaimed, and comes back with none of its files. The worker starts again from its task and its
   branch, for no longer than it had, both sides' message numbers start over, and HQ is told. What was only on the old VM is gone.
-- **Retire.** `athena retire <w>` also lets the session go idle and logs the runner out of the tailnet.
+- **Retire.** `athena retire <w>` first copies the worker's transcript, its notes and its `.athena/` here, to
+  `cloud-files/<w>/retired-<time>/` in athena's state folder, and then lets the session go idle and logs the runner out of the tailnet. A
+  machine that is gone is retired all the same, and athena says that nothing came back.
 - **No handover.** `athena handover <w>` refuses a linked worker: its conversation is the terminal's, not the session's, which is
   what `claude --teleport` brings.
+
+**What it starts with.** Its Claude is given, over the same SSH connection:
+
+- **Your home bundle**, before it starts: your `~/.claude/CLAUDE.md`, under a note that it is not on your Mac; your skills, but those in
+  `rex.cloud_skip_skills`; the plugins in `rex.cloud_plugins`, by `--plugin-dir`; your `autoMode` rules, by `--settings`; your notes on the project
+  (Claude Code's memory folder); and the MCP servers in `rex.cloud_mcp_servers`, by `--mcp-config`. A file whose name or text reads as a
+  secret stays here, and HQ is told its name. Nothing else of your settings goes. With this Mac asleep, a worker waits two minutes for the
+  bundle, then starts without it and says so.
+- **Copies of other repositories**, in `/root/Developer/<repo>`, read-only: the checkouts in `rex.cloud_repos`, and any in `projects_dir` that its
+  brief names by path (`~/…/<repo>`, `/root/Developer/<repo>`) or as `owner/name`. Each is `git archive` of origin's default branch, just fetched, so
+  nothing uncommitted or unpushed goes. They arrive beside its start.
+- **The standing orders.** A hook refuses what athena's own hook refuses here: a force-push but `--force-with-lease`, a push to `main` or `master`,
+  `gh pr merge --admin`. Like that one, it guards against mistakes and is no sandbox. A turn that ends with no report filed in it, or with a DONE from before the last commit, is sent
+  back, three times at most; then HQ hears.
+
+These keys are under `rex` in `config.json`, and all ship empty. No credential belongs in them: a server that holds one is left out. Put it in the cloud
+environment as a network secret for the server's host, and the environment's proxy adds it once a request has left the machine.
+
+```json
+{"rex": {"cloud_plugins": ["superpowers"],
+         "cloud_skip_skills": ["a-skill-for-this-mac"],
+         "cloud_repos": ["charts", "~/work/other-repo"],
+         "cloud_mcp_servers": {
+           "linear": {"type": "http", "url": "https://mcp.linear.app/mcp/readonly"},
+           "grafana": {"command": "/usr/local/bin/mcp-grafana", "args": ["-disable-write"], "env": {"GRAFANA_URL": "https://grafana.example.com"}}}}}
+```
+
+**Its own commands**, on the runner:
+
+| Command | What it does |
+|---|---|
+| `gh pr view`, `list`, `checks`, `diff`, `create`, `edit`, `comment`, `ready` | GitHub's `gh pr` needs GraphQL, which the cloud's GitHub proxy refuses. The setup script's `gh` does these with `gh api` and the REST API, with gh's own flags, JSON fields and exit codes, and hands every other command to GitHub's `gh`. REST has no `reviewDecision`: it is read from the reviews, so `APPROVED` doesn't say that enough people approved. |
+| `athena threads` | The unresolved review threads of its own PR, read by this Mac. |
+| `gh-review-thread reply <id> <file\|->`, `resolve <id>` | Done by this Mac, as you, for its own PR's threads alone. Only a thread that a bot started is resolved. |
+| `athena file <path> [--note "<words>"]` | Sends a file of up to 64 MB here, to `cloud-files/<w>/` in athena's state folder, and tells HQ where it is. |
+| `athena hq-ask <kind> --goal "…" --outcome "…" ["<context>"] [--and <kind> …]` | Asks HQ to run what the runner can't, and must not try: `prod-db`, `slack`, `aside` (a UI test or screenshot in your signed-in browser) and `cluster`. One request holds any number of items, and reaches HQ as one message. |
+| `athena heavy -- <command>` | Runs the command at once: nobody shares that machine. |
+
+HQ answers an `hq-ask` with one `athena send <w> "hq-ask #<number>: <the results>"`, which also marks it answered: `athena cloud-link status <w>` lists those
+that wait. Nothing runs by itself on a worker's word. The worker's system prompt tells it how to ask: sparingly, in one batch, with enough
+context that HQ needn't ask back. A command that waits for this Mac gives up after two minutes; its request stands, and the answer is
+then typed into the worker's terminal.
 
 `athena cloud-link status [<w>]` prints athena's own Tailscale state and each linked worker's link; `athena cloud-link up` and
 `down` start and stop athena's node, and one taken down stays down until `up` (nothing that uses the link brings it back); `athena cloud-link ensure <w>` brings a worker's terminal up without opening its window;
@@ -309,9 +353,13 @@ claude.ai/code an environment with network access **Limited**, those three hosts
 script, and one **network secret** for `api.tailscale.com`, path `/api/v2/oauth/token`, header `Authorization`, prefix `Basic`, value the base64
 of `<client id>:<client secret>` of the `tag:athena-cloud` client.
 
-What the setup script does: it installs Tailscale and adds three hooks to the VM's own `~/.claude/settings.json`. SessionStart joins the
+What the setup script does: it installs Tailscale, the `gh` above, a `sips` that does the common part of macOS's over ImageMagick, and the
+tools in the two lists at its top (`dig`, `sqlite3`, `yamllint`, `expect`, `mcp-grafana` and a few more), each only where the machine lacks it;
+release builds are checked against a sha256 in the script. What can't be installed never stops a session: the script says `FAILED`, and athena
+tells HQ when a worker starts there. Then it adds three hooks to the VM's own `~/.claude/settings.json`. SessionStart starts Docker and joins the
 tailnet. UserPromptSubmit takes a prompt that starts with `athena-worker:`, fetches athena's program for the VM (`agent.py`, from
-`refs/athena/runner/<its hash>` in the repository) and starts the worker in its terminal. Stop keeps the session awake. Any other session
+`refs/athena/runner/<its hash>` in the repository) and starts the worker in its terminal. Stop keeps the session awake, and holds the worker
+to its report. Any other session
 in the environment is left as it is. Without the script no worker starts: the prompt's second line tells the session's model to do nothing
 and say so, and HQ hears after ten minutes.
 
@@ -327,7 +375,7 @@ within about 30 s. A worker with nothing connected to it went on committing and 
 
 **What it is not.** What a runner prints reaches Rex as it is, as over any SSH session. A runner can read the names of the devices
 allowed to reach it, though it can open no connection to them. The session at claude.ai/code, its events and `claude -p --cloud`
-show the hooks and the one word, not the worker; the worker's transcript is a file on the VM. Running a second Claude on the session's
+show the hooks and the one word, not the worker; the worker's transcript is a file on the VM until it is retired. Running a second Claude on the session's
 sign-in is documented nowhere and can stop working without notice, and nothing is documented about keeping a VM awake.
 
 ## `athena spawn --start <ref>`
