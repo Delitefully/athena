@@ -308,6 +308,14 @@ def wake_text(name) -> str:
         return agent.WAKE
 
 
+KEEPER_MODEL = "haiku"
+
+
+def keep_awake(worker):
+    """The session's own model asked its one word, once: the runner's Stop hook has it say it again for as long as the worker is wanted."""
+    caps.get("cloud").send_session(worker, agent.WORD)
+
+
 def publish(repo):
     _cloudwork.publish(repo, AGENT_SOURCE, _cloudwork.RUNNER_REFS)
 
@@ -417,6 +425,7 @@ class Link:
             if not self.fallback:
                 raise LinkError("it has no session to wake it through")
             self.fallback(wake_text(self.name))
+            self.fallback(agent.WORD)
             self.to_hq(f"{away}: woke its session so it joins again ({plain(why)[:120]})")
         except Exception as exc:
             self.to_hq(f"{away} and could not be woken ({exc}): look at its session")

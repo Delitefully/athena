@@ -37,7 +37,9 @@ READY = ("auto mode on", "? for shortcuts", "bypass permissions on", "accept edi
 FIRST_RUN = ("Choose the text style", "Press Enter to continue")  # a new VM's Claude shows these once, before any prompt
 HEADER = "athena-worker:"  # starts the one line over a worker's task that is for this program
 WAKE = "athena wake"  # a prompt that only brings the machine back; so does a worker's first one sent `again`, to a machine that knows it
-HOLD_EVERY = 5
+LOOK_EVERY = 5
+AWAKE_EVERY = 240  # under the five minutes after which an idle session's VM is paused
+WORD = "Reply with the one word: ok"  # all the session's own model is ever asked
 JOIN_EVERY = 300
 _SENT = re.compile(r"athena send #(\d+)\n(.*)", re.S)
 STATUSES = ("DONE", "DONE_WITH_CONCERNS", "IN_PROGRESS", "NEEDS_CONTEXT", "BLOCKED")
@@ -380,10 +382,8 @@ class Agent:
 
     def session(self, event) -> str:
         """What the UserPromptSubmit hook runs (setup.sh), with the event it was given. The session's prompt is a worker's task: it goes to
-        a Claude in the terminal here, and never to the session's own. A later one is a message for that Claude. Then this stays, and
-        as a session whose prompt is still being taken is not idle, its VM is not paused: until athena lets go or the worker's time is
-        up. Nothing of it needs the Mac. Another prompt sent to the session meanwhile waits for that. Returns why it ended, which the
-        session shows."""
+        a Claude in the terminal here, and never to the session's own. A later one is a message for that Claude. Returns what the session
+        shows for it."""
         prompt, cwd = str(event.get("prompt") or ""), event.get("cwd")
         head, _, rest = prompt.partition("\n")
         new = head.startswith(HEADER)
@@ -398,16 +398,14 @@ class Agent:
         worker = self._read("worker.json", {})
         if time.time() > worker.get("until", 0) or os.path.exists(self._path("release")):
             return "this worker is finished"
-        keys = {key: worker.get(key) for key in ("branch", "git_name", "git_email", "model", "effort")}
-        keys.update(cwd=cwd, task_file=self._path("task.txt"), label=worker.get("name"))
-        self.ensure(**keys)
+        self.ensure(**self._keys(worker, cwd))
         if not head.startswith(HEADER) and not prompt.startswith(WAKE):
             numbered = _SENT.fullmatch(prompt)
             if numbered:
                 self.deliver(int(numbered[1]), numbered[2])
             else:
                 self.say(prompt)
-        return self.hold(worker["until"], lambda: self.ensure(**keys))
+        return "the worker has it, in its terminal"
 
     def _set_up(self, cwd, given):
         """The work folder and its guard (cloud/workdir.py), as an unlinked worker is told to do by hand."""
@@ -433,24 +431,35 @@ class Agent:
             self._write("inbox.json", state)
             self._settle(state)
 
-    def hold(self, until, again=lambda: None) -> str:
-        """`again` brings back a terminal that is gone."""
-        joined = time.time()
-        while True:
+    def awake(self) -> bool:
+        """What the Stop hook runs each time the session's own small model has said its word: one stretch of waiting, with the worker
+        looked after meanwhile, and then whether that model is to say it again. A session that only waits is stopped with its VM, in five
+        minutes when idle and in about twenty-four with a hook held open (both seen live): a word every few minutes is what keeps it. All
+        of it is here, so none of it needs the Mac."""
+        worker = self._read("worker.json", None)
+        if not worker:
+            return False
+        end, joined = time.time() + AWAKE_EVERY, self._read("joined.json", {}).get("at") or 0
+        while time.time() < end:
             if os.path.exists(self._path("release")):
-                return "athena let it go"
-            if time.time() > until:
+                return False
+            if time.time() > worker.get("until", 0):
                 self.expire()
-                return "its time was up"
-            if time.time() - joined > JOIN_EVERY:  # a tailnet that dropped this machine: it is back by itself when the Mac is
+                return False
+            if time.time() - joined > JOIN_EVERY:  # a tailnet that dropped this machine: it is there by itself when the Mac is back
                 joined = time.time()
+                self._write("joined.json", {"at": joined})
                 self.run(["athena-join"])
             if self.has_terminal():
                 self.settle()
             else:
-                again()
-            self._write("held.json", {"at": time.time(), "until": until})
-            self.sleep(HOLD_EVERY)
+                self.ensure(**self._keys(worker, event_cwd=None))
+            self.sleep(LOOK_EVERY)
+        return True
+
+    def _keys(self, worker, event_cwd):
+        keys = {key: worker.get(key) for key in ("branch", "git_name", "git_email", "model", "effort")}
+        return {**keys, "cwd": event_cwd, "task_file": self._path("task.txt"), "label": worker.get("name")}
 
     def expire(self):
         """Its time is up, and nobody has to be there to say so: what HQ finds later is on its branch and in the outbox."""
@@ -463,7 +472,7 @@ class Agent:
         self._close()
 
     def release(self):
-        """athena lets the machine go: `hold` sees this file and ends."""
+        """athena lets the machine go: `awake` sees this file, and the session goes idle."""
         with open(self._path("release"), "w") as f:
             f.write(str(time.time()))
 
@@ -533,6 +542,7 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("--model")
     p.add_argument("--effort")
     sub.add_parser("session", help="what the session's prompt hook runs")
+    sub.add_parser("awake", help="what the session's Stop hook runs")
     sub.add_parser("release")
     sub.add_parser("status")
     args = parser.parse_args(argv)
@@ -571,6 +581,9 @@ def main(argv=None, agent=None) -> int:
         except Exception as exc:  # the session's own Claude is never given the prompt instead: what went wrong is said there
             why = f"athena could not start its worker: {exc}"
         print(json.dumps({"decision": "block", "reason": why}))
+    elif args.verb == "awake":
+        if agent.awake():
+            print(json.dumps({"decision": "block", "reason": WORD}))
     elif args.verb == "release":
         agent.release()
         print("released")

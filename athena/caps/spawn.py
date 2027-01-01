@@ -506,13 +506,19 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
             link.publish(repo)
             store.write_text(link.prompt_file(name), text)
         made = cloud.launch(repo, branch, text, environment=environment,
-                            **({} if linked else {"model": record["model"], "effort": record["effort"]}))  # a linked one's go to its runner's Claude
+                            **({"model": link.KEEPER_MODEL, "effort": "low"} if linked else
+                               {"model": record["model"], "effort": record["effort"]}))  # a linked one's own go to its runner's Claude
     except (cloud.CloudError, gitops.GitError, OSError) as exc:
         ledger.append("failed", name, reason=str(exc), cleaned=True)
         raise SpawnError(f"launch of {name} failed: {exc}")
     record.update(session_url=made["session_url"], cloud_session=made["cloud_session"], prompt="sent")
     ledger.append("update", name, session_url=made["session_url"], cloud_session=made["cloud_session"], start=record["start"],
                   prompt="sent", **({} if made["session_url"] else {"cloud_said": made["said"]}))
+    if linked:
+        try:
+            link.keep_awake({**record, "name": name})
+        except cloud.CloudError as exc:
+            record["awake_warning"] = f"its session could not be asked to stay awake ({exc}): the watch asks again when its runner is gone"
     cloud.started(name, made["session_url"])
     try:  # the session stands whatever happens here: a window that can't be made now, the doctor makes later
         record["cloud_pane"] = cloud.open_pane(ctx.backend, name, {**record, "name": name})

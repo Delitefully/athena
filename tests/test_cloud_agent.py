@@ -422,23 +422,25 @@ class Hook(Base):
 
     def setUp(self):
         super().setUp()
-        self.naps, self.during = 0, lambda nap: self.agent.release() if nap > 3 else None
+        self.now, self.during = time.time(), lambda: None
         self.agent.sleep = self.nap
+        clock = mock.patch.object(agent.time, "time", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def nap(self, seconds):
-        if seconds == agent.HOLD_EVERY:
-            self.naps += 1
-            self.during(self.naps)
+        self.now += seconds
+        self.during()
 
     def prompt(self, text):
         return self.agent.session({"prompt": text, "cwd": self.dir})
 
     def launch(self, **more):
-        head = json.dumps({**self.GIVEN, "until": time.time() + 48 * 3600, **more})
+        head = json.dumps({**self.GIVEN, "until": self.now + 48 * 3600, **more})
         return self.prompt(f"{agent.HEADER} {head}\nFix the thing.\n\nYour goal: it is fixed")
 
     def test_the_task_goes_to_the_terminals_claude_as_it_is_and_the_line_over_it_to_nobody(self):
-        self.assertEqual(self.launch(), "athena let it go")
+        self.assertIn("in its terminal", self.launch())
         self.assertEqual(Path(self.dir, "task.txt").read_text(), "Fix the thing.\n\nYour goal: it is fixed")
         script = Path(self.dir, "start.sh").read_text()
         self.assertIn("claude --permission-mode auto --model opus --effort high --session-id ", script)
@@ -447,17 +449,24 @@ class Hook(Base):
         self.assertIn(["git", "-C", self.dir, "config", "user.email", "ada@example.com"], asked)
         self.assertTrue(any(argv[:1] == ["python3"] and "setup" in argv for argv in asked), "its work folder is made")
 
-    def test_it_holds_until_it_is_let_go(self):
-        self.during = lambda nap: self.agent.release() if nap == 500 else None
+    def test_the_session_is_kept_from_idling_a_stretch_at_a_time_until_it_is_let_go(self):
         self.launch()
-        self.assertEqual(self.naps, 500)
+        start = self.now
+        self.assertTrue(self.agent.awake())
+        self.assertLess(self.now - start, 300, "an idle session's VM is paused after five minutes")
+        self.assertEqual(sum(argv == ["athena-join"] for argv, _ in self.tmux.calls), 1)
+        self.during = self.agent.release
+        self.assertFalse(self.agent.awake())
+
+    def test_a_session_with_no_worker_is_left_to_end_its_turn(self):
+        self.assertFalse(self.agent.awake())
 
     def test_its_time_ends_it_with_a_report_where_hq_finds_it_and_nobody_there(self):
-        now = time.time()
-        with mock.patch.object(agent.time, "time", lambda: now + self.naps * 3600):
-            self.during = lambda nap: None
-            self.assertEqual(self.launch(), "its time was up")
-        self.assertEqual(self.naps, 49)
+        self.launch()
+        stretches = 0
+        while self.agent.awake():
+            stretches += 1
+        self.assertAlmostEqual(stretches * agent.AWAKE_EVERY / 3600, 48, delta=0.2)
         self.assertFalse(self.tmux.session)
         pushed = [argv for argv, _ in self.tmux.calls if argv[0] == "git" and "commit" in argv]
         self.assertIn('"status": "BLOCKED"', pushed[0][-1])
@@ -470,29 +479,20 @@ class Hook(Base):
         self.assertFalse([argv for argv, _ in self.tmux.calls if "commit" in argv])
 
     def test_a_terminal_that_is_gone_comes_back_on_its_own_conversation(self):
-        def during(nap):
-            if nap == 2:
-                self.tmux.session = False
-            elif nap == 4:
-                self.agent.release()
-        self.during = during
         self.launch()
+        self.tmux.session = False
+        self.agent.awake()
         self.assertEqual(self.tmux.verbs().count("new-session"), 2)
         self.assertIn("--resume ", Path(self.dir, "start.sh").read_text())
 
     def test_a_later_prompt_is_a_message_for_the_terminal(self):
         self.launch()
-        os.remove(Path(self.dir, "release"))
         for text, pasted in (("check the empty state", "check the empty state"), (agent.sent(1, "two\nlines"), "two\nlines")):
-            self.naps = 0
             self.prompt(text)
             self.assertEqual(self.tmux.pasted()[-1], pasted)
-            os.remove(Path(self.dir, "release"))
         count, until = len(self.tmux.pasted()), json.loads(Path(self.dir, "worker.json").read_text())["until"]
-        for wake in (lambda: self.prompt(agent.WAKE), lambda: self.launch(again=True, until=1.0)):
-            self.naps = 0
-            wake()
-            os.remove(Path(self.dir, "release"))
+        self.prompt(agent.WAKE)
+        self.launch(again=True, until=1.0)
         self.assertEqual(len(self.tmux.pasted()), count, "a wake is only a wake")
         self.assertEqual(json.loads(Path(self.dir, "worker.json").read_text())["until"], until)
 
@@ -642,11 +642,12 @@ class EnvironmentSetup(unittest.TestCase):
         for _ in range(2):
             subprocess.run([sys.executable, "-c", self.part("HOOK")], env={**os.environ, "HOME": self.home}, check=True)
         held = json.loads(path.read_text())
-        self.assertEqual((held["model"], held["hooks"]["Stop"]), ("x", [{"hooks": []}]))
+        self.assertEqual((held["model"], held["hooks"]["Stop"][0], len(held["hooks"]["Stop"])), ("x", {"hooks": []}, 2))
         hooks = {event: [hook for entry in held["hooks"][event] for hook in entry["hooks"]] for event in ("SessionStart", "UserPromptSubmit")}
+        self.assertIn("/usr/local/bin/athena-awake", json.dumps(held["hooks"]["Stop"]))
         self.assertEqual([hook["command"] for hook in hooks["SessionStart"]], ["/usr/local/bin/athena-link-start"])
         self.assertEqual([hook["command"] for hook in hooks["UserPromptSubmit"]], ["/usr/local/bin/athena-prompt"])
-        self.assertGreater(hooks["UserPromptSubmit"][0]["timeout"], 48 * 3600, "Claude Code would cancel it after ten minutes")
+        self.assertGreater(held["hooks"]["Stop"][1]["hooks"][0]["timeout"], agent.AWAKE_EVERY + 60)
 
     def hook(self, prompt, **env):
         """The prompt's hook as the VM runs it, its folder moved into a temp one."""
@@ -655,7 +656,7 @@ class EnvironmentSetup(unittest.TestCase):
                               env={**os.environ, **env})
 
     def test_a_session_that_is_no_workers_and_the_workers_own_claude_are_left_alone(self):
-        for prompt, env in (("hello", {}), ("athena-worker: {}", {"ATHENA_TERMINAL": "1"})):
+        for prompt, env in (("hello", {}), (agent.WORD, {}), ("athena-worker: {}", {"ATHENA_TERMINAL": "1"})):
             done = self.hook(prompt, **env)
             self.assertEqual((done.returncode, done.stdout), (0, ""), prompt)
 

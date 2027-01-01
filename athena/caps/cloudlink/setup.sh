@@ -3,10 +3,11 @@
 # worker"). Paste all of it into the environment's Setup script field at claude.ai/code.
 #
 # It runs as root before Claude starts, and only what it writes to disk survives into a session, so it starts nothing: it installs
-# Tailscale and three small programs, and adds two hooks to the VM's own settings. Claude Code runs the SessionStart one at the start
+# Tailscale and three small programs, and adds three hooks to the VM's own settings. Claude Code runs the SessionStart one at the start
 # of every session and each time a paused one wakes: it puts the VM on its owner's tailnet in the background, as an ephemeral node
 # tagged tag:athena-cloud, which the owner's athena can reach over SSH and which can reach nothing. It runs the UserPromptSubmit one
-# on each prompt: a worker of athena's is started in a terminal, and any other session goes on as if this were not here.
+# on each prompt: a worker of athena's is started in a terminal, and any other session goes on as if this were not here. The Stop one keeps a
+# worker's session from going idle.
 #
 # The environment also needs: Network access "Limited" with tailscale.com, *.tailscale.com and *.tailscale.io allowed, and one
 # network secret for api.tailscale.com, path /api/v2/oauth/token, header Authorization, prefix Basic, value base64 of
@@ -87,6 +88,8 @@ if os.environ.get("ATHENA_TERMINAL"):  # the worker's own Claude
     sys.exit(0)
 raw = sys.stdin.read()
 event = json.loads(raw)
+if str(event.get("prompt") or "").strip() == "Reply with the one word: ok":  # the one thing the session's own model is asked
+    sys.exit(0)
 head = str(event.get("prompt") or "").partition("\n")[0]
 program = os.path.join(HOME, "agent.py")
 if head.startswith(HEADER):
@@ -107,7 +110,15 @@ elif not os.path.exists(os.path.join(HOME, "worker.json")):
     sys.exit(0)
 sys.exit(subprocess.run([sys.executable, program, "session"], input=raw, text=True).returncode)
 PROMPT
-chmod 755 /usr/local/bin/athena-join /usr/local/bin/athena-link-start /usr/local/bin/athena-prompt
+cat >/usr/local/bin/athena-awake <<'AWAKE'
+#!/bin/bash
+# The Stop hook: while a worker of athena's is wanted here, its session is not left idle, or its VM would be paused. Waits a few
+# minutes, then has the session's own small model say one word more. Any other session ends its turn as usual.
+[ -n "$ATHENA_TERMINAL" ] && exit 0
+[ -e /var/lib/athena/worker.json ] || exit 0
+exec python3 /var/lib/athena/agent.py awake
+AWAKE
+chmod 755 /usr/local/bin/athena-join /usr/local/bin/athena-link-start /usr/local/bin/athena-prompt /usr/local/bin/athena-awake
 
 python3 - <<'HOOK' >>/var/log/athena-setup.log 2>&1
 import json, os
@@ -118,7 +129,8 @@ try:
 except (OSError, ValueError):
     settings = {}
 for event, command, timeout in (("SessionStart", "/usr/local/bin/athena-link-start", 20),
-                                ("UserPromptSubmit", "/usr/local/bin/athena-prompt", 30 * 24 * 3600)):
+                                ("UserPromptSubmit", "/usr/local/bin/athena-prompt", 300),
+                                ("Stop", "/usr/local/bin/athena-awake", 600)):
     entries = settings.setdefault("hooks", {}).setdefault(event, [])
     if not any(hook.get("command") == command for entry in entries for hook in entry.get("hooks") or []):
         entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
