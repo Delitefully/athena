@@ -267,7 +267,7 @@ What you still do by hand, and why:
   from `TAILSCALE_API_KEY`, sent only to Tailscale, and kept nowhere; revoke it afterwards. Enter goes on without one, and then the
   access rules and OAuth clients are yours to make (below).
 - **Paste the network secret** into the environment at claude.ai/code. Claude Code has no command or call that adds one. The command makes
-  the value, puts it on your clipboard, says which field is which, and puts back what you had copied. athena never stores it, and it can't
+  the value, puts it on your clipboard, says which field is which, and puts back the text you had copied. athena never stores it, and it can't
   be read back: a worker that joined the tailnet is what shows it is there. A clipboard manager may keep a copy.
 - **Paste a newer `setup.sh`** when an athena release changes it, the same way. Claude Code has no call that edits an environment.
   `athena doctor` says when it is time: each machine tells athena which version of the script made it, so the first worker after an
@@ -276,17 +276,17 @@ What you still do by hand, and why:
 
 What it does:
 
-1. **Tailscale's programs.** `tailscale` and `tailscaled` from your PATH, when both are there. Otherwise it builds both into athena's
+1. **Tailscale's programs.** `tailscale` and `tailscaled` from your PATH, when both are there and run. Otherwise it builds both into athena's
    state folder, because Tailscale publishes no command-line build for macOS, only the app. The build is `go install` of Tailscale's stable
    release, every module checked against Go's public checksum database. Without Go, it fetches one from go.dev, checks its sha256 and removes
    it after. No root, no app, and nothing outside that folder. `brew install --formula tailscale` beforehand works too. athena runs its
    own node in userspace mode, so a Tailscale of yours is not touched.
 2. **The tailnet's access rules**, through Tailscale's API. It adds to your policy file, whose comments and rules stay as they are: the
    tags `tag:athena-cloud` (a runner) and `tag:athena-hq` (athena here); a grant from `tag:athena-hq` to `tag:athena-cloud` on `tcp:22`; an
-   SSH rule accepting `root` there; and a `tests` entry, so a policy under which a runner reaches athena, another runner or a tag of yours
-   can't be saved. **No rule's source may cover the runners**: a source of `"*"`, as in the default allow-all, becomes
-   `autogroup:member`, which is your own devices, and the other tags you have. A source such as `autogroup:tagged` stops the command, as
-   only you know what it was for. Tailscale checks the result, you see the diff, and it is written only on your yes and only over the
+   SSH rule accepting `root` there; and a `tests` entry, so a policy under which a runner reaches port 22 of athena, of another runner or
+   of a tag of yours can't be saved. **No rule's source may cover the runners**: a source of `"*"`, as in the default allow-all, becomes
+   `autogroup:member`, which is your own devices, and the other tags you have. A source such as `autogroup:tagged`, or a range of
+   the tailnet's own addresses, stops the command, as only you know what it was for. Tailscale checks the result, you see the diff, and it is written only on your yes and only over the
    version you were shown.
 3. **athena's OAuth client**, which can only make keys for `tag:athena-hq`. Its secret goes in `~/.config/athena/tailscale-hq.secret`, mode
    0600 (`rex.cloud_link_secret` names another place).

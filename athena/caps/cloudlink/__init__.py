@@ -28,7 +28,6 @@ import os
 import re
 import select
 import shlex
-import shutil
 import signal
 import statistics
 import subprocess
@@ -158,11 +157,10 @@ def programs_dir() -> Path:
 
 
 def tool(name) -> str:
-    """`tailscale` or `tailscaled`: PATH's when both are there, as the two belong together (the app brings only the first), else athena's own."""
-    if all(shutil.which(one) for one in ("tailscale", "tailscaled")):
-        return name
-    own = programs_dir() / name
-    return str(own) if own.exists() else name
+    """`tailscale` or `tailscaled`: athena's own pair where `cloud-link setup` had to build one, as PATH's was missing, half there (the app
+    brings only the first) or didn't run; else PATH's."""
+    own = programs_dir()
+    return str(own / name) if all((own / one).exists() for one in ("tailscale", "tailscaled")) else name
 
 
 def _ts(*args, timeout=20):

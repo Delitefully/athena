@@ -10,7 +10,8 @@ import re
 from athena.cli import UserError
 
 RUNNER, HQ, MEMBER = "tag:athena-cloud", "tag:athena-hq", "autogroup:member"
-TAILNET = ipaddress.ip_network("100.64.0.0/10")  # the addresses Tailscale gives its nodes
+TAILNET = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]  # the addresses Tailscale gives its nodes
+FEW = 256  # a range of no more of them than this is taken to name machines of the owner's: a runner gets any address of all
 GRANT = {"src": [HQ], "dst": [RUNNER], "ip": ["tcp:22"]}
 SSH = {"action": "accept", "src": [HQ], "dst": [RUNNER], "users": ["root"]}
 CONDITIONS = ("srcposture", "via")  # a grant with one of these holds only sometimes
@@ -126,16 +127,24 @@ def _ssh_open(rule) -> bool:
             and "root" in _words(rule.get("users")))
 
 
-def _covers_runners(source, hosts) -> bool:
-    """A source, other than `*`, that a runner is part of."""
-    if source in (RUNNER, "autogroup:tagged", "autogroup:danger-all"):
+def _covers_runners(source, hosts, sets, within=()) -> bool:
+    """A source, other than `*`, that a runner is part of, or may be by the address it gets. What a named set takes out is not counted, and
+    a set that isn't there, or holds itself, counts as covering them: better asked about than let through."""
+    if source in (RUNNER, "*", "autogroup:tagged", "autogroup:danger-all"):
         return True
+    if source.startswith("ipset:"):
+        entries = [entry.split() for entry in _words(sets.get(source))]
+        return not entries or source in within or any(
+            _covers_runners(words[-1], hosts, sets, (*within, source)) for words in entries if words and words[0] != "remove")
+    named = str(hosts.get(source[5:] if source.startswith("host:") else source, source))
     try:
-        net = ipaddress.ip_network(hosts.get(source, source), strict=False)
+        first, dash, last = named.partition("-")
+        nets = list(ipaddress.summarize_address_range(ipaddress.ip_address(first), ipaddress.ip_address(last))) if dash else [
+            ipaddress.ip_network(named, strict=False)]
     except (ValueError, TypeError):
         return False
-    return net.version == 4 and net.supernet_of(TAILNET) or net.version == 6 and net.prefixlen <= 48 and (
-        net.overlaps(ipaddress.ip_network("fd7a:115c:a1e0::/48")))
+    return sum(min(net.num_addresses, ours.num_addresses) for net in nets for ours in TAILNET
+               if net.version == ours.version and net.overlaps(ours)) > FEW
 
 
 def merge(text) -> tuple:
@@ -148,6 +157,7 @@ def merge(text) -> tuple:
             raise PolicyError(f"the tailnet's policy has a {name} that is not {'an object' if kind is dict else 'a list'}")
     held = _lower(root.plain())
     owners, hosts = held.get("tagowners") or {}, held.get("hosts") or {}
+    sets = held.get("ipsets") or {}
     others = sorted(tag for tag in owners if tag not in (RUNNER, HQ))
     members = [MEMBER, *others]
     add, edits, changes, notes, by_hand = {}, [], [], [], []
@@ -164,7 +174,7 @@ def merge(text) -> tuple:
         add.setdefault("ssh", []).append(json.dumps(SSH))
         changes.append(f"an SSH rule: {HQ} may be root on {RUNNER}")
     if not any(_lower(test).get("src") == RUNNER and _lower(test).get("deny") for test in held.get("tests") or []):
-        deny = [f"{HQ}:22", f"{HQ}:443", f"{RUNNER}:22", *(f"{tag}:22" for tag in others)]
+        deny = [f"{HQ}:22", f"{HQ}:443", f"{RUNNER}:22", *(f"{tag}:{port}" for tag in others for port in (22, 443))]
         add.setdefault("tests", []).append(json.dumps({"src": RUNNER, "deny": deny}))
         changes.append(f"a test: a policy under which {RUNNER} reaches any of {', '.join(deny)} can't be saved")
     if root.get("acls") is None and root.get("grants") is None:  # no rules at all is Tailscale's allow-all
@@ -176,7 +186,7 @@ def merge(text) -> tuple:
             if source.value == "*":
                 edits.append((source.start, source.end, ", ".join(json.dumps(who) for who in members)))
                 changes.append(f'{name} rule {at + 1}: its source "*" narrowed to {" and ".join(members)}, so it leaves out the runners')
-            elif isinstance(source.value, str) and _covers_runners(source.value, hosts):
+            elif isinstance(source.value, str) and _covers_runners(source.value, hosts, sets):
                 by_hand.append(f"{name} rule {at + 1} has the source {source.value}")
     if by_hand:
         raise PolicyError(f"the runners are to reach nothing, and {'; '.join(by_hand)}, which covers them. athena can't tell what you "

@@ -129,6 +129,14 @@ class Merge(unittest.TestCase):
             with self.assertRaisesRegex(policy.PolicyError, re.escape(src)):
                 policy.merge(text)
 
+    def test_a_part_of_the_tailnets_addresses_covers_runners_too_also_through_a_named_set(self):
+        sets = {"ipset:all": ["add 100.64.0.0/10"], "ipset:outer": ["add ipset:all", "remove 100.64.0.1"], "ipset:small": ["add 192.168.1.0/24"]}
+        for src in ("100.64.0.0/11", "100.96.0.0/12", "100.81.0.0/16", "100.64.0.0-100.100.0.0", "fd7a:115c:a1e0::/64", "ipset:all", "ipset:outer",
+                    "ipset:unknown"):
+            with self.assertRaisesRegex(policy.PolicyError, re.escape(src)):
+                policy.merge(json.dumps({"ipsets": sets, "grants": [{"src": [src], "dst": ["tag:web"], "ip": ["tcp:443"]}]}))
+        policy.merge(json.dumps({"ipsets": sets, "grants": [{"src": ["ipset:small"], "dst": ["tag:web"], "ip": ["tcp:443"]}]}))
+
     def test_one_address_or_a_small_range_is_the_users_business(self):
         policy.merge('{"acls": [{"action": "accept", "src": ["100.64.0.7", "192.168.0.0/24", "h"], "dst": ["*:*"]}], "hosts": {"h": "100.1.1.1"}}')
 
@@ -205,6 +213,14 @@ class Api(unittest.TestCase):
             fake.validity = bad
             with self.assertRaisesRegex(tailnet.TailnetError, "not written"):
                 net.validate("{}")
+
+    def test_a_warning_is_told_and_does_not_stop_a_policy_tailscale_takes(self):
+        fake = FakeTailscale()
+        fake.validity = '{"message": "warning(s) found", "data": [{"user": "group:x", "warnings": ["empty group"]}]}'
+        self.assertIn("empty group", tailnet.Tailnet(TOKEN, fake).validate("{}"))
+        fake.validity = '{"message": "warning(s) found", "data": [{"user": "x", "errors": ["reached"]}]}'
+        with self.assertRaises(tailnet.TailnetError):
+            tailnet.Tailnet(TOKEN, fake).validate("{}")
 
     def test_an_oauth_client_stands_for_its_token(self):
         fake = FakeTailscale()
@@ -310,17 +326,15 @@ class Programs(Case):
             self.install()
         self.assertFalse(self.into.exists())
 
-    def test_a_pair_is_used_together_the_path_first(self):
+    def test_a_pair_is_used_together_athenas_own_where_setup_had_to_build_it(self):
         own = cloudlink.programs_dir()
-        on_path = {"tailscale": "/app/tailscale"}  # the app brings only this one
-        with mock.patch.object(cloudlink.shutil, "which", on_path.get):
-            self.assertEqual(cloudlink.tool("tailscale"), "tailscale")
-            own.mkdir(parents=True)
-            for name in programs.NAMES:
-                (own / name).write_text("")
-            self.assertEqual(cloudlink.tool("tailscale"), str(own / "tailscale"))
-            on_path["tailscaled"] = "/x/tailscaled"
-            self.assertEqual(cloudlink.tool("tailscaled"), "tailscaled")
+        self.assertEqual(cloudlink.tool("tailscale"), "tailscale", "PATH's")
+        own.mkdir(parents=True)
+        for name in programs.NAMES:
+            (own / name).write_text("")
+        self.assertEqual([cloudlink.tool(name) for name in programs.NAMES], [str(own / name) for name in programs.NAMES])
+        (own / "tailscaled").unlink()
+        self.assertEqual(cloudlink.tool("tailscale"), "tailscale", "never half of one and half of the other")
 
 
 class ClaudeEnvironment(Case):
@@ -464,7 +478,7 @@ class Flow(Case):
 
     def go(self, console=None, net=True, **more):
         self.console = console or FakeConsole()
-        return setup.Setup(console=self.console, probe=False, net=tailnet.Tailnet(TOKEN, self.fake) if net else False, **more).run()
+        return setup.Setup(console=self.console, probe=False, net=tailnet.Tailnet(TOKEN, self.fake) if net else net, **more).run()
 
     def files(self) -> dict:
         return {str(path): (path.read_bytes(), path.stat().st_mode) for root in (self.home, self.state) for path in root.rglob("*")
@@ -552,6 +566,7 @@ class Flow(Case):
         self.all_done()
         self.claude = "Claude Code's service answered 404"
         self.assertEqual(self.go(), 0)
+        self.assertEqual(self.console.asked, [])
         self.assertIn("answered 404", self.console.text)
         self.assertEqual(self.board.seen, [])
         cloudlink.note_script(self.ENV, "", 2.0)
@@ -565,6 +580,43 @@ class Flow(Case):
         self.assertEqual(cloudlink.link_environment(), "env_ByHand1")
         self.assertEqual(self.board.seen[2], environment.SCRIPT.read_bytes())
         self.assertIn("*.tailscale.io", self.console.text)
+
+    def test_a_run_cut_short_after_the_id_is_taken_up_where_it_was(self):
+        self.claude = "Claude Code's service answered 404"
+        with self.assertRaisesRegex(setup.SetupError, "not an OAuth client's secret"):
+            self.fake.refuse["POST", "keys"] = (403, {}, "{}")
+            setup.write_secret(cloudlink.secret_file(), HQ_SECRET)
+            self.fake.clients = [{"id": "kHQ1CNTRL", "keyType": "client", "tags": ["tag:athena-hq"]}]
+            self.go(FakeConsole(lines=["env_ByHand1"], secrets=["hunter2"]))
+        self.fake.refuse.clear()
+        self.assertEqual(self.go(), 0)
+        self.assertIn("*.tailscale.io", self.console.text)
+        self.assertIn(environment.SCRIPT.read_bytes(), self.board.seen)
+        self.assertEqual(len(self.board.seen), 4, "the secret and the script, each put back after")
+
+    def test_a_script_that_reads_back_right_clears_doctors_warning(self):
+        self.all_done()
+        cloudlink.note_script(self.ENV, "", 50.0)
+        self.assertTrue(cloudlink.script_is_old(self.ENV))
+        self.go(check=True)
+        self.assertTrue(cloudlink.script_is_old(self.ENV), "--check changes nothing")
+        self.go()
+        self.assertFalse(cloudlink.script_is_old(self.ENV))
+
+    def test_the_token_is_not_left_to_the_programs_it_starts(self):
+        self.all_done()
+        os.environ[setup.TOKEN] = TOKEN
+        with mock.patch.object(tailnet.web, "send", self.fake):
+            self.go(net=None)
+        self.assertTrue(self.fake.asked)
+        self.assertNotIn(setup.TOKEN, os.environ)
+
+    def test_the_end_does_not_claim_what_was_not_looked_at(self):
+        self.all_done()
+        self.go(net=False)
+        self.assertIn("not checked above", self.console.out[-1])
+        self.go()
+        self.assertNotIn("not checked", self.console.text)
 
     def test_a_revoked_client_is_replaced_and_one_that_works_is_kept(self):
         self.all_done()

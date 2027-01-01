@@ -11,7 +11,7 @@ API = "https://api.tailscale.com/api/v2"
 KEYS_PAGE = "https://login.tailscale.com/admin/settings/keys"
 CLIENTS_PAGE = "https://login.tailscale.com/admin/settings/trust-credentials"
 POLICY_PAGE = "https://login.tailscale.com/admin/acls/file"
-CLIENT_SECRET = re.compile(r"tskey-client-([A-Za-z0-9]+)-[A-Za-z0-9]+")
+CLIENT_SECRET = re.compile(r"tskey-client-([A-Za-z0-9]+)-[A-Za-z0-9]+(?:\?\S*)?")  # options may follow a question mark
 
 
 class TailnetError(UserError):
@@ -61,13 +61,17 @@ class Tailnet:
             raise TailnetError("Tailscale gave the policy without its ETag, so a change could overwrite someone else's")
         return text, headers["etag"]
 
-    def validate(self, text):
-        """Tailscale's own check of a policy, its tests run, nothing written. It answers 200 either way: a fault is in the body."""
+    def validate(self, text) -> str:
+        """Tailscale's own check of a policy, its tests run, nothing written. It answers 200 either way: a fault is in the body. Returns what
+        it only warns of, or ""; writing the policy has it checked once more."""
         _, _, said = self._ask("POST", "acl/validate", "check the policy", "policy_file:read", {"Content-Type": "application/hujson"}, text)
         found = _json(said)
         if said.strip() and (not isinstance(found, dict) or found.get("message") or found.get("data")):
             detail = json.dumps(found["data"])[:600] if isinstance(found, dict) and found.get("data") else ""
+            if isinstance(found, dict) and str(found.get("message")).startswith("warning") and '"errors"' not in json.dumps(found):
+                return f"{self._said(said)} {detail}".rstrip()
             raise TailnetError(f"Tailscale refuses the changed policy, so it was not written: {self._said(said)} {detail}".rstrip())
+        return ""
 
     def write(self, text, etag):
         status, _, said = self._ask("POST", "acl", "write the policy", "policy_file", {

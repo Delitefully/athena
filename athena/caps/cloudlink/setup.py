@@ -25,7 +25,7 @@ from athena.kernel.backend import BackendError
 TOKEN = "TAILSCALE_API_KEY"  # the name Tailscale's own tools read it from
 CODE_PAGE = "https://claude.ai/code"
 NEEDS_TOKEN = "needs a bootstrap token"
-PROBE_LIMIT = 300  # an environment whose script is new builds its image first
+PROBE_LIMIT = cloudlink.NEVER_AFTER  # an environment whose script is new builds its image first
 PROBE_TASK = "This only checks that a cloud worker starts. Reply with the one word: ready. Change nothing, run nothing and push nothing."
 
 
@@ -69,7 +69,7 @@ class Console:
 
 
 class Clipboard:
-    """The Mac's clipboard, lent for a moment: what was on it comes back, unless something else was copied meanwhile."""
+    """The Mac's clipboard, lent for a moment: the text that was on it comes back (a picture or a file does not), unless something else was copied meanwhile."""
 
     def __init__(self):
         self.before = self.ours = None
@@ -157,21 +157,23 @@ class Setup:
             self.say(f"\nNothing was changed. {len(self.wrong)} to do, {len(self.unchecked)} not checked."
                      + (" `athena cloud-link setup` does it." if self.wrong else ""))
             return 1 if self.wrong else 0
-        self.say("\nThe link is set up: `athena spawn --cloud` now gives a worker its terminal here.")
+        self.say()
         if self.net:
             self.say(f"The Tailscale credential was used for this run only and is kept nowhere. If you made it for this, revoke it: {tailnet.KEYS_PAGE}")
+        self.say("The link is set up: `athena spawn --cloud` now gives a worker its terminal here." if not self.unchecked else
+                 f"Nothing is left to do that could be seen from here; {len(self.unchecked)} not checked above.")
         return 0
 
     # 1. The programs
 
     def programs(self):
-        found = programs.version("")
-        if found:
-            return self.ok(f"tailscale and tailscaled {found}, on your PATH")
-        own = cloudlink.programs_dir()
+        own = cloudlink.programs_dir()  # first, as what uses the link takes them first
         found = programs.version(str(own)) if own.exists() else None
         if found:
             return self.ok(f"tailscale and tailscaled {found}, athena's own in {own}")
+        found = None if own.exists() else programs.version("")
+        if found:
+            return self.ok(f"tailscale and tailscaled {found}, on your PATH")
         if self.change(f"there is no `tailscaled` with its `tailscale` here. athena builds both from Tailscale's source into {own}: no root, no "
                        "app, nothing outside that folder. Or stop here, run `brew install --formula tailscale`, and run this again",
                        "Build them now?"):
@@ -182,7 +184,7 @@ class Setup:
     def tailnet(self):
         """Tailscale's API for this run, or None without a credential. Asked for once, and never with --check."""
         if self.net is None:
-            given = os.environ.get(TOKEN)
+            given = os.environ.pop(TOKEN, None)  # out of the environment, which the daemon and the probe's Claude would inherit
             if not given and not self.check:
                 self.say(f"  athena needs one Tailscale credential for this run, and keeps it nowhere. Make an API access token at {tailnet.KEYS_PAGE}\n"
                          "  (Generate access token; 1 day is enough) as an owner or admin of the tailnet. An OAuth client's secret does too, with\n"
@@ -207,8 +209,8 @@ class Setup:
         for line in notes:
             self.say(f"  note: {line}")
         if not self.check:
-            net.validate(after)
-            self.say("  Tailscale checked it, and its tests pass.")
+            warned = net.validate(after)
+            self.say("  Tailscale checked it, and its tests pass." + (f" It warns: {warned}" if warned else ""))
         if self.change("the tailnet's policy, as above", "Write it?"):
             net.write(after, etag)
             if policy.merge(net.policy()[0])[1]:
@@ -287,12 +289,17 @@ class Setup:
             self.unseen(f"the environment itself: {why}")
         if found["network"] == "ok":
             self.ok("its network lets the VM reach Tailscale")
-        elif found["network"] == "differs" or self.made_by_hand:
+        elif found["network"] == "differs" or self._unproved(wanted, every):
             self._by_hand("its network access", ["Network access: Limited, and in Allowed domains, a line each: " + ", ".join(environment.HOSTS)])
         elif every is not None:
             self.unseen("its network access: Claude Code's service does not say")
         self._secret(wanted)
-        self._script(wanted, script, found["script"])
+        self._script(wanted, script, found["script"], self._unproved(wanted, every))
+
+    def _unproved(self, wanted, every) -> bool:
+        """An environment that can't be read and that no worker ever joined the tailnet from: made by hand, now or in a run that was cut
+        short, so each setting is gone through."""
+        return not self.check and every is None and not cloudlink.has_joined(wanted)
 
     def _environments(self) -> tuple:
         """(every environment of the account, None) or (None, why they can't be read)."""
@@ -351,10 +358,9 @@ class Setup:
         if paste is None:
             self.console.line("  Enter when it is saved: ")
             return True
-        text = paste()
-        with Clipboard() as clipboard:
+        with Clipboard() as clipboard:  # works, before anything is made to go on it
             self.console.line("  Enter to put it on your clipboard: ")
-            clipboard.put(text)
+            clipboard.put(paste())
             self._open(CODE_PAGE)
             self.console.line("  Paste it there and save, then Enter (your own clipboard comes back): ")
         return True
@@ -379,11 +385,14 @@ class Setup:
             "Path, if the form has one: /api/v2/oauth/token",
             "Header name: Authorization. Prefix: Basic. Value: what is on your clipboard after the next Enter"], value)
 
-    def _script(self, wanted, script, read):
+    def _script(self, wanted, script, read, unproved):
         """`read`: what the service said of the script, or None; then the last worker there is asked."""
-        if read == "ok" or read is None and cloudlink.script_is_old(wanted) is False:
+        old = cloudlink.script_is_old(wanted)
+        if read == "ok" and old and not self.check:  # pasted since its last worker: doctor need not wait for the next one
+            cloudlink.note_script(wanted, cloudlink.script_version(), time.time())
+        if read == "ok" or read is None and old is False:
             return self.ok("its setup script is this athena's")
-        if read is None and cloudlink.script_is_old(wanted) is None and not self.made_by_hand:
+        if read is None and old is None and not unproved:
             return self.unseen("its setup script: no worker there has said which one it ran. The next one does, and athena doctor tells")
         if self._by_hand("its setup script, which is not this athena's", ["Setup script: all of it, replaced with what is on your clipboard after the next Enter"],
                          lambda: script):
