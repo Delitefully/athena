@@ -151,7 +151,7 @@ class Messages(Linked):
             said = cloud.send(self.worker, "rebase on main, please")
         self.assertIn("queued", said)
         self.assertTrue(said.startswith("sent"))
-        self.assertIn("arg -p\narg athena send #1", self.said())
+        self.assertIn("arg --\narg athena send #1", self.said())
         self.assertIn("rebase on main, please", self.said())
         self.assertEqual(len(cloudlink.link_for(NAME).pending()), 1)
 
