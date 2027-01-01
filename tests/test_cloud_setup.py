@@ -594,6 +594,24 @@ class Flow(Case):
         self.assertIn(environment.SCRIPT.read_bytes(), self.board.seen)
         self.assertEqual(len(self.board.seen), 4, "the secret and the script, each put back after")
 
+    def test_a_list_that_names_an_environment_and_says_nothing_of_its_settings_proves_none_of_them(self):
+        """Seen on the real service: the environment is listed, its network access and setup script are not."""
+        self.all_done()
+        bare = {"environment_id": self.ENV, "name": "athena-cloud", "kind": "anthropic_cloud"}
+        self.environments[:] = [bare]
+        self.assertEqual(self.go(), 0)
+        self.assertEqual((self.console.asked, self.board.seen), ([], []), "its worker joined, and said the script is right")
+        cloudlink._environments().unlink()  # no worker yet: made by hand, perhaps in a run that was cut short
+        self.assertEqual(self.go(), 0)
+        self.assertIn("*.tailscale.io", self.console.text)
+        self.assertIn(environment.SCRIPT.read_bytes(), self.board.seen)
+
+    def test_one_made_just_now_by_the_service_is_not_gone_through_by_hand(self):
+        environment.make.side_effect = lambda who, script: self.environments.append({"environment_id": "env_made"}) or "env_made"
+        self.assertEqual(self.go(), 0)
+        self.assertEqual(len(self.board.seen), 2, "the network secret alone, and the person's own back")
+        self.assertIn("does not say", self.console.text)
+
     def test_a_script_that_reads_back_right_clears_doctors_warning(self):
         self.all_done()
         cloudlink.note_script(self.ENV, "", 50.0)

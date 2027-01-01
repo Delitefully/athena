@@ -289,17 +289,17 @@ class Setup:
             self.unseen(f"the environment itself: {why}")
         if found["network"] == "ok":
             self.ok("its network lets the VM reach Tailscale")
-        elif found["network"] == "differs" or self._unproved(wanted, every):
+        elif found["network"] == "differs" or self._unproved(wanted, found):
             self._by_hand("its network access", ["Network access: Limited, and in Allowed domains, a line each: " + ", ".join(environment.HOSTS)])
         elif every is not None:
             self.unseen("its network access: Claude Code's service does not say")
         self._secret(wanted)
-        self._script(wanted, script, found["script"], self._unproved(wanted, every))
+        self._script(wanted, script, found["script"], self._unproved(wanted, found))
 
-    def _unproved(self, wanted, every) -> bool:
-        """An environment that can't be read and that no worker ever joined the tailnet from: made by hand, now or in a run that was cut
-        short, so each setting is gone through."""
-        return not self.check and every is None and not cloudlink.has_joined(wanted)
+    def _unproved(self, wanted, found) -> bool:
+        """An environment whose settings nothing vouches for: the service doesn't say them (it lists an environment without them, as seen in
+        December 2026), this run didn't send them, and no worker ever joined the tailnet from there. Each is gone through by hand."""
+        return not self.check and not self.made_environment and None in found.values() and not cloudlink.has_joined(wanted)
 
     def _environments(self) -> tuple:
         """(every environment of the account, None) or (None, why they can't be read)."""

@@ -292,8 +292,10 @@ What it does:
    0600 (`rex.cloud_link_secret` names another place).
 4. **athena's own node**, brought up on the tailnet.
 5. **The cloud environment**, its id in `rex.cloud_link_environment`. With none set, it makes one named `athena-cloud`, with `setup.sh` as its
-   setup script and `tailscale.com`, `*.tailscale.com` and `*.tailscale.io` allowed, and reads it back. One that is set is read and
-   compared. Then the network secret: the OAuth client for `tag:athena-cloud`, which it makes.
+   setup script and `tailscale.com`, `*.tailscale.com` and `*.tailscale.io` allowed. One that is set is looked up in your account. Its
+   settings are compared only if the service gives them, and so far it lists an environment without them: a worker that joined from there
+   is what vouches for them, and until one has, you are taken through each. Then the network secret: the OAuth client for
+   `tag:athena-cloud`, which it makes.
    **This uses two calls that are documented nowhere**, the ones Claude Code's own command line lists and makes environments with, and your
    Claude Code sign-in, read from the Keychain for this run and sent only to Anthropic. They can stop working without notice; the command
    then says what to do by hand. `--no-claude-sign-in` leaves them out.
