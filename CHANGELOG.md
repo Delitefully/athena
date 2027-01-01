@@ -1,34 +1,43 @@
 # Changelog
 
-## Unreleased
+## 1.1.1
 
-- **A cloud worker's window is a real terminal.** With a cloud environment set up for it, a cloud worker is an interactive Claude Code on
-  its VM, and its tab in Rex, beside the repo's local workers, has Claude Code's own colours, native scrolling, typing, Claude's icon and
-  its working and done badges. A dropped connection goes on where it was.
-- **A cloud worker runs without this Mac.** Its VM joins the tailnet, starts the worker and keeps itself awake by hooks of its
-  environment, for which a small model says one word every four minutes. It ends by itself after `rex.cloud_expiry_hours` (48), and its report is on its branch when nobody
-  was there to take it. **Paste the new `athena/caps/cloudlink/setup.sh` into the environment**: workers don't start with the old one.
-- **`spawn --cloud` uses that environment by default** when `rex.cloud_link_environment` is set.
-- **A message that starts with a dash reaches a cloud worker.** `athena send <w> "- ..."` failed with `unknown option`.
-- **The watch no longer runs the cloud link's helper every round.** It is named `tend`, not `tick`, so with no linked worker the watch no longer tries to bring athena's tailnet node up each round.
+To give cloud workers a real terminal, set up the link once; without it they run as ordinary cloud workers. It takes your
+Tailscale tailnet's access rules, two OAuth clients, and a Claude Code cloud environment with its network access, its network
+secret and `athena/caps/cloudlink/setup.sh` pasted in as its setup script. See "What it needs, once" in `docs/commands.md`.
 
-- **A cloud worker runs on your configured model and effort,** or on `--model` and `--effort`, which `spawn --cloud` now takes. Before,
-  it ran on a default of Claude Code's own, which for a linked worker could be Haiku.
-- **A cloud worker can move to this Mac.** `athena handover <w>` has it push everything and stop, makes its worktree and window as
-  spawn does, and goes on there under the same name, with its brief, goal, ticket, reviews, reports, items and work files. Its
-  conversation comes along with `claude --teleport`, or a new one starts from a summary. See `docs/commands.md`.
-- **A cloud worker's work items stay in its checkout.** What belongs in no PR goes in `.athena/`, out of the diff. A hook in
-  its VM refuses writes elsewhere, and a check catches what a shell wrote: a DONE with files outside is not accepted, and a
-  handover waits until they are moved in or confirmed temporary.
-- **A cloud worker has one branch, its own.** athena pushes none beside it, and no note of a worker's goes to GitHub: at a handover
-  its `.athena/` comes through the cloud session itself.
-- **Commits are under your name, never athena's.** A cloud worker's commits, its reports and athena's own backups use the repo's
-  athena identity, else its git user, so a repository that requires an author's email takes them. With neither, a cloud spawn is
-  refused.
-- **A cloud worker's window shows it working.** It opens on the session's conversation, live, under a short header, on every
-  account; `c` shows the status card, `w` the live view. `w` no longer tries to attach, which Claude Code doesn't support. The tab
-  has no Python icon any more.
+- **A cloud worker's window is a real terminal.** With the link set up, a cloud worker is an interactive Claude Code on its
+  own VM, reached over your tailnet, and its `☁️ <name>` tab in Rex sits beside the repo's local workers. Colours,
+  scrollback, typing and slash commands are Claude Code's own, and the tab has Claude's icon with its working and done
+  badges. After a dropped connection it goes on from where it was; what you type meanwhile is not kept. `athena send`,
+  `screen` and `keys` work as for a local worker, and the worker's reports and questions reach HQ at once. `spawn --cloud`
+  uses the environment named in `rex.cloud_link_environment` by default. With no such worker live, the watch never starts
+  athena's own Tailscale. See `docs/commands.md` and `docs/configuration.md`.
+- **Such a worker runs without this Mac.** Its VM joins the tailnet, starts the worker and keeps itself awake, for which a
+  small model says one word every four minutes. It ends by itself `rex.cloud_expiry_hours` (48) after its launch, and pushes
+  its report to its branch when nobody is there to take it. Staying awake has been seen live for about half an hour so far,
+  not yet for the whole time. See `docs/commands.md`.
+- **A cloud worker can move to this Mac.** `athena handover <w>` has it push everything and stop, makes its worktree and
+  window as spawn does, and goes on there under the same name, with its brief, goal, ticket, reviews, reports, items and work
+  files. Its conversation comes along with `claude --teleport`, or a new one starts from a summary. A worker with the real
+  terminal can't be handed over yet, so ask it for what you need before you retire it. See `docs/commands.md`.
+- **A cloud worker runs on your configured model and effort,** or on `--model` and `--effort`, which `spawn --cloud` now
+  takes. Before, it ran on Claude Code's own default. See `docs/commands.md`.
+- **A cloud worker commits under your name.** Its commits, its reports and athena's own backups use the repo's athena
+  identity, else its git user, so a repository that requires an author's email takes them. With neither, a cloud spawn is
+  refused. GitHub shows a cloud worker's commits as unverified. See `docs/commands.md`.
+- **A cloud worker keeps its work files in its checkout.** What belongs in no PR goes in `.athena/` there, out of the diff
+  and never on GitHub. A hook in its VM refuses file edits elsewhere, and a check lists what a shell command wrote: a DONE
+  with files outside is not accepted, and a handover waits until they are moved in or confirmed temporary. The files stay in
+  the VM until a handover, so what must last belongs in the report or the PR. See `docs/commands.md`.
+- **An ordinary cloud worker's window shows it working.** It opens on the session's conversation, live, under a short header,
+  on every account. `c` shows the status card, `w` goes back to the live view, and the tab no longer has a Python icon. See
+  `docs/commands.md`.
+- **`--environment` takes Anthropic-hosted environments too.** `athena spawn --cloud --environment env_…` runs there; before,
+  only self-hosted `ccpool_…` ids worked. See `docs/commands.md`.
+- **A message that starts with a dash reaches a cloud worker.** `athena send <w> "- ..."` used to fail with `unknown option`.
 - **Retiring a cloud worker that is still working tells its session to stop,** so it pushes nothing more.
+- **Rex is no longer in closed beta,** and the README says so.
 
 ## 1.1.0
 
