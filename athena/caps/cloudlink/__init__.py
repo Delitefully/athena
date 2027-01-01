@@ -798,13 +798,27 @@ def ensure(name, worker=None, link=None) -> dict:
     return {**answer, "node": node["name"], "ip": node["ip"]}
 
 
+def turn(worker):
+    """"working" or "done", as the hooks of the worker's own Claude, the one in the terminal, last wrote on the runner; None when that
+    can't be read. The cloud session says nothing of it: its own Claude only keeps the machine awake."""
+    code, said = run_on(worker, ["cat", f"{AGENT_DIR}/state.json"], timeout=15)
+    try:
+        found = json.loads(said) if code == 0 else None
+    except ValueError:
+        found = None
+    return found.get("state") if isinstance(found, dict) else None
+
+
+LEFT = "left the tailnet"
+
+
 def leave(name, worker) -> str:
     """At retire: its transcript and work folder brought here, the machine let go, and the runner off the tailnet now, not when its
     ephemeral node times out."""
     kept = bundle.bring_back(name, worker)
     code, said = run_on(worker, ["sh", "-c", f"python3 {AGENT} release; (sleep 1; tailscale --socket={RUNNER_SOCKET} logout) "
                                  ">/dev/null 2>&1 &"], timeout=15)
-    return ("left the tailnet" if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself") + f"; {kept}"
+    return (LEFT if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself") + f"; {kept}"
 
 
 # The worker's terminal, from here: what a local worker's pane gives athena

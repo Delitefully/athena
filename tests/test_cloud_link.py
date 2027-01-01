@@ -457,6 +457,15 @@ class Forget(LinkCase):
         self.assertEqual((fresh["in_cursor"], fresh["out_seq"], fresh["queue"]), (0, 0, []))
 
 
+class Turn(unittest.TestCase):
+    def test_it_is_what_the_terminals_own_hooks_wrote_or_nothing(self):
+        for answer, want in (((0, '{"state": "working"}'), "working"), ((0, '{"state": "done"}'), "done"), ((0, "[]"), None), ((0, "not json"), None),
+                             ((1, "No such file"), None), ((255, "no answer from the runner in 15s"), None)):
+            with self.subTest(answer=answer), mock.patch.object(cloudlink, "run_on", return_value=answer) as run_on:
+                self.assertEqual(cloudlink.turn({"name": "w1", "cloud_session": SESSION}), want)
+                self.assertEqual(run_on.call_args[0][1], ["cat", "/var/lib/athena/state.json"])
+
+
 class Leave(unittest.TestCase):
     def test_it_lets_the_keeper_go_and_logs_the_runner_out(self):
         asked = []
