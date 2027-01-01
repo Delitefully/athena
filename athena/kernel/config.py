@@ -46,6 +46,7 @@ REX_DEFAULTS = {
     # The Claude Code cloud environment (env_…) whose sessions join the owner's tailnet: a worker launched into it gets its live
     # terminal and instant messages over that link (caps/cloudlink). None: no cloud worker is linked.
     "cloud_link_environment": None,
+    "cloud_expiry_hours": 48,  # a linked cloud worker is kept awake until it is retired, or this long after its launch
     "cloud_link_secret": None,  # where athena's own Tailscale credential is, if not ~/.config/athena/tailscale-hq.secret
     "heavy_slots": 1,  # how many `athena heavy` commands run at once, room allowing
     # How many processes may run past those already running when it starts, before the kernel refuses more: 0 is no limit (kernel/procs.py).

@@ -475,15 +475,16 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     brief_text = with_preferences(Path(os.path.expanduser(str(brief_path))).read_text()) if brief_path else ""
     base = gitops.default_branch(repo)
     link = caps.get("cloudlink")
+    environment = environment or (link.link_environment() if link else None)  # a cloud worker has a terminal wherever that is set up
     linked = bool(link and environment and environment == link.link_environment())
-    text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr, linked=linked, setup=setup)
+    text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr, linked=linked, setup=None if linked else setup)
     record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title,
               "model": model or config.get("model"), "effort": effort or config.get("effort"),
               "backend": None, "label": label_for(name, title, linear, branch), "cloud": True}
     record.update({key: value for key, value in (("goal", goal), ("first_prompt", prompt)) if value})  # a handover gives it again
-    if linked:  # the session's own Claude only keeps the VM awake; the task is the first message of the Claude in its terminal
+    if linked:  # the worker is the Claude in its runner's terminal, which the environment's own hook starts on this same text
         record["link"] = "tailnet"
-        task, text = text, link.keeper_text(name)
+        text = link.first_prompt(repo, {**record, "name": name}, text)
     if no_pr:
         record["no_pr"] = True
     if environment:
@@ -503,15 +504,22 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
             os.replace(old, old.with_name(f"{name}.json.prev"))
         if linked:
             link.forget(name)  # a name used before: nothing of the earlier worker's link is the new one's
-            store.write_text(link.task_file(name), task)
+            link.publish(repo)
+            store.write_text(link.prompt_file(name), text)
         made = cloud.launch(repo, branch, text, environment=environment,
-                            **({} if linked else {"model": record["model"], "effort": record["effort"]}))  # a linked one's go to its runner's Claude
+                            **({"model": link.KEEPER_MODEL, "effort": "low"} if linked else
+                               {"model": record["model"], "effort": record["effort"]}))  # a linked one's own go to its runner's Claude
     except (cloud.CloudError, gitops.GitError, OSError) as exc:
         ledger.append("failed", name, reason=str(exc), cleaned=True)
         raise SpawnError(f"launch of {name} failed: {exc}")
     record.update(session_url=made["session_url"], cloud_session=made["cloud_session"], prompt="sent")
     ledger.append("update", name, session_url=made["session_url"], cloud_session=made["cloud_session"], start=record["start"],
                   prompt="sent", **({} if made["session_url"] else {"cloud_said": made["said"]}))
+    if linked:
+        try:
+            link.keep_awake({**record, "name": name})
+        except cloud.CloudError as exc:
+            record["awake_warning"] = f"its session could not be asked to stay awake ({exc}): the watch asks again when its runner is gone"
     cloud.started(name, made["session_url"])
     try:  # the session stands whatever happens here: a window that can't be made now, the doctor makes later
         record["cloud_pane"] = cloud.open_pane(ctx.backend, name, {**record, "name": name})

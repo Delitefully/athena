@@ -15,6 +15,7 @@ from unittest import mock
 from harness import Case
 
 from athena.caps import cloudlink, watch
+from athena.caps.cloudlink import agent
 from athena.kernel import caps
 
 SESSION = "session_01AbCdEfGh2345JkLmNoPq"
@@ -190,7 +191,7 @@ class LinkCase(unittest.TestCase):
 
     def make(self):
         return cloudlink.Link("w1", {"name": "w1", "cloud_session": SESSION}, remote=self.runner, state_path=self.state,
-                              fallback=lambda text: self.fallbacks.append(text) or "sent",
+                              fallback=lambda text: (text == agent.WORD or self.fallbacks.append(text)) and "sent" or "sent",
                               to_hq=self.to_hq.append, on_report=lambda report, summary: self.reports.append((report, summary)))
 
 
@@ -329,16 +330,33 @@ class Rebuilt(LinkCase):
         told = [line for line in self.to_hq if "rebuilt" in line]
         self.assertEqual(len(told), 1, self.to_hq)
 
-    def test_the_task_and_the_agent_are_copied_to_it_again(self):
+    def test_the_agent_is_copied_to_it_again(self):
         with self.link._state() as state:
-            state.update(task_sent=1.0, agent=["digest", "100.64.0.7"])
+            state.update(agent=["digest", "100.64.0.7"])
         self.link.receive()
         state = self.link.read()
-        self.assertEqual((state.get("task_sent"), state.get("agent")), (None, None))
+        self.assertIsNone(state.get("agent"))
 
 
 class Wake(LinkCase):
-    """A runner that stays off the tailnet was paused: its keeper stopped holding. Nobody has to notice: the session is woken."""
+    """A runner that stays off the tailnet was paused. Nobody has to notice: the session is woken."""
+    def setUp(self):
+        super().setUp()
+        with self.link._state() as state:
+            state["runner"] = "r1"  # it was there before
+
+    def test_one_that_never_joined_is_said_and_its_task_is_not_sent_again(self):
+        """Seen in review: with the setup script not in the environment, the session's own model had the task, and was sent it four times."""
+        with self.link._state() as state:
+            state["runner"] = None
+        for later in (0, cloudlink.WAKE_AFTER, cloudlink.NEVER_AFTER - 1):
+            self.link.missing("not on the tailnet yet", now=1000 + later)
+        self.assertEqual((self.fallbacks, self.to_hq), ([], []), "a first machine may take minutes to build")
+        for later in (0, 3600):
+            self.link.missing("not on the tailnet yet", now=1000 + cloudlink.NEVER_AFTER + later)
+        self.assertEqual((self.fallbacks, len(self.to_hq)), ([], 1))
+        self.assertIn("setup.sh", self.to_hq[0])
+
     def test_a_runner_missing_for_a_moment_is_only_waited_for(self):
         self.link.missing("not on the tailnet yet", now=1000)
         self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER - 1)
@@ -349,7 +367,7 @@ class Wake(LinkCase):
         self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER)
         self.link.missing("not on the tailnet yet", now=1000 + cloudlink.WAKE_AFTER + 30)
         self.assertEqual(len(self.fallbacks), 1)
-        self.assertIn("athena-join", self.fallbacks[0])
+        self.assertTrue(self.fallbacks[0].startswith("athena wake"))
         self.assertNotIn("athena send #", self.fallbacks[0], "a wake is no message for the worker's terminal")
         self.assertEqual(len(self.to_hq), 1)
         self.assertIn("w1", self.to_hq[0])
@@ -466,64 +484,6 @@ class Words(LinkCase):
         self.assertIn("down", words)
         self.assertIn("1 queued", words)
         self.assertIn("claude -p --cloud", words)
-
-
-class Pane(unittest.TestCase):
-    """What the worker's window does: the live terminal; when that stops, the status view and a retry; then the terminal again."""
-    def serve(self, attaches, keys=(), ensure=None):
-        out, calls = io.StringIO(), []
-        attaches, keys = iter(attaches), iter(keys)
-
-        def attach():
-            calls.append("attach")
-            return next(attaches)
-
-        def key_within(timeout):
-            calls.append(f"wait {timeout}")
-            return next(keys, None)
-
-        code = cloudlink.serve_pane("w1", attach=attach, ensure=ensure or (lambda: None), key_within=key_within, out=out,
-                                    view=lambda said: f"STATUS VIEW [{said}]", live=lambda: True, opener=lambda: "opened")
-        return code, out.getvalue(), calls
-
-    def test_it_attaches_first(self):
-        _, _, calls = self.serve([0], keys=["q"])
-        self.assertEqual(calls[0], "attach")
-
-    def test_a_lost_stream_says_so_shows_the_status_view_and_reconnects(self):
-        _, text, calls = self.serve([255, 0], keys=[None, "q"])
-        self.assertIn("stream stopped", text)
-        self.assertIn("STATUS VIEW", text)
-        self.assertEqual(calls.count("attach"), 2)
-        self.assertEqual(calls[1], f"wait {cloudlink.RETRY}")
-
-    def test_a_detach_waits_for_a_key_and_any_key_goes_back_in(self):
-        _, text, calls = self.serve([0, 0], keys=[None, "x", "q"])
-        self.assertIn("detached", text)
-        self.assertEqual(calls.count("attach"), 2)
-
-    def test_q_quits_and_enter_opens_the_browser(self):
-        code, text, calls = self.serve([0], keys=["\r", "q"])
-        self.assertEqual(code, 0)
-        self.assertIn("opened", text)
-        self.assertEqual(calls.count("attach"), 1)
-
-    def test_a_runner_that_is_not_there_yet_is_waited_for(self):
-        tries = iter([cloudlink.LinkError("its runner is not on the tailnet yet"), None])
-
-        def ensure():
-            failed = next(tries)
-            if failed:
-                raise failed
-        _, text, calls = self.serve([0], keys=[None, "q"], ensure=ensure)
-        self.assertIn("not on the tailnet yet", text)
-        self.assertEqual(calls.count("attach"), 1)
-
-    def test_a_retired_worker_ends_the_pane(self):
-        out = io.StringIO()
-        code = cloudlink.serve_pane("w1", attach=lambda: 255, ensure=lambda: None, key_within=lambda t: None, out=out,
-                                    view=lambda said: "gone", live=lambda: False, opener=lambda: "")
-        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

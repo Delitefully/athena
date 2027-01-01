@@ -27,7 +27,7 @@ class PaneView(unittest.TestCase):
 
     def test_it_shows_name_branch_state_report_and_link(self):
         text = self.view()
-        for words in (f"\u2601 {NAME}  cloud session", "branch   t/c", "state    working", "report   none yet",
+        for words in (f"{cloud.MARK} {NAME}  cloud session", "branch   t/c", "state    working", "report   none yet",
                       f"session  {URL}", "Enter open in browser", "q quit", "every 5s"):
             self.assertIn(words, text)
 

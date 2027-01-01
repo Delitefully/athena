@@ -36,6 +36,7 @@ import time
 
 from athena.cli import UserError
 from athena.caps import _cloudlive, _cloudwork
+from athena.caps.cloudlink import tab
 from athena.kernel import agents, bus, caps, config, gitops, ledger, store
 from athena.kernel.backend import BackendError, Place
 
@@ -45,7 +46,7 @@ EXIT_WAIT = 10  # how long `claude --cloud` may run on once it has let go of its
 SEND_TIMEOUT = 60
 LOOK_EVERY = 60  # how often a cloud worker's branch is fetched for a new report
 LOG_DEPTH = 50  # how far back a branch is read for its newest report
-MARK = "\u2601"  # ☁, in its Rex window's name
+MARK = "\u2601\ufe0f"  # ☁️, in its Rex window's name
 PANE_EVERY = 5  # how often its pane redraws its card, and beats
 LIVE_EVERY = 1  # and its live view, when something changed
 PANE_STALE = 120  # a pane that hasn't beaten for this long has stopped
@@ -324,7 +325,7 @@ def send_session(worker, text, timeout=SEND_TIMEOUT) -> str:
     if not target:
         raise CloudError(f"{worker.get('name')} has no cloud session on record (its launch printed none), so nothing can reach it")
     try:
-        proc = subprocess.run([*_claude(), "-p", text, "--cloud", target, "--output-format", "json"], capture_output=True,
+        proc = subprocess.run([*_claude(), "-p", "--cloud", target, "--output-format", "json", "--", text], capture_output=True,
                               text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise CloudError(f"`claude -p --cloud` did not return in {timeout}s; the message may or may not have arrived")
@@ -452,6 +453,16 @@ def look(name, worker, now=None) -> dict:
     return data
 
 
+def _expire(ctx, worker) -> bool:
+    """A linked worker past its time, retired and told to HQ. Its own machine stops by itself at the same time, this Mac up or not."""
+    try:
+        caps.get("retire").retire(ctx, worker["name"])
+    except Exception as exc:  # HQ hears it once an hour at most, by the watch's own way with what keeps failing
+        raise CloudError(f"{worker['name']} is past its time and could not be retired: {exc}")
+    _link().tell_hq(f"cloud worker {worker['name']} was up for {_link().expiry_hours():g} h and was retired; its branch is as it left it")
+    return True
+
+
 def tick(ctx, now):
     """Each live cloud worker's branch, once every LOOK_EVERY seconds. Lines come from the watch's own diff of status."""
     failed = None
@@ -462,6 +473,8 @@ def tick(ctx, now):
         _looked[name] = now
         _revive_pane(ctx, worker, now)
         if _link() and _link().linked(worker):  # a backstop for a window that was closed: its reader lives in the pane
+            if _link().expired(worker, now) and _expire(ctx, worker):
+                continue
             try:
                 _link().tend(worker)
             except Exception:
@@ -919,65 +932,30 @@ def _pane_run(args):
     _quit_marker(args.worker).unlink(missing_ok=True)
     _beating(args.worker, PANE_EVERY)
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))  # its window closed: the reader's `claude` and temp folder go with it
-    with _Keys() as keys:
-        if _link() and _link().linked(worker):
-            return _serve_linked(args.worker, keys)
+    if _link() and _link().linked(worker):
+        return _serve_linked(args.worker)
+    with _Keys():
         return serve_pane(args.worker)
 
 
-class LinkedView:
-    """What a linked worker's window shows while its terminal is not there: the session's events, as the cloud pane's own live
-    view draws them, under a line that says why. The events are read only while this is on screen."""
-    def __init__(self, name, feed=None):
-        self.name, self.feed, self.reading = name, feed, False
-
-    def __call__(self, said) -> str:
-        worker = ledger.get(self.name) or {}
-        if worker.get("state") != "live" or not worker.get("cloud_session"):
-            return pane_text(self.name, said=said, every=_link().RETRY)
-        if self.feed is None:
-            self.feed = _cloudlive.Feed(worker["cloud_session"])
-        if not self.reading:
-            self.feed.start()
-            self.reading = True
-        size = shutil.get_terminal_size((100, 40))
-        return "\n".join(live_view(self.name, worker, _record(self.name, worker), self.feed, size[0], size[1], said))
-
-    def pause(self):
-        """The terminal is back, or the window is closing: the reader's own `claude` stops."""
-        if self.reading:
-            self.feed.stop(wait=0)
-            self.reading = False
-
-
-def _serve_linked(name, keys) -> int:
-    """A linked worker's window: its live terminal over the tailnet, and the session's events whenever that is not there."""
-    link = _link()
-    view = LinkedView(name)
+def _serve_linked(name) -> int:
+    """A linked worker's tab: the terminal its runner holds, for as long as it is live. A connection that drops is taken up again where
+    it was; until the first one, why there is none yet."""
+    link, terminal, said = _link(), tab.Tab(), None
     threading.Thread(target=link.follow, args=(name,), daemon=True).start()  # its messages to HQ, as they are posted
-
-    def attach():
-        worker = {**(ledger.get(name) or {}), "name": name}
-        argv = link.ssh_argv(link.node_of(worker), ["tmux", "-u", "attach", "-t", link.TMUX_SESSION], tty=True)
-        view.pause()
-        keys.__exit__()  # the terminal as it was, for ssh to make its own; then a key at a time again
-        try:
-            return subprocess.run(argv).returncode
-        finally:
-            keys.__enter__()
-
-    try:
-        code = link.serve_pane(name, attach=attach, ensure=lambda: link.ensure(name), key_within=_key_within, out=sys.stdout,
-                               view=view, live=lambda: (ledger.get(name) or {}).get("state") == "live",
-                               opener=lambda: open_link(link_of(ledger.get(name) or {})) if link_of(ledger.get(name) or {}) else NO_LINK)
-    finally:
-        view.pause()
-    if (ledger.get(name) or {}).get("state") == "live":  # ended with q, not by a retire: the watch leaves the window be
-        try:
-            store.write_json(_quit_marker(name), {"at": time.time()})
-        except OSError:
-            pass
-    return code
+    with tab.raw(terminal):
+        while True:
+            worker = {**(ledger.get(name) or {}), "name": name}
+            if worker.get("state") != "live":
+                return 0
+            try:
+                link.ensure(name)
+                terminal.follow(link.ssh_argv(link.node_of(worker), ["python3", link.AGENT, "pipe"]))
+            except (link.LinkError, OSError) as exc:
+                if terminal.id is None and str(exc) != said:
+                    said = str(exc)
+                    terminal.say(f"{pane_label(name)}  {_cloudlive.plain(said)}")
+            time.sleep(link.RETRY)
 
 
 def commands():

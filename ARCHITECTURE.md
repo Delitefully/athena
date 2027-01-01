@@ -443,10 +443,12 @@ helper a VM fetches for it, and what comes back at a handover), `_cloudevents.py
 spawn's own steps, one ledger entry throughout ([docs/commands.md](docs/commands.md#athena-handover-worker)).
 
 A **linked** cloud worker (`link: tailnet` in its record, `athena/caps/cloudlink`) is one launched into the environment named
-by `rex.cloud_link_environment`. Its session's own Claude only keeps the VM awake and joins it to the owner's tailnet; the
-worker is a second Claude Code in tmux there. The capability's `agent.py` is the one file that runs on the runner (athena
-copies it over SSH); the rest runs here: athena's own Tailscale in userspace mode, the SSH command, a numbered and
-acknowledged queue each way with its record in `run/cloudlink-<name>.json`, and the window's attach, fall back and reconnect
+by `rex.cloud_link_environment`. The worker is an interactive Claude Code in a terminal on the session's VM. That environment's
+setup script (`setup.sh`) adds the hooks that start it on the session's prompt, join the VM to the owner's tailnet and keep it awake
+(the session's own small model says a word every four minutes); none of it needs this Mac once the session runs. `agent.py` is the program on the VM: it holds the terminal,
+the two message queues and the worker's time. The VM fetches it by its hash from a ref that is no branch, and athena copies a newer one
+over SSH. Here are athena's own Tailscale in userspace mode, the SSH command, each queue's record in `run/cloudlink-<name>.json`, and
+`tab.py`, which carries the terminal's bytes into an ordinary Rex tab
 ([docs/commands.md](docs/commands.md#a-linked-cloud-worker-athena-cloud-link)).
 
 ## Doctor and services

@@ -136,11 +136,12 @@ When workers are live, `athena status` (without worker names) prints the two cou
 
 ## The link to cloud workers
 
-Under `rex` in `config.json`. Both are unset by default, and then no cloud worker is linked.
+Under `rex` in `config.json`. The environment and the secret are unset by default, and then no cloud worker is linked.
 
 | Key | What it does |
 |---|---|
-| `cloud_link_environment` | The id (`env_…`) of the Claude Code cloud environment whose sessions join your tailnet. A worker launched with `spawn --cloud --environment <that id>` is a [linked cloud worker](commands.md#a-linked-cloud-worker-athena-cloud-link): its live terminal in its window, and messages both ways at once. |
+| `cloud_link_environment` | The id (`env_…`) of the Claude Code cloud environment whose sessions join your tailnet. Every `spawn --cloud` runs there unless `--environment` names another, and is a [linked cloud worker](commands.md#a-linked-cloud-worker-athena-cloud-link): its terminal is a tab here, and messages go both ways at once. |
+| `cloud_expiry_hours` | How long a linked cloud worker is kept awake after its launch, 48 by default; then its VM stops by itself and athena retires it. |
 | `cloud_link_secret` | Where the OAuth client secret is that athena's own Tailscale node joins with, if not `~/.config/athena/tailscale-hq.secret`. A file of mode 0600, outside any repository. |
 
 ## Limits on what a worker's commands may start

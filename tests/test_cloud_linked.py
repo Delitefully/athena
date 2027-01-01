@@ -3,23 +3,15 @@ and its retire differ from a cloud worker without the tailnet link. Claude and t
 import argparse
 import io
 import json
+import time
 from unittest import mock
 
+from harness import HUMAN, git
 from test_cloud import BRANCH, GOAL, NAME, URL, Cloud
-from test_cloud import FakeFeed as _FakeFeed
 
 from athena.cli import UserError
-
-
-class FakeFeed(_FakeFeed):
-    def __init__(self):
-        super().__init__()
-        self.stops = 0
-
-    def stop(self, wait=5):
-        self.stops += 1
-
-from athena.caps import cloud, cloudlink, retire, status
+from athena.caps import cloud, cloudlink, retire, spawn, status
+from athena.caps.cloudlink import agent
 from athena.kernel import caps, gitops, ledger, store
 
 HOSTED = "env_01AbCdEf"
@@ -61,39 +53,69 @@ class Environment(Linked):
 
 
 class Launch(Linked):
-    def test_the_session_is_only_the_keeper_and_the_task_waits_for_the_terminal(self):
-        out = self.launch(environment=HOSTED)
+    def test_the_prompt_is_the_task_under_one_line_and_says_nothing_of_the_link(self):
+        out = self.launch(environment=HOSTED, effort="xhigh")
         self.assertEqual((out["link"], ledger.get(NAME)["link"]), ("tailnet", "tailnet"))
-        first = self.first_message()
-        for words in ("athena-join", "athena-hold", "tag:athena-cloud", "athena relay"):
-            self.assertIn(words, first)
-        self.assertNotIn("Fix the thing", first, "the brief is the worker's, not the keeper's")
-        task = cloudlink.task_file(NAME).read_text()
-        for words in ("Fix the thing", GOAL, f"git push origin HEAD:{BRANCH}", "athena report --status", "athena msg"):
+        head, _, rest = self.first_message().partition("\n")
+        alone, _, task = rest.partition("\n")
+        self.assertEqual(alone, agent.ALONE, "what stops a model that does read it")
+        given = json.loads(head[len(agent.HEADER):])
+        self.assertEqual({key: given[key] for key in ("name", "branch", "model", "effort", "git_name", "git_email")},
+                         {"name": NAME, "branch": BRANCH, "model": "opus", "effort": "xhigh", "git_name": HUMAN["name"], "git_email": HUMAN["email"]})
+        self.assertAlmostEqual(given["until"], time.time() + 48 * 3600, delta=60)
+        for words in ("Fix the thing", GOAL, f"git push origin HEAD:{BRANCH}", "athena report --status", "athena msg", "Keep every work item"):
             self.assertIn(words, task)
-        self.assertNotIn("athena can't run here", task)
+        for words in ("tailnet", "tailscale", "athena-join", "athena-hold", "keeper", "SSH", "ssh", "credential", "keep this machine", "workdir.py setup"):
+            self.assertNotIn(words, task)
 
-    def test_the_keeper_rejoins_the_tailnet_before_it_passes_a_message_on(self):
-        """Seen live: woken by a message, a keeper told to "pass it on, then hold" never ran the join, and the runner stayed off
-        the tailnet. The join comes first on every wake, whatever woke it."""
-        text = cloudlink.keeper_text(NAME)
-        steps = text[text.index("Each time you are woken"):text.index("Never read, edit")]
-        self.assertIn("whatever woke you", steps)
-        self.assertLess(steps.index("Run `athena-join`"), steps.index("athena relay"))
-        self.assertLess(steps.index("athena relay"), steps.index("Run `athena-hold`"))
+    def test_a_wake_is_the_same_prompt_again(self):
+        self.launch(environment=HOSTED)
+        first, again = self.first_message(), cloudlink.wake_text(NAME)
+        self.assertEqual(json.loads(again.partition("\n")[0][len(agent.HEADER):]), {**json.loads(first.partition("\n")[0][len(agent.HEADER):]), "again": True})
+        self.assertEqual(again.partition("\n")[2], first.partition("\n")[2])
+        cloudlink.prompt_file(NAME).unlink()
+        self.assertEqual(cloudlink.wake_text(NAME), agent.WAKE)
+
+    def test_past_its_time_it_is_retired_and_hq_is_told_once(self):
+        self.launch(environment=HOSTED)
+        self.write_config(rex={"cloud_link_environment": HOSTED, "cloud_expiry_hours": 2})
+        told, now = [], time.time()
+        with mock.patch.object(cloudlink, "tell_hq", told.append), mock.patch.object(cloudlink, "tend"), \
+                mock.patch.object(cloudlink, "leave", return_value="left the tailnet"), mock.patch.object(cloud, "look"), \
+                mock.patch.object(cloudlink, "run_on", return_value=(255, "no runner")):
+            cloud.tick(caps.CTX, now + 3600)
+            self.assertEqual((ledger.get(NAME)["state"], told), ("live", []))
+            cloud.tick(caps.CTX, now + 2 * 3600 + 120)
+            cloud.tick(caps.CTX, now + 2 * 3600 + 240)
+        self.assertEqual(ledger.get(NAME)["state"], "retired")
+        self.assertEqual(len(told), 1)
+        self.assertIn("was up for 2 h and was retired", told[0])
+
+    def test_an_unlinked_worker_has_no_such_time(self):
+        self.launch(environment="env_01Other")
+        self.assertFalse(cloudlink.expired(ledger.get(NAME), time.time() + 1e9))
+
+    def test_a_cloud_worker_is_linked_unless_another_environment_is_named(self):
+        self.launch()
+        self.assertEqual((ledger.get(NAME)["link"], ledger.get(NAME)["environment"]), ("tailnet", HOSTED))
+
+    def test_what_the_runner_fetches_is_on_origin_and_no_branch(self):
+        self.launch(environment=HOSTED)
+        given = json.loads(self.first_message().partition("\n")[0][len(agent.HEADER):])
+        self.assertEqual(git(self.origin, "cat-file", "blob", given["runner"]), cloudlink.AGENT_SOURCE.read_text().rstrip())
+        self.assertEqual(git(self.origin, "cat-file", "-t", given["workdir"]), "blob")
+        self.assertEqual(git(self.origin, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines(), ["refs/heads/main", f"refs/heads/{BRANCH}"])
 
     def test_a_name_used_before_starts_with_a_clean_link(self):
         self.launch(environment=HOSTED)
         with cloudlink.link_for(NAME)._state() as state:
-            state.update(in_cursor=9, out_seq=4, task_sent=1.0, queue=[{"seq": 4, "text": "old", "ts": 1.0}])
+            state.update(in_cursor=9, out_seq=4, queue=[{"seq": 4, "text": "old", "ts": 1.0}])
         with mock.patch.object(cloudlink, "leave", return_value="left the tailnet"), \
                 mock.patch.object(cloudlink, "run_on", return_value=(255, "no runner")):
             retire.retire(caps.CTX, NAME)
-        self.assertFalse(cloudlink.task_file(NAME).exists())
         self.launch(environment=HOSTED)
         fresh = cloudlink.link_for(NAME).read()
-        self.assertEqual((fresh["in_cursor"], fresh["out_seq"], fresh["queue"], fresh.get("task_sent")), (0, 0, [], None))
-        self.assertTrue(cloudlink.task_file(NAME).exists())
+        self.assertEqual((fresh["in_cursor"], fresh["out_seq"], fresh["queue"]), (0, 0, []))
 
     def test_another_environment_makes_an_ordinary_cloud_worker(self):
         self.launch(environment="env_01Other")
@@ -102,9 +124,10 @@ class Launch(Linked):
 
 
 class Model(Linked):
-    def test_the_runners_claude_gets_the_workers_model_and_effort_and_the_keeper_none(self):
+    def test_the_runners_claude_gets_the_workers_model_and_effort_and_the_session_a_small_one(self):
         self.launch(environment=HOSTED, effort="max")
-        self.assertNotIn("arg --model", self.said())
+        self.assertIn("arg --model\narg haiku\narg --effort\narg low\n", self.said())
+        self.assertIn(f"arg --\narg {agent.WORD}\n", self.said(), "all it is ever asked")
         asked = []
         worker = {**ledger.get(NAME), "name": NAME}
         link = cloudlink.Link(NAME, worker, remote=lambda argv, input=None, timeout=None: asked.append(argv) or (0, json.dumps({"runner": "r"})))
@@ -151,7 +174,7 @@ class Messages(Linked):
             said = cloud.send(self.worker, "rebase on main, please")
         self.assertIn("queued", said)
         self.assertTrue(said.startswith("sent"))
-        self.assertIn("arg -p\narg athena send #1", self.said())
+        self.assertIn("arg --\narg athena send #1\n", self.said())
         self.assertIn("rebase on main, please", self.said())
         self.assertEqual(len(cloudlink.link_for(NAME).pending()), 1)
 
@@ -269,30 +292,31 @@ class Terminal(Linked):
             return 0, screen if "capture-pane" in command else ""
         return mock.patch.object(cloudlink, "run_on", run_on)
 
-    def test_keys_are_named_as_tmux_names_them(self):
-        self.assertEqual(cloudlink.tmux_keys(["esc", "shift+tab", "ctrl+u", "enter", "down", "x"]),
-                         ["Escape", "BTab", "C-u", "Enter", "Down", "x"])
+    def test_keys_are_what_a_terminal_sends_for_them(self):
+        self.assertEqual(cloudlink.key_bytes(["esc", "shift+tab", "ctrl+u", "enter", "down", "x"]), "\x1b\x1b[Z\x15\r\x1b[Bx")
+        with self.assertRaisesRegex(UserError, "no key named"):
+            cloudlink.key_bytes(["hyper+q"])
 
-    def test_screen_prints_the_runners_terminal(self):
+    def test_screen_prints_its_tab_here(self):
+        """The tab is a terminal of this Mac's Rex: what it shows is read there, the runner there or not."""
         from athena.caps import send
-        out = io.StringIO()
-        with self.runner(), mock.patch("sys.stdout", out):
+        out, seen = io.StringIO(), []
+        with mock.patch.object(caps.CTX.backend, "screen", lambda place: seen.append(place) or "THE SCREEN\n"), mock.patch("sys.stdout", out):
             self.assertEqual(send._screen(argparse.Namespace(name=NAME)), 0)
-        self.assertEqual(out.getvalue(), "THE SCREEN\n")
-        self.assertEqual(self.asked[0][0][:3], ["tmux", "-u", "capture-pane"])
+        self.assertEqual((out.getvalue(), seen[0].block), ("THE SCREEN\n", ledger.get(NAME)["cloud_pane"]["block"]))
 
     def test_keys_are_pressed_in_the_runners_terminal(self):
         from athena.caps import send
         with self.runner():
             self.assertEqual(send._keys(argparse.Namespace(name=NAME, keys=["esc", "shift+tab"])), 0)
-        self.assertEqual(self.asked[0][0], ["tmux", "-u", "send-keys", "-t", "athena", "Escape", "BTab"])
+        self.assertEqual(self.asked[0], (["python3", cloudlink.AGENT, "type"], "\x1b\x1b[Z"))
 
     def test_a_slash_command_is_typed_and_confirmed_as_for_a_local_worker(self):
         from athena.caps import send
         with self.runner(), mock.patch("sys.stdout", io.StringIO()), mock.patch("time.sleep"):
             self.assertEqual(send._nudge(argparse.Namespace(name=NAME, text=["/compact"])), 0)
         self.assertEqual(json.loads(self.asked[0][1])["text"], "/compact")
-        self.assertEqual(self.asked[-1][0], ["tmux", "-u", "send-keys", "-t", "athena", "Enter"], "one more Enter: the first picks the menu's suggestion")
+        self.assertEqual(self.asked[-1][1], "\r", "one more Enter: the first picks the menu's suggestion")
 
     def test_a_slash_command_with_the_link_down_is_queued_without_an_error(self):
         """Seen in review: the message was queued and sent the session's way, then the Enter that follows failed loudly."""
@@ -305,40 +329,44 @@ class Terminal(Linked):
 
     def test_a_cloud_worker_without_the_link_still_has_no_terminal(self):
         from athena.caps import send
-        self.launch(name="plain", branch="t/plain")
+        self.launch(name="plain", branch="t/plain", environment="env_01Other")
         with self.assertRaisesRegex(UserError, "has no terminal here"):
             send._screen(argparse.Namespace(name="plain"))
 
 
-class Fallback(Linked):
-    """With the stream stopped the window shows the session's events (the cloud pane's own live view), and says why."""
-    def setUp(self):
-        super().setUp()
+class Window(Linked):
+    def test_its_tab_is_beside_the_repos_local_workers(self):
         self.launch(environment=HOSTED)
+        self.launch(name="plain", branch="t/plain", environment="env_01Other")
+        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+        linked, plain, local = ledger.get(NAME)["cloud_pane"], ledger.get("plain")["cloud_pane"], ledger.get("l")
+        self.assertEqual(len({linked["space"], plain["space"], local["space"]}), 1)
+        self.assertEqual(cloud.pane_label(NAME), f"\u2601\ufe0f {NAME}")
 
-    def test_a_stopped_stream_shows_the_sessions_events_and_says_so(self):
-        feed = FakeFeed()
-        view = cloud.LinkedView(NAME, feed=feed)
-        text = view("stream stopped (ssh exit 255): reconnecting every 3s")
-        self.assertIn("stream stopped (ssh exit 255)", text)
-        self.assertIn("make check", text, "the session's events, as the cloud pane draws them")
-        self.assertNotIn("refreshed", text, "not the status card")
-        self.assertEqual(feed.started, 1)
+    def serve(self, *rounds):
+        """The tab's loop: each round is what `ensure` does, then the worker is retired."""
+        self.launch(environment=HOSTED)
+        left, shown = list(rounds), []
 
-    def test_the_events_are_not_read_while_the_terminal_is_live(self):
-        feed = FakeFeed()
-        view = cloud.LinkedView(NAME, feed=feed)
-        view("stream stopped")
-        view.pause()
-        self.assertEqual(feed.stops, 1)
-        view("stream stopped again")
-        self.assertEqual(feed.started, 2)
+        def ensure(name):
+            step = left.pop(0)
+            if not left:
+                ledger.append("retire", NAME, removed=False)
+            if isinstance(step, Exception):
+                raise step
+        terminal = mock.Mock(id=None, say=shown.append)
+        with mock.patch.object(cloud.tab, "Tab", return_value=terminal), mock.patch.object(cloud.tab, "raw"), mock.patch.object(cloudlink, "follow"), \
+                mock.patch.object(cloudlink, "ensure", ensure), mock.patch.object(cloudlink, "node_of", return_value={"name": "n", "ip": "100.64.0.9"}), \
+                mock.patch.object(cloudlink, "ssh_argv", lambda node, command: command), mock.patch.object(cloud.time, "sleep"):
+            self.assertEqual(cloud._serve_linked(NAME), 0)
+        return terminal, shown
 
-    def test_a_retired_worker_gets_its_card(self):
-        view = cloud.LinkedView(NAME, feed=FakeFeed())
-        with mock.patch.object(cloudlink, "leave", return_value="left"), mock.patch.object(cloudlink, "run_on", return_value=(255, "")):
-            retire.retire(caps.CTX, NAME)
-        self.assertIn(f"{NAME} is retired", view(None))
+    def test_it_says_once_why_there_is_no_terminal_yet_then_follows_it(self):
+        waiting = cloudlink.LinkError("its Claude is starting")
+        terminal, shown = self.serve(waiting, waiting, None)
+        self.assertEqual(len(shown), 1)
+        self.assertIn("its Claude is starting", shown[0])
+        terminal.follow.assert_called_once_with(["python3", cloudlink.AGENT, "pipe"])
 
 
 class RebuiltRunner(Linked):
@@ -351,8 +379,8 @@ class RebuiltRunner(Linked):
         self.told = []
         self.link.to_hq = self.told.append
         with self.link._state() as state:  # as it stood with the old VM: its agent and task there, its id known
-            state.update(runner="aaaaaaaaaaaa", task_sent=1.0, agent=[cloudlink._digest(), "100.64.0.7"], in_cursor=5, out_seq=3)
-        self.asked, self.files = [], set()
+            state.update(runner="aaaaaaaaaaaa", agent=[cloudlink._digest(), "100.64.0.7"], in_cursor=5, out_seq=3)
+        self.asked, self.files, self.terminal = [], set(), "running"
 
     def run_on(self, worker, command, input=None, timeout=None, node=None):
         """The new VM: it holds only what is copied to it, and its agent answers with an id of its own."""
@@ -361,16 +389,12 @@ class RebuiltRunner(Linked):
         if "cat > /var/lib/athena/agent.py" in line:
             self.files.add("agent")
             return 0, ""
-        if "cat > /var/lib/athena/task.txt" in line:
-            self.files.add("task")
-            return 0, ""
         if "agent.py" in line and "agent" not in self.files:
             return 2, "python3: can't open file '/var/lib/athena/agent.py': [Errno 2] No such file or directory"
         if line.endswith("agent.py status"):
             return 0, json.dumps({"runner": "bbbbbbbbbbbb", "terminal": False})
         if "agent.py ensure" in line:
-            self.asked.append("TASK THERE" if "task" in self.files else "TASK MISSING")
-            return 0, json.dumps({"terminal": "started", "ready": True, "pasted": 0, "runner": "bbbbbbbbbbbb"})
+            return 0, json.dumps({"terminal": self.terminal, "ready": True, "pasted": 0, "runner": "bbbbbbbbbbbb"})
         return 0, ""
 
     def ensure(self, ip="100.64.0.9"):
@@ -378,13 +402,11 @@ class RebuiltRunner(Linked):
         with mock.patch.object(cloudlink, "node_of", return_value=node), mock.patch.object(cloudlink, "run_on", self.run_on):
             return cloudlink.ensure(NAME, self.worker, self.link)
 
-    def test_the_task_is_copied_again_before_the_workers_claude_is_started_on_it(self):
-        out = self.ensure()
-        self.assertEqual(out["terminal"], "started")
-        self.assertIn("TASK THERE", self.asked)
-        self.assertNotIn("TASK MISSING", self.asked)
-        started = next(line for line in self.asked if "agent.py ensure" in line)
-        self.assertIn("--task-file /var/lib/athena/task.txt", started)
+    def test_the_terminal_is_never_started_from_here(self):
+        self.terminal = "none"
+        with self.assertRaisesRegex(cloudlink.LinkError, "its Claude is starting"):
+            self.ensure()
+        self.assertFalse([line for line in self.asked if "task" in line], self.asked)
 
     def test_hq_is_told_once_and_both_sides_start_over(self):
         self.ensure()
@@ -396,8 +418,8 @@ class RebuiltRunner(Linked):
     def test_a_rebuilt_vm_that_kept_its_address_is_still_seen(self):
         """The id is what says it, not the address: a new VM may get the old one's."""
         self.ensure(ip="100.64.0.7")
-        self.assertIn("TASK THERE", self.asked)
-        self.assertEqual(self.files, {"agent", "task"})
+        self.assertEqual(self.files, {"agent"})
+        self.assertTrue([line for line in self.told if "rebuilt" in line])
 
     def test_the_same_runner_again_copies_nothing(self):
         self.ensure()
@@ -411,7 +433,7 @@ class Handover(Linked):
         """Its conversation is in a terminal on its runner; the session a handover would bring over is the keeper's."""
         from athena.caps import handover
         self.launch(environment=HOSTED)
-        with self.assertRaisesRegex(UserError, "linked cloud worker.*keeper"):
+        with self.assertRaisesRegex(UserError, "linked cloud worker.*never given anything"):
             handover.handover(caps.CTX, NAME)
         self.assertEqual(ledger.get(NAME)["state"], "live")
         self.assertTrue(ledger.get(NAME)["cloud"])

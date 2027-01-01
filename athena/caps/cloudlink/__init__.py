@@ -1,27 +1,30 @@
 """The tailnet link to a cloud worker's runner: its live terminal in its Rex window, and messages both ways, at once.
 
 A Claude Code cloud session has no terminal: its Claude runs headless (docs/research/cloud-stream.md). So a linked cloud worker is
-a second, interactive Claude Code in tmux on the same VM, and the session's own Claude only keeps the VM awake. The VM joins the
+an interactive Claude Code in a terminal on the session's VM, and the session's own Claude is never given anything. What makes that so is
+the environment's (setup.sh), three hooks of Claude Code's: one joins the tailnet as the session starts, one takes the session's prompt
+before any model does, gives it to the Claude it starts in that terminal, and one keeps the session from going idle. No prompt mentions any of it,
+and none of it needs this Mac once the session is launched. The VM joins the
 owner's tailnet as an ephemeral, tagged node (`tag:athena-cloud`), and athena joins as `tag:athena-hq` with a Tailscale of its own
 in userspace mode: nothing listens on this Mac, and nothing here needs root. The access rules let athena reach a runner's SSH and
 nothing else, and let a runner reach nothing.
 
-- The worker's window runs `ssh -tt root@<runner> tmux attach`: Claude Code's own screen, typed into as on a laptop. When the
-  connection drops, the window says so, shows the status view it had before this, and attaches again when the runner is back;
-  tmux repaints the screen as it is, so nothing is shown twice.
+- The worker's window is an ordinary tab of the human's Rex, in its repo's session beside the local workers' (tab.py). The runner holds
+  the terminal and sends what its program prints, byte for byte, over SSH; Rex here draws it and keeps what scrolled off. When the
+  connection drops, the tab stays as it is and goes on from the byte it had.
 - `athena send` pastes into that terminal through the same connection (kept open by SSH's ControlMaster), numbered and
   acknowledged; what can't go now is queued, sent the old way meanwhile (`claude -p --cloud`), and never pasted twice.
 - The worker's `athena report` and `athena msg` on the runner land in a numbered outbox there; this side reads on from the last
   number it took, so a drop loses nothing and repeats nothing, and tells HQ as each arrives.
 
-The program on the runner is agent.py, one file, copied there over SSH at the first connection.
+The program on the runner is agent.py, one file. The prompt's hook fetches it from origin by the hash of its content, and athena
+copies it over SSH when it has a newer one.
 """
 import contextlib
 import fcntl
 import hashlib
 import json
 import os
-import pty
 import re
 import select
 import shlex
@@ -34,8 +37,11 @@ import time
 from pathlib import Path
 
 from athena.cli import UserError
+from athena.caps import _cloudwork
 from athena.caps._cloudlive import plain
+from athena.caps.cloudlink import agent
 from athena.kernel import bus, caps, config, gitops, inbox, ledger, store
+from athena.kernel.backend import Place
 
 SUMMARY = "a cloud worker's live terminal and instant messages, over the owner's tailnet (spawn --cloud --environment)"
 TAG_RUNNER, TAG_HQ = "tag:athena-cloud", "tag:athena-hq"
@@ -43,16 +49,14 @@ AGENT_SOURCE = Path(__file__).with_name("agent.py")
 AGENT_DIR = "/var/lib/athena"
 AGENT = f"{AGENT_DIR}/agent.py"
 RUNNER_SOCKET = "/run/athena/tailscaled.sock"
-TMUX_SESSION = "athena"
 RETRY = 3  # seconds between tries while the stream is down
 WAIT = 5  # how often the status view is redrawn while detached
 SENDER = "athena-cloud"
 SSH_TIMEOUT = 25
 WAKE_AFTER = 90  # seconds a runner may be off the tailnet before its session is woken: a join after a launch takes under a minute
+NEVER_AFTER = 600  # seconds after which one that never joined is taken not to: a first session after a new setup script builds for minutes
 WAKE_BACKOFF = (300, 600, 1200)  # how long until it is woken again if it stays away, each time; after the last, no more
 UP_RETRY = 300  # how often the watch's own look tries to bring athena's node up while it is down
-WAKE = ("athena wake: this machine was paused, or is off its owner's tailnet. Do your steps again now, in order: run "
-        "`athena-join`, then `athena-hold` again and again for as long as it prints `holding`.")
 _tried = {}
 
 
@@ -275,33 +279,55 @@ def run_on(worker, command, input=None, timeout=SSH_TIMEOUT, node=None):
     return done.returncode, (done.stdout or "") + ("" if done.returncode == 0 else (done.stderr or ""))
 
 
-# What the session's own Claude is asked to do
+# What the session is given
 
 
-def keeper_text(name) -> str:
-    """The session's first message for a linked worker. Its Claude is the keeper: it puts the VM on the tailnet and holds a
-    command open so the VM is not paused. The two scripts travel in the message, so nothing is installed in the environment
-    that runs by itself, and the session's Claude sees exactly what it is asked to run. No key is in them."""
-    here = Path(__file__).parent
-    return "\n\n".join([
-        f"You are the keeper of the machine that athena worker {name} runs on. The work itself is done by another Claude Code, in "
-        "a terminal on this machine that its owner reaches over their own private network (their Tailscale tailnet); you do none "
-        "of it.",
-        "Each time you are woken, whatever woke you, do exactly this in this order and nothing else:\n"
-        "1. If /usr/local/bin/athena-join or /usr/local/bin/athena-hold is missing, write the two files below exactly as given "
-        "and make them executable (chmod 755).\n"
-        "2. Run `athena-join`. It puts this machine on its owner's tailnet as an ephemeral node tagged tag:athena-cloud, which the "
-        "owner's own devices can reach over SSH and which can reach nothing. Run it every time, also when a message woke you: "
-        "this machine may have been paused, and a paused machine is off the tailnet. It is safe to run again, and it holds no "
-        "key: the environment's network secret signs its one token request after it leaves this machine.\n"
-        "3. If the message that woke you starts with `athena send #<n>`, it is for the worker's terminal: pass it on with "
-        "`athena relay <n>`, the text between its ----- lines on standard input.\n"
-        "4. Run `athena-hold` in the foreground with a 10 minute timeout, again and again, for as long as it prints `holding`. "
-        "When it prints `released`, end your turn.",
-        "Never read, edit, commit or push anything in the repository: that is the worker's.",
-        "FILE /usr/local/bin/athena-join\n" + (here / "join.sh").read_text().rstrip() + "\nEND FILE",
-        "FILE /usr/local/bin/athena-hold\n" + (here / "hold.sh").read_text().rstrip() + "\nEND FILE",
-    ])
+def first_prompt(repo, worker, task) -> str:
+    """The session's prompt for a linked worker: its task, under one line for the runner's hook (setup.sh). The hook takes that line
+    off and gives the rest, as it is, to the Claude it starts in the runner's terminal, which is the worker. No model reads the line,
+    and the session's own Claude is never given anything: what the machine does for the link is the environment's, not the prompt's."""
+    who = gitops.identity(repo)
+    head = {"name": worker["name"], "branch": worker["branch"], "model": worker.get("model"), "effort": worker.get("effort"),
+            "git_name": who["name"], "git_email": who["email"], "until": time.time() + expiry_hours() * 3600,
+            "runner": _cloudwork.helper_ref(repo, AGENT_SOURCE, _cloudwork.RUNNER_REFS), "workdir": _cloudwork.helper_ref(repo)}
+    return f"{agent.HEADER} {json.dumps(head)}\n{agent.ALONE}\n{task}"
+
+
+def prompt_file(name) -> Path:
+    """What its session was first given, kept to bring its runner back with."""
+    return store.path("run", f"cloud-prompt-{name}.txt")
+
+
+def wake_text(name) -> str:
+    """A runner that knows its worker takes this as a wake. One whose VM was rebuilt with no files starts the worker again, from its task
+    and its branch, and for no longer than it had."""
+    try:
+        head, _, task = prompt_file(name).read_text().partition("\n")
+        return f"{agent.HEADER} {json.dumps({**json.loads(head[len(agent.HEADER):]), 'again': True})}\n{task}"
+    except (OSError, ValueError):
+        return agent.WAKE
+
+
+KEEPER_MODEL = "haiku"
+
+
+def keep_awake(worker):
+    """The session's own model asked its one word, once: the runner's Stop hook has it say it again for as long as the worker is wanted."""
+    caps.get("cloud").send_session(worker, agent.WORD)
+
+
+def publish(repo):
+    _cloudwork.publish(repo, AGENT_SOURCE, _cloudwork.RUNNER_REFS)
+
+
+def expiry_hours() -> float:
+    """How long a linked worker stays up once launched, whatever it does, before it is retired."""
+    return float(config.rex("cloud_expiry_hours"))
+
+
+def expired(worker, now=None) -> bool:
+    spawned = worker.get("spawned")
+    return bool(linked(worker) and spawned and (time.time() if now is None else now) - float(spawned) > expiry_hours() * 3600)
 
 
 # The link's own record, and the two queues
@@ -363,14 +389,14 @@ class Link:
             self.restarted = True
             queue = sorted(state["queue"], key=lambda m: m["seq"])
             state.update(in_cursor=0, out_seq=len(queue), queue=[{**m, "seq": at} for at, m in enumerate(queue, 1)],
-                         task_sent=None, agent=None)
+                         agent=None)
         self.to_hq(f"cloud worker {self.name}'s runner was rebuilt (its VM was reclaimed, and what was only on it is gone): its link "
                    f"starts over, and its Claude starts again from its task and its branch")
         return False
 
     def missing(self, why, now=None):
         """The runner is not on the tailnet. For a moment that is a launch or a wake under way; past WAKE_AFTER its VM was
-        paused (its keeper stopped holding), so its session is woken, which a message does, and HQ is told. If it stays away it
+        paused, or has not joined, so its session is woken, which a message does, and HQ is told. If it stays away it
         is woken again after each wait in WAKE_BACKOFF, longer every time; after the last, waking stops, with one line to HQ
         that says so and why: a join that keeps failing, or a session that is gone, is a person's to look at, not a paid turn
         every few minutes for ever."""
@@ -381,7 +407,8 @@ class Link:
             wakes, last = int(state.get("wakes") or 0), state.get("woke") or 0
             most = len(WAKE_BACKOFF) + 1  # wakes in all: one at the threshold, one after each wait
             act = None
-            if state.get("gave_up") or now - since < WAKE_AFTER:
+            joined = bool(state.get("runner"))
+            if state.get("gave_up") or now - since < (WAKE_AFTER if joined else NEVER_AFTER):
                 pass
             elif wakes == 0 or (wakes < most and now - last >= WAKE_BACKOFF[wakes - 1]):
                 act = "wake"
@@ -389,7 +416,14 @@ class Link:
             elif wakes >= most and now - last >= WAKE_BACKOFF[-1]:
                 act = "stop"
                 state["gave_up"] = True
+            if act and not joined:
+                act = "never"
+                state["gave_up"] = True
         away = f"cloud worker {self.name}'s runner has been off the tailnet for {int(now - since)}s"
+        if act == "never":  # sending it its task again would only give it to whoever had it the first time
+            self.to_hq(f"cloud worker {self.name} never started: its machine has not joined the tailnet in {int(now - since)}s. Is athena's setup "
+                       f"script (athena/caps/cloudlink/setup.sh) in its cloud environment, as it is now? Look at its session, then retire it")
+            return
         if act == "stop":
             self.to_hq(f"{away}, and {wakes} wakes did not bring it back: athena stopped waking it ({plain(why)[:160]}). Look at "
                        f"its session; `athena send` still reaches it that way")
@@ -398,7 +432,8 @@ class Link:
         try:
             if not self.fallback:
                 raise LinkError("it has no session to wake it through")
-            self.fallback(WAKE)
+            self.fallback(wake_text(self.name))
+            self.fallback(agent.WORD)  # the last one may have been lost with the VM
             self.to_hq(f"{away}: woke its session so it joins again ({plain(why)[:120]})")
         except Exception as exc:
             self.to_hq(f"{away} and could not be woken ({exc}): look at its session")
@@ -429,8 +464,7 @@ class Link:
         path = "queued"
         if self.fallback:
             try:
-                self.fallback(f"athena send #{seq} for the worker's terminal. Pass it on now with `athena relay {seq}`, the text on "
-                              f"its standard input, exactly as it is between the lines.\n-----\n{text}\n-----")
+                self.fallback(agent.sent(seq, text))  # the runner's hook pastes it in, under the same number
                 path = "fallback"
             except Exception as exc:  # the queue still holds it: the link takes it when it is back
                 path = f"queued (the fallback failed: {exc})"
@@ -553,7 +587,7 @@ def link_for(name, worker=None) -> Link:
 def forget(name):
     """Everything this side keeps for a worker's link: its record and the task waiting for its terminal."""
     Link(name, {"name": name}).forget()
-    for target in (task_file(name), store.path("run", f"cloudlink-measure-{name}.json")):
+    for target in (prompt_file(name), store.path("run", f"cloudlink-measure-{name}.json")):
         target.unlink(missing_ok=True)
 
 
@@ -619,10 +653,6 @@ def _digest() -> str:
     return hashlib.sha256(AGENT_SOURCE.read_text().encode()).hexdigest()[:16]
 
 
-def task_file(name) -> Path:
-    return store.path("run", f"cloud-task-{name}.txt")
-
-
 def ensure(name, worker=None, link=None) -> dict:
     """The runner ready for its window: the agent there (copied when it changed), the worker's Claude running in its terminal (on
     its task the first time, resumed after a pause), and anything queued sent."""
@@ -659,33 +689,27 @@ def ensure(name, worker=None, link=None) -> dict:
     link.runner_is(answer.get("runner"))  # a new runner: this side's numbers and what it had copied start over
     with link._state() as held:
         held["agent"] = [digest, node["ip"]]
-    task = task_file(name)
-    if task.exists() and not link.read().get("task_sent"):
-        code, said = run_on(worker, ["sh", "-c", f"cat > {AGENT_DIR}/task.txt"], input=task.read_text(), node=node)
-        if code != 0:
-            raise LinkError(f"the task could not be copied to the runner: {said.strip()[-200:]}")
-        with link._state() as held:
-            held["task_sent"] = time.time()
     try:
         who = gitops.identity(worker["repo"]) if worker.get("repo") else {}
     except gitops.GitError as exc:
         raise LinkError(str(exc))
     argv = (["ensure", "--label", name] + (["--branch", worker["branch"]] if worker.get("branch") else []) +
             [part for key, value in who.items() for part in (f"--git-{key}", value)] +
-            [part for key in ("model", "effort") for part in (f"--{key}", worker.get(key) or config.get(key))] +
-            (["--task-file", f"{AGENT_DIR}/task.txt"] if task.exists() else []))
+            [part for key in ("model", "effort") for part in (f"--{key}", worker.get(key) or config.get(key))])
     code, said = link.remote(argv, timeout=60)
     answer = _last_json(said) if code == 0 else None
     if not answer:
         link._mark(False, said)
         raise LinkError(f"the worker's terminal did not start: {said.strip()[-200:]}")
+    if answer.get("terminal") == "none":  # the runner's own hook starts it, with its task: never from here
+        raise LinkError("its Claude is starting")
     link._mark(True)
     link.flush()
     return {**answer, "node": node["name"], "ip": node["ip"]}
 
 
 def leave(name, worker) -> str:
-    """At retire: the keeper let go, and the runner off the tailnet now, not when its ephemeral node times out."""
+    """At retire: the machine let go, and the runner off the tailnet now, not when its ephemeral node times out."""
     code, said = run_on(worker, ["sh", "-c", f"python3 {AGENT} release; (sleep 1; tailscale --socket={RUNNER_SOCKET} logout) "
                                  ">/dev/null 2>&1 &"], timeout=15)
     return "left the tailnet" if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself"
@@ -694,40 +718,40 @@ def leave(name, worker) -> str:
 # The worker's terminal, from here: what a local worker's pane gives athena
 
 
-KEYS = {"enter": "Enter", "return": "Enter", "esc": "Escape", "escape": "Escape", "tab": "Tab", "shift+tab": "BTab", "space": "Space",
-        "backspace": "BSpace", "delete": "DC", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "home": "Home",
-        "end": "End", "pageup": "PPage", "pagedown": "NPage"}
+KEYS = {"enter": "\r", "return": "\r", "esc": "\x1b", "escape": "\x1b", "tab": "\t", "shift+tab": "\x1b[Z", "space": " ", "backspace": "\x7f",
+        "delete": "\x1b[3~", "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "home": "\x1b[H", "end": "\x1b[F",
+        "pageup": "\x1b[5~", "pagedown": "\x1b[6~"}
 
 
-def tmux_keys(names) -> list:
-    """`athena keys`' names (enter, esc, shift+tab, ctrl+u ...) as tmux names them; a single character is itself."""
-    out = []
+def key_bytes(names) -> str:
+    """`athena keys`' names (enter, esc, shift+tab, ctrl+u ...) as a terminal sends them; a single character is itself."""
+    out = ""
     for name in names:
         low = str(name).lower()
         if low in KEYS:
-            out.append(KEYS[low])
-        elif low.startswith("ctrl+") and len(low) == 6:
-            out.append(f"C-{low[-1]}")
-        elif low.startswith(("alt+", "meta+")) and len(low.split("+", 1)[1]) == 1:
-            out.append(f"M-{low[-1]}")
+            out += KEYS[low]
+        elif re.fullmatch(r"ctrl\+[a-z]", low):
+            out += chr(ord(low[-1]) & 31)
+        elif len(str(name)) == 1:
+            out += str(name)
         else:
-            out.append(str(name))
+            raise LinkError(f"no key named {name!r}")
     return out
 
 
 def screen(worker) -> str:
-    """What the worker's terminal shows now, as `athena screen` prints a local worker's."""
-    code, said = run_on(worker, ["tmux", "-u", "capture-pane", "-p", "-t", TMUX_SESSION])
-    if code != 0:
-        raise LinkError(f"its terminal can't be read now: {said.strip()[-200:] or 'no answer from its runner'}")
-    return said
+    """What the worker's terminal shows now, as `athena screen` prints a local worker's: its tab here is a terminal like any."""
+    pane = worker.get("cloud_pane") or {}
+    if not pane.get("space"):
+        raise LinkError("it has no tab here to read: `athena doctor --fix` makes it")
+    return caps.CTX.backend.screen(Place(**{key: pane.get(key) for key in ("space", "window", "block")}))
 
 
 def press(worker, names):
-    """Keys pressed in the worker's terminal, as `athena keys` presses them in a local worker's."""
-    code, said = run_on(worker, ["tmux", "-u", "send-keys", "-t", TMUX_SESSION, *tmux_keys(names)])
+    """Keys into the worker's terminal."""
+    code, said = run_on(worker, ["python3", AGENT, "type"], input=key_bytes(names))
     if code != 0:
-        raise LinkError(f"no key reached its terminal: {said.strip()[-200:] or 'no answer from its runner'}")
+        raise LinkError(f"the keys did not get there: {said.strip()[-200:] or 'no answer from its runner'}")
 
 
 def follow(name, stop=None):
@@ -783,90 +807,41 @@ def words_for(name, worker=None) -> str:
     return link_for(name, worker).words()
 
 
-# The worker's window
-
-
-def serve_pane(name, attach, ensure, key_within, out, view, live, opener) -> int:
-    """The window: the worker's live terminal; when it stops, why, with the status view under it, and the terminal again as soon
-    as the runner answers. Detaching (ctrl-b d) is the way to the status view on purpose: any key goes back in."""
-    def show(said):
-        out.write("\x1b[H\x1b[2J" + view(said) + "\n")
-        out.flush()
-
-    said, detached = None, False
-    while True:
-        if not live():
-            show(said)
-            return 0
-        if not detached:
-            try:
-                ensure()
-                code = attach()
-            except LinkError as exc:
-                code, said = None, f"waiting: {exc}. Trying again every {RETRY}s."
-            if code == 0:
-                detached, said = True, "detached from the live terminal: any key goes back in, Enter opens the browser, q quits"
-            elif code is not None:
-                said = f"stream stopped (ssh exit {code}): reconnecting every {RETRY}s. Until then this is the last known status."
-        show(said)
-        key = key_within(WAIT if detached else RETRY)
-        if key is None:
-            continue
-        if key in ("q", "Q"):
-            out.write("\x1b[H\x1b[2J")
-            out.flush()
-            return 0
-        if key in ("\r", "\n"):
-            said = opener()
-            detached = True  # the browser was asked for: stay on this view until a key says otherwise
-            continue
-        detached = False
-
-
 # Measuring
 
 
 def measure_keys(worker, count=50, settle=3.0) -> dict:
-    """Key to screen, from this Mac: a key typed into `ssh -tt … tmux attach` on a pseudo-terminal here, until the runner's
-    Claude has painted it back. Each sample types one character the screen does not hold yet and waits for its bytes to arrive."""
-    node = node_of(worker)
-    master, slave = pty.openpty()
-    proc = subprocess.Popen(ssh_argv(node, ["tmux", "-u", "attach", "-t", TMUX_SESSION], tty=True), stdin=slave, stdout=slave, stderr=slave,
-                            start_new_session=True)
-    os.close(slave)
+    """Key to screen, from this Mac: a key typed into the worker's terminal the way its tab types it, until the runner's Claude has
+    painted it back. Each types one character and waits for its bytes to arrive."""
+    far = subprocess.Popen(ssh_argv(node_of(worker), ["python3", AGENT, "pipe"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, bufsize=0)
 
-    def drain(seconds):
+    def until(mark, seconds):
         end, seen = time.monotonic() + seconds, b""
-        while True:
+        while mark not in seen or not mark:
             left = end - time.monotonic()
-            if left <= 0:
-                return seen
-            ready, _, _ = select.select([master], [], [], left)
-            if ready:
-                try:
-                    seen += os.read(master, 65536)
-                except OSError:
-                    return seen
+            if left <= 0 or not select.select([far.stdout], [], [], left)[0]:
+                return False
+            data = os.read(far.stdout.fileno(), 65536)
+            if not data:
+                return False
+            seen += data
+        return True
     samples = []
     try:
-        drain(settle)
+        far.stdin.write(b'{"after": 0}\n')
+        until(b"", settle)
         for n in range(count):
-            mark = "abcdefghijklmnopqrstuvwxyz"[n % 26].encode()
-            start = time.monotonic()
-            os.write(master, mark)
-            seen, deadline = b"", start + 3
-            while mark not in seen and time.monotonic() < deadline:
-                ready, _, _ = select.select([master], [], [], deadline - time.monotonic())
-                if ready:
-                    seen += os.read(master, 65536)
-            if mark in seen:
+            mark, start = "abcdefghijklmnopqrstuvwxyz"[n % 26].encode(), time.monotonic()
+            far.stdin.write(agent._frame(b"i", mark))
+            if until(mark, 3):
                 samples.append((time.monotonic() - start) * 1000)
-            drain(0.15)
-        os.write(master, b"\x15")  # ctrl-u: the typed marks are cleared from the worker's input box
-        drain(0.5)
+            until(b"", 0.15)
+        far.stdin.write(agent._frame(b"i", b"\x15"))  # ctrl+u: the typed marks are cleared from the worker's input box
+        until(b"", 0.5)
     finally:
-        proc.terminate()
-        os.close(master)
+        far.terminate()
+        far.wait()
     return _stats(samples, count)
 
 

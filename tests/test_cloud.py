@@ -430,7 +430,7 @@ class Messages(Cloud):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(out.stdout.strip(), "sent")
         args = [line[4:] for line in self.said().splitlines() if line.startswith("arg ")]
-        self.assertEqual(args, ["-p", "rebase on main, please", "--cloud", "session_01AbCdEf", "--output-format", "json"])
+        self.assertEqual(args, ["-p", "--cloud", "session_01AbCdEf", "--output-format", "json", "--", "rebase on main, please"])
 
     def test_nudge_sends_words_and_refuses_a_slash_command(self):
         self.assertEqual(self.cli("nudge", NAME, "carry", "on").returncode, 0)
@@ -473,7 +473,7 @@ class Retire(Cloud):
 
 
 class Panes(Cloud):
-    """Its Rex window: `☁ <name>` in its repo's session, running `athena cloud-pane <name>`."""
+    """Its Rex window: `☁️ <name>` in its repo's session, running `athena cloud-pane <name>`."""
 
     def fake(self) -> dict:
         return json.loads((self.tmp / "fake.json").read_text())
@@ -487,7 +487,7 @@ class Panes(Cloud):
     def test_spawn_makes_its_window_with_a_cloud_mark_in_its_repos_session(self):
         out = self.launch()
         [(space, window, label, argv)] = self.pane_windows()
-        self.assertEqual(label, f"\u2601 {NAME}")
+        self.assertEqual(label, f"\u2601\ufe0f {NAME}")
         self.assertEqual(argv[:2], ["/bin/sh", "-c"], "a shell in front, so the tab shows no Python icon")
         self.assertTrue(argv[2].endswith(f"cloud-pane {NAME}; exit $?"), argv[2])
         self.assertIn(f"ATHENA_STATE_DIR={store.state_dir()}", shlex.split(argv[2]))
@@ -506,7 +506,7 @@ class Panes(Cloud):
         said = io.StringIO()
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
             spawn._say_cloud(argparse.Namespace(name=NAME, json=False), self.launch())
-        self.assertIn(f'its Rex window: "\u2601 {NAME}" in {self.repo_path.name}\'s session', said.getvalue())
+        self.assertIn(f'its Rex window: "\u2601\ufe0f {NAME}" in {self.repo_path.name}\'s session', said.getvalue())
 
     def test_a_window_that_cant_be_made_leaves_the_session_launched(self):
         (self.tmp / "fake.json").write_text(json.dumps({"up": False, "n": 0, "spaces": {}, "typed": [], "pressed": []}))
@@ -519,7 +519,7 @@ class Panes(Cloud):
         self.launch()
         out = self.cli("cloud-pane", NAME, "--once")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        for words in (f"\u2601 {NAME}  cloud session", f"branch   {BRANCH}", "state    working", "report   none yet",
+        for words in (f"\u2601\ufe0f {NAME}  cloud session", f"branch   {BRANCH}", "state    working", "report   none yet",
                       f"session  {URL}", "Enter open in browser", "w live view", "q quit", "every 5s"):
             self.assertIn(words, out.stdout)
 
@@ -553,7 +553,7 @@ class Panes(Cloud):
         shown, feed = io.StringIO(), FakeFeed()
         cloud.serve_pane(NAME, every=0, out=shown, key_within=lambda timeout: None, feed=feed, rounds=2)
         text = frames(shown)[0]
-        for words in (f"\u2601 {NAME}", "working", BRANCH, "report  none yet", "c status card", "make check"):
+        for words in (f"\u2601\ufe0f {NAME}", "working", BRANCH, "report  none yet", "c status card", "make check"):
             self.assertIn(words, text)
         self.assertEqual((feed.started, feed.stopped), (1, 1), "its reader never outlives the pane")
 
@@ -640,7 +640,7 @@ class Panes(Cloud):
         self.assertIn("its Rex window is gone", check.detail)
         check.repair()
         [(space, window, label, _)] = self.pane_windows()
-        self.assertEqual((label, ledger.get(NAME)["cloud_pane"]["window"]), (f"\u2601 {NAME}", window))
+        self.assertEqual((label, ledger.get(NAME)["cloud_pane"]["window"]), (f"\u2601\ufe0f {NAME}", window))
         self.assertNotEqual(window, old["window"])
         self.assertEqual([c.name for c in cloud.checks(caps.CTX)], ["cloud-panes"])
 
