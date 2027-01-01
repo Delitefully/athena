@@ -151,9 +151,9 @@ athena spawn --cloud --repo <path> --branch <branch> --name <name> --brief <file
   session holding only cloud windows as a worker's, never an orphan to close.
 - **Retire.** `athena retire <w>` tells a session that is still working to stop and push nothing more, records the worker
   retired, closes its Rex window (and the repo's session, if that was its last window), and never touches its branches. Last, it
-  archives the session, as [`athena cloud archive`](#athena-cloud-archive-session-idworker) does. One that could not be told to
-  stop is not archived. Where the session is not archived, the worker is retired all the same, and the command says why and prints
-  the session's link, to archive it there by its menu.
+  archives the session, as [`athena cloud archive`](#athena-cloud-archive-session-idworker) does. One that was not told to stop, as it
+  had reported or could not be reached, is archived only when it is not working. Where the session is not archived, the worker is
+  retired all the same, and the command says why and prints the session's link, to archive it there by its menu.
 - **On this Mac instead.** [`athena handover <w>`](#athena-handover-worker) continues it as a local worker.
 
 ## `athena handover <worker>`

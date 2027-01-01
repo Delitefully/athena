@@ -22,19 +22,27 @@ URL = f"https://claude.ai/code/{SESSION}"
 API = "https://api.anthropic.com/v1/code/sessions/cse_01AbCdEf"
 ARCHIVE = ("POST", f"{API}/archive")
 READ = ("GET", API)
+OTHER = API.replace("/cse_", "/session_")  # the same session, by the id its link has
+# What the service really answers a read with, as seen on 31 December 2026: the fields are inside `response_shape`
+DONE = {"status": "active", "worker_status": "idle", "status_bucket": "completed", "connection_status": "disconnected"}
+WORKING = {"status": "active", "worker_status": "running", "status_bucket": "working", "connection_status": "connected"}
 
 
 class Service:
-    """Claude Code's service: what it was asked, and the answer to each archive in turn (the last one again after that)."""
-    def __init__(self, *statuses, state=None, reads=200):
-        self.statuses, self.reads, self.asked, self.sent = list(statuses) or [200], reads, [], []
-        self.state = {"status": "active", "worker_status": "idle"} if state is None else state
+    """Claude Code's service: what it was asked, and the answer to each archive in turn (the last one again after that). `state` is what
+    a read says, a list for each in turn; `within` the key it is under; `knows` the only form of id it has."""
+    def __init__(self, *statuses, state=DONE, reads=200, within="response_shape", knows=""):
+        self.statuses, self.reads, self.within, self.knows = list(statuses) or [200], reads, within, knows
+        self.states, self.asked, self.sent = list(state) if isinstance(state, list) else [state], [], []
 
     def send(self, method, url, headers=None, body=None, timeout=30):
         self.asked.append((method, url))
         self.sent.append((headers, body))
+        if f"/{self.knows}" not in url:
+            return 404, {}, "{}"
         if method == "GET":
-            return self.reads, {}, json.dumps({"session": {"id": "cse_01AbCdEf", **self.state}, "echo": headers["Authorization"]})
+            state = {"id": "cse_01AbCdEf", **(self.states.pop(0) if len(self.states) > 1 else self.states[0])}
+            return self.reads, {}, json.dumps({**({self.within: state} if self.within else state), "echo": headers["Authorization"]})
         status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
         if isinstance(status, Exception):
             raise status
@@ -84,8 +92,8 @@ class Retire(Worker):
         self.worker()
         service = self.serve()
         code, said = self.run_cli("retire", "c")
-        self.assertEqual((code, service.asked), (0, [ARCHIVE]))
-        headers, body = service.sent[0]
+        self.assertEqual((code, service.asked), (0, [READ, ARCHIVE]), "it was sent no stop, so whether it is at work is read first")
+        headers, body = service.sent[1]
         self.assertEqual(body, "{}")
         self.assertEqual({k: headers[k] for k in ("Authorization", "anthropic-version", "anthropic-beta", "x-organization-uuid", "X-Trusted-Device-Token")},
                          {"Authorization": f"Bearer {TOKEN}", "anthropic-version": "2023-06-01", "anthropic-beta": "ccr-byoc-2025-07-29",
@@ -109,13 +117,53 @@ class Retire(Worker):
             retire.retire(caps.CTX, "c")
         self.assertEqual((seen, service.asked), ([([cloud.STOP], "retired")], [ARCHIVE]))
 
-    def test_one_that_could_not_be_told_to_stop_is_never_archived(self):
-        self.worker(state="working")
-        service = self.serve()
-        with mock.patch.object(cloud, "send", side_effect=cloud.CloudError("no answer")):
-            out = retire.retire(caps.CTX, "c")
-        self.assertEqual((service.asked, out["archived"], ledger.get("c")["state"]), ([], False, "retired"))
-        self.assertIn(f"may still be working), so it is still there: archive it at {URL}", out["archive"])
+    def test_one_that_could_not_be_told_to_stop_is_archived_only_when_it_is_not_at_work(self):
+        for name, state, archived, asked in (("c", WORKING, False, [READ]), ("d", DONE, True, [READ, ARCHIVE])):
+            with self.subTest(**state):
+                self.worker(name, state="working")
+                service = self.serve(state=state)
+                with mock.patch.object(cloud, "send", side_effect=cloud.CloudError("no answer")):
+                    out = retire.retire(caps.CTX, name)
+                self.assertEqual((service.asked, out["archived"], ledger.get(name)["state"]), (asked, archived, "retired"))
+                self.assertEqual(out["stop_failed"], "no answer")
+                if not archived:
+                    self.assertIn(f"(it is still working), so it is still there: archive it at {URL}", out["archive"])
+
+    def test_one_that_reported_and_went_back_to_work_is_not_archived(self):
+        self.worker()
+        service = self.serve(state=WORKING)
+        out = retire.retire(caps.CTX, "c")
+        self.assertEqual((service.asked, out["archived"], ledger.get("c")["state"]), ([READ], False, "retired"))
+        self.assertIn("it is still working", out["archive"])
+
+    def linked(self, left):
+        """A linked worker's link, as far as a retire goes: its machine lets go, or can't be reached."""
+        link = SimpleNamespace(linked=lambda worker: True, leave=lambda name, worker: left, forget=lambda name: None, LEFT="left the tailnet")
+        patch = mock.patch.object(cloud, "_link", lambda: link)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_linked_ones_session_is_given_time_to_stop_waiting(self):
+        """Its Stop hook holds its turn open to keep the machine awake, so it reads as working until the hook sees it was let go."""
+        self.worker()
+        self.linked("left the tailnet")
+        service = self.serve(state=[WORKING, WORKING, DONE])
+        self.assertTrue(retire.retire(caps.CTX, "c")["archived"])
+        self.assertEqual(service.asked, [READ, READ, READ, ARCHIVE])
+
+    def test_a_linked_one_that_goes_on_working_is_not_archived_and_the_wait_ends(self):
+        self.worker()
+        self.linked("left the tailnet")
+        service = self.serve(state=WORKING)
+        self.assertFalse(retire.retire(caps.CTX, "c")["archived"])
+        self.assertEqual(service.asked, [READ] * (1 + len(cloud.LET_GO)))
+
+    def test_a_linked_one_that_was_not_reached_is_not_waited_for(self):
+        self.worker()
+        self.linked("not reached (timed out); its ephemeral node drops off by itself")
+        service = self.serve(state=WORKING)
+        self.assertFalse(retire.retire(caps.CTX, "c")["archived"])
+        self.assertEqual(service.asked, [READ])
 
     def test_an_archive_that_fails_prints_the_link_and_the_retire_stands(self):
         for at, status in enumerate((401, 403, 404, 500, web.WebError("no answer from api.anthropic.com: timed out"),
@@ -125,7 +173,7 @@ class Retire(Worker):
                 self.worker(name)
                 service = self.serve(status)
                 code, said = self.run_cli("retire", name)
-                self.assertEqual((code, service.asked), (0, [ARCHIVE]))
+                self.assertEqual((code, service.asked), (0, [READ, ARCHIVE] + [("POST", f"{OTHER}/archive")] * (status == 404)))
                 self.assertIn(f"archive it at {URL} (its menu, Archive), or later with: athena cloud archive {name}", said)
                 record = ledger.get(name)
                 self.assertEqual((record["state"], record["cloud_left_running"], record.get("cloud_archived")), ("retired", URL, None))
@@ -141,11 +189,11 @@ class Retire(Worker):
         self.worker()
         service = self.serve(409, 200)
         self.assertTrue(retire.retire(caps.CTX, "c")["archived"])
-        self.assertEqual(service.asked, [ARCHIVE] * 2)
+        self.assertEqual(service.asked, [READ] + [ARCHIVE] * 2)
         self.worker("d")
         service = self.serve(409)
         self.assertFalse(retire.retire(caps.CTX, "d")["archived"])
-        self.assertEqual(service.asked, [ARCHIVE] * 3)
+        self.assertEqual(service.asked, [READ] + [ARCHIVE] * 3)
 
     def test_a_session_that_was_never_on_record_asks_nothing(self):
         self.worker(session_url=None, cloud_session=None)
@@ -194,9 +242,12 @@ class Command(Worker):
         self.assertEqual(service.asked, [])
 
     def test_a_session_at_work_or_that_cant_be_read_is_refused(self):
-        for more, why in (({"state": {"status": "active", "worker_status": "running"}}, "still working"),
-                          ({"state": {"status": "active", "worker_status": "requires_action"}}, "still working"),
-                          ({"state": {}}, "can't be read"), ({"reads": 404}, "can't be read")):
+        for more, why in (({"state": WORKING}, "still working"),
+                          ({"state": {**DONE, "worker_status": "requires_action"}}, "still working"),
+                          ({"state": {**DONE, "status_bucket": "working"}}, "still working"),
+                          ({"state": {**WORKING, "status_bucket": None}, "within": "session"}, "still working"),
+                          ({"state": WORKING, "within": None}, "still working"),
+                          ({"state": {}}, "can't be read"), ({"reads": 500}, "can't be read")):
             with self.subTest(**more):
                 service = self.serve(**more)
                 code, said = self.run_cli("cloud", "archive", SESSION)
@@ -205,6 +256,23 @@ class Command(Worker):
                 self.assertIn(f"archive it at {URL}", said)
                 self.assertEqual(service.asked, [READ])
                 self.assertNoSecret(said)
+
+    def test_the_fields_are_read_wherever_the_answer_has_them(self):
+        for within in ("response_shape", "session", None):
+            with self.subTest(within=within):
+                service = self.serve(within=within)
+                self.assertEqual(self.run_cli("cloud", "archive", SESSION), (0, f"archived: {URL}\n"))
+                self.assertEqual(service.asked, [READ, ARCHIVE])
+
+    def test_a_404_is_asked_once_more_by_the_id_of_the_link(self):
+        service = self.serve(knows="session_")
+        self.assertEqual(self.run_cli("cloud", "archive", SESSION), (0, f"archived: {URL}\n"))
+        self.assertEqual(service.asked, [READ, ("GET", OTHER), ARCHIVE, ("POST", f"{OTHER}/archive")])
+        service = self.serve(knows="neither")
+        code, said = self.run_cli("cloud", "archive", SESSION)
+        self.assertNotEqual(code, 0)
+        self.assertIn("can't be read (Claude Code's service answered 404)", said)
+        self.assertEqual(service.asked, [READ, ("GET", OTHER)])
 
     def test_one_that_is_archived_already_is_left(self):
         service = self.serve(state={"status": "archived"})

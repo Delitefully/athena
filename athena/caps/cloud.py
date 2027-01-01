@@ -496,6 +496,7 @@ SESSIONS = "https://api.anthropic.com/v1/code/sessions"
 ARCHIVE_TRIES = (0.25, 0.75)  # seconds before each new try after a 409, as the CLI waits
 ARCHIVE_TIMEOUT = 10
 AT_WORK = ("running", "requires_action")  # the states of a session in the middle of a turn
+LET_GO = (3,) * 5  # seconds between looks at a linked session whose machine was just let go: its Stop hook sees that within five
 
 
 def _sessions_call(who, method, session, path="", body=None) -> tuple:
@@ -503,12 +504,15 @@ def _sessions_call(who, method, session, path="", body=None) -> tuple:
 
     Undocumented: read from the CLI's code (2.1.337, the last that could be read; 2.1.358 has the same words), and no page describes
     them, so they can change or stop at any time. The `anthropic-beta` is the one claude.ai's own page archives with, and the CLI did in
-    2.1.112. The CLI names a session cse_… here where its link says session_…. The sign-in is Claude Code's own, read for this one
-    call, sent to api.anthropic.com only, and never stored or printed."""
+    2.1.112. The CLI names a session cse_… here where its link says session_…, which is asked by once when the first is not found. The
+    sign-in is Claude Code's own, read for this one call, sent to api.anthropic.com only, and never stored or printed."""
     from athena.caps.cloudlink import environment, web
-    session = re.sub(r"^session_", "cse_", session)
     device = {"X-Trusted-Device-Token": who["device"]} if who.get("device") else {}
-    status, _, text = web.send(method, f"{SESSIONS}/{session}{path}", {**environment.headers(who), **device}, body, timeout=ARCHIVE_TIMEOUT)
+    for kind in ("cse", "session"):
+        status, _, text = web.send(method, f"{SESSIONS}/{kind}_{session.split('_', 1)[1]}{path}", {**environment.headers(who), **device}, body,
+                                   timeout=ARCHIVE_TIMEOUT)
+        if status != 404:
+            break
     try:
         found = json.loads(text)
     except ValueError:
@@ -516,23 +520,36 @@ def _sessions_call(who, method, session, path="", body=None) -> tuple:
     return status, found if isinstance(found, dict) else None
 
 
-def archive_session(session, check=False):
+def _session_state(who, session) -> dict:
+    """What the service says of a session now. Its fields were seen inside `response_shape`; `session` and the top level are read too."""
+    status, found = _sessions_call(who, "GET", session)
+    found = found or {}
+    for key in ("response_shape", "session"):
+        found = found[key] if isinstance(found.get(key), dict) else found
+    if status != 200 or not (found.get("status") or found.get("worker_status")):
+        raise CloudError(f"whether it is still working can't be read (Claude Code's service answered {status})")
+    return found
+
+
+def archive_session(session, check=False, waits=()):
     """Archive a cloud session, as Claude Code's CLI does: only a 200 says it is done, and a 409 is tried again twice. With `check`, a
-    session that is at work, or can't be said not to be, is refused first. Raises CloudError with words that never hold the sign-in."""
+    session that is at work, or can't be said not to be, is refused first, at work only after another look past each of `waits`.
+    Raises CloudError with words that never hold the sign-in."""
     if not re.fullmatch(r"(?:session|cse)_[A-Za-z0-9_-]+", str(session or "")):
         raise CloudError("no cloud session id is on record")
     from athena.caps.cloudlink import environment
     try:
         who = environment.sign_in()
         if check:
-            status, found = _sessions_call(who, "GET", session)
-            found = (found or {}).get("session") if isinstance((found or {}).get("session"), dict) else found or {}
-            if status != 200 or not (found.get("status") or found.get("worker_status")):
-                raise CloudError(f"whether it is still working can't be read (Claude Code's service answered {status})")
-            if found.get("status") == "archived":
-                return
-            if found.get("worker_status") in AT_WORK:
-                raise CloudError("it is still working")
+            for wait in (*waits, None):
+                found = _session_state(who, session)
+                if found.get("status") == "archived":
+                    return
+                if found.get("worker_status") not in AT_WORK and found.get("status_bucket") != "working":
+                    break
+                if wait is None:
+                    raise CloudError("it is still working")
+                time.sleep(wait)
         for wait in (*ARCHIVE_TRIES, None):
             status, _ = _sessions_call(who, "POST", session, "/archive", "{}")
             if status == 200:
@@ -548,13 +565,14 @@ def archive_session(session, check=False):
         raise CloudError(type(exc).__name__)
 
 
-def archive(name, worker, told=True, not_yet=None) -> dict:
-    """{"archived", "archive": what to tell the human} for a session athena is done with. `not_yet`: why it must be left as it is.
-    Never raises: the retire or the handover before it stands."""
+def archive(name, worker, told=True, not_yet=None, waits=()) -> dict:
+    """{"archived", "archive": what to tell the human} for a session athena is done with. One that was not `told` to stop is archived
+    only when it is not at work (`waits` as in archive_session). `not_yet`: why it must be left as it is. Never raises: the retire or the
+    handover before it stands."""
     try:
         if not_yet:
             raise CloudError(not_yet)
-        archive_session(worker.get("cloud_session"))
+        archive_session(worker.get("cloud_session"), check=not told, waits=waits)
     except CloudError as exc:
         return {"archived": False, "archive": f"{left_running(worker, told, exc)}, or later with: athena cloud archive {name}"}
     _note_archived(name)
@@ -578,7 +596,7 @@ def retire(name, worker, backend=None) -> dict:
     """Its session told to stop, so it pushes nothing more; recorded retired, its Rex window closed, then its session archived. Its
     branches are never touched."""
     ledger.append("update", name, retiring=time.time())
-    told, stopped = False, None
+    told, stopped, waits = False, None, ()
     if store.read_dict(store.path("workers", f"{name}.json")).get("state") == "working":  # one that reported has stopped by itself
         try:
             send(worker, STOP)
@@ -598,6 +616,7 @@ def retire(name, worker, backend=None) -> dict:
     if _link() and _link().linked(worker):
         try:
             out["link"] = _link().leave(name, {**worker, "name": name})
+            waits = LET_GO if out["link"] == _link().LEFT else ()  # kept awake, it reads as working until its Stop hook sees it was let go
         except Exception as exc:  # retired all the same: an ephemeral node drops off the tailnet by itself
             out["link"] = f"not told to leave ({exc})"
         _link().forget(name)
@@ -606,7 +625,7 @@ def retire(name, worker, backend=None) -> dict:
             close_pane(backend, name)
         except BackendError as exc:  # retired all the same: its pane sees that and stops
             out["pane_left_open"] = str(exc)
-    out.update(archive(name, worker, told, "it could not be told to stop, so it may still be working" if stopped else None))  # last: its machine may go with it
+    out.update(archive(name, worker, told, waits=waits))  # last: its machine may go with it
     return out
 
 

@@ -779,11 +779,14 @@ def ensure(name, worker=None, link=None) -> dict:
     return {**answer, "node": node["name"], "ip": node["ip"]}
 
 
+LEFT = "left the tailnet"
+
+
 def leave(name, worker) -> str:
     """At retire: the machine let go, and the runner off the tailnet now, not when its ephemeral node times out."""
     code, said = run_on(worker, ["sh", "-c", f"python3 {AGENT} release; (sleep 1; tailscale --socket={RUNNER_SOCKET} logout) "
                                  ">/dev/null 2>&1 &"], timeout=15)
-    return "left the tailnet" if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself"
+    return LEFT if code == 0 else f"not reached ({said.strip()[-120:]}); its ephemeral node drops off by itself"
 
 
 # The worker's terminal, from here: what a local worker's pane gives athena
