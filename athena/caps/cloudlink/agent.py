@@ -36,6 +36,7 @@ import uuid
 
 HOME = os.environ.get("ATHENA_AGENT_DIR", "/var/lib/athena")
 TAIL = 65536  # bytes of what was printed that are looked at for where Claude is
+HOLD_START = 30  # seconds a holder may take to answer for the first time
 SHOWN = 4 << 20  # bytes of it a window that opens anew is given
 READER_QUIET = 150  # seconds without a read of the outbox after which the link counts as down: the watch alone reads once a minute
 READY = ("auto mode on", "? for shortcuts", "bypass permissions on", "accept edits on", "plan mode on", "manual mode on")
@@ -80,8 +81,22 @@ def _frame(kind, data=b"") -> bytes:
 class Terminal:
     """One program on a terminal of its own, and every byte it printed. Nothing is drawn or understood here: whoever watches says how many
     bytes it has and is given the rest as they come, so a window that was away is exactly where it would have been. Frames come back: `i`
-    what was typed, `r` the window's size, `o` what is shown though no program printed it, `q` the end of it, and `n` nothing, to ask whether it is there."""
+    what was typed, `r` the window's size, `o` what is shown though no program printed it, `q` the end of it, and `n` nothing, to
+    ask whether it answers.
+
+    There is one at a time. A lock that lives as long as the process says so, taken before anything of an earlier one's is touched and
+    before its program runs: a second one, started for whatever reason, ends there, and never puts two Claudes in one checkout."""
     def __init__(self, argv, path, log):
+        self.lock = open(f"{log}.lock", "w")  # noqa: SIM115 - held until the process ends; not inherited by what it runs
+        for left in range(40, -1, -1):  # two seconds: whoever only looks (`has_terminal`) has it for an instant, a holder for good
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not left:
+                    sys.exit(0)
+                time.sleep(0.05)
+        open(log, "wb").close()  # what an earlier terminal printed is not this one's: whoever watches starts over
         self.path, self.log, self.size, self.more, self.id = path, log, 0, threading.Condition(), uuid.uuid4().hex[:12]
         self.pid, self.master = pty.fork()
         if self.pid == 0:
@@ -321,7 +336,13 @@ class Agent:
             return False
 
     def has_terminal(self) -> bool:
-        return self._ask(b"n")
+        """Whether a holder is alive, by its lock. Its socket is no sign: one that is slow to answer, or to start, is there all the same."""
+        try:
+            with open(self._path("pty.log.lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
 
     def tail(self) -> str:
         """The last of what the terminal's program printed, as words alone."""
@@ -339,16 +360,21 @@ class Agent:
             return False
         seen = re.sub(r"\s+", " ", self.tail())
         line = max(seen.rfind(mark) for mark in READY)
-        return line >= 0 and line > max(seen.rfind(mark) for mark in DIALOG) and self.has_terminal()
+        return line >= 0 and line > max(seen.rfind(mark) for mark in DIALOG) and self._ask(b"n")
 
     def _hold(self, script):
         """The holder, on its own: it outlives whoever started it, and has that one's environment."""
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "hold", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-        for _ in range(40):
-            if self.has_terminal():
+        started, end = subprocess.Popen([sys.executable, os.path.abspath(__file__), "hold", script], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True), time.time() + HOLD_START
+        while time.time() < end and started.poll() is None:
+            if self._ask(b"n"):
                 return
             self.sleep(0.25)
+        if self.has_terminal():  # slow to answer, or another one was there first
+            return
+        if started.poll() is None:  # it has nothing yet, and is not left to come up later beside the next one
+            started.kill()
+            started.wait()
         raise RuntimeError("the terminal did not start")
 
     def _paste(self, text):
@@ -463,8 +489,6 @@ class Agent:
             with contextlib.suppress(OSError):  # a mark left by a pause: this start makes its own
                 os.remove(self._path("claude.running"))
             label = label or state.get("label")
-            with contextlib.suppress(OSError):  # what an earlier terminal printed is not this one's: whoever watches starts over
-                os.remove(self._path("pty.log"))
             self.hold(self._path("start.sh"))
             self._write("terminal.json", {"started": time.time(), "cwd": cwd, "task_file": task_file, "label": label,
                                           "branch": branch or state.get("branch"), "claude_session": session,
@@ -539,18 +563,31 @@ class Agent:
             if os.path.exists(self._path("release")):
                 return False
             if time.time() > worker.get("until", 0):
-                self.expire()
+                try:
+                    self.expire()
+                except Exception as exc:
+                    self.log(f"its time was up, and not all of its end was done: {type(exc).__name__}: {exc}")
+                    with contextlib.suppress(OSError):
+                        self.release()
+                    self._ask(b"q")
                 return False
-            if time.time() - joined > JOIN_EVERY:  # a tailnet that dropped this machine: it is there by itself when the Mac is back
-                joined = time.time()
-                self._write("joined.json", {"at": joined})
-                self.run(["athena-join"])
-            if self.has_terminal():
-                self.settle()
-            else:
-                self.ensure(**self._keys(worker, event_cwd=None))
+            try:
+                if time.time() - joined > JOIN_EVERY:  # a tailnet that dropped this machine: it is there by itself when the Mac is back
+                    joined = time.time()
+                    self._write("joined.json", {"at": joined})
+                    self.run(["athena-join"])
+                if self.has_terminal():
+                    self.settle()
+                else:
+                    self.ensure(**self._keys(worker, event_cwd=None))
+            except Exception as exc:  # said, and tried again at the next look: the one thing that can't be made good is an idle session
+                self.log(f"{type(exc).__name__}: {exc}")
             self.sleep(LOOK_EVERY)
         return True
+
+    def log(self, text):
+        with contextlib.suppress(OSError), open(self._path("agent.log"), "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} {text}\n")
 
     def _keys(self, worker, event_cwd):
         keys = {key: worker.get(key) for key in ("branch", "git_name", "git_email", "model", "effort")}

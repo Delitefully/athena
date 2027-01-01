@@ -1,5 +1,6 @@
 """The program athena puts on a cloud worker's runner (athena/caps/cloudlink/agent.py): its queues, the terminal it keeps and the
 worker's own `athena report`. Claude and git are stood in for; everything else is the real code on a temp folder."""
+import contextlib
 import fcntl
 import io
 import json
@@ -51,6 +52,7 @@ class FakeTerminal:
     def hold(self, script):
         self.starts.append(script)
         self.session = True
+        open(os.path.join(self.home, "pty.log"), "w").close()  # as the holder clears what an earlier one's printed
         self.claude(True)
         self.screen = self._screen
 
@@ -81,6 +83,7 @@ class Base(unittest.TestCase):
     def make(self, **more):
         made = agent.Agent(self.dir, run=self.terminal, sleep=lambda s: None, hold=self.terminal.hold, **more)
         made._ask = self.terminal.ask
+        made.has_terminal = lambda: self.terminal.session  # its lock, which a holder of this kind has none of
         return made
 
 
@@ -331,6 +334,8 @@ class Holder(unittest.TestCase):
             self.held.wait()
 
     def start(self, script):
+        with contextlib.suppress(OSError):  # a dead one's, which would read as this one's
+            os.unlink(self.socket)
         path = os.path.join(self.dir, "run.sh")
         Path(path).write_text("#!/bin/sh\n" + script)
         os.chmod(path, 0o755)
@@ -368,6 +373,74 @@ class Holder(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail(f"{words!r} never came: {bytes(drawn)[-300:]!r}")
+
+    def real(self):
+        """The runner's own agent on this folder, its holder a process as on the VM."""
+        here = agent.Agent(self.dir)
+        here.socket = self.socket
+        return here
+
+    def second(self):
+        """Another holder, started while one is there."""
+        path = os.path.join(self.dir, "other.sh")
+        Path(path).write_text(f"#!/bin/sh\ntouch {self.dir}/doubled\nsleep 30\n")
+        os.chmod(path, 0o755)
+        code = ("import sys; sys.path.insert(0, %r)\nfrom athena.caps.cloudlink import agent\n"
+                "agent.Terminal([%r], %r, %r).serve()" % (str(Path(cloudlink.__file__).parents[3]), path, self.socket, self.log))
+        return subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=20)
+
+    def test_a_live_holder_is_never_doubled(self):
+        """Seen in review: a second one took the socket over while the first's Claude worked on, two in one checkout."""
+        self.start("echo first; sleep 30\n")
+        tab_, drawn = self.window()
+        self.until(drawn, b"first")
+        done = self.second()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(os.path.exists(f"{self.dir}/doubled"), "its program never ran")
+        self.assertIn(b"first", Path(self.log).read_bytes(), "and the first's output is untouched")
+        tab_, again = self.window()
+        self.until(again, b"first")
+
+    def test_one_that_does_not_answer_is_still_there(self):
+        """A socket that times out, or isn't there yet, is no sign that nobody holds the terminal: only the lock is."""
+        self.start("echo first; sleep 30\n")
+        here = self.real()
+        os.unlink(self.socket)
+        self.assertFalse(here._ask(b"n"))
+        self.assertTrue(here.has_terminal())
+        with mock.patch.object(here, "hold", side_effect=AssertionError("a second was started")):
+            self.assertEqual(here.ensure(cwd=self.dir, task_file="x")["terminal"], "running")
+
+    def test_one_that_starts_while_somebody_only_looks_still_starts(self):
+        here, looking = self.real(), threading.Event()
+
+        def look():
+            while not looking.is_set():
+                here.has_terminal()
+        lookers = [threading.Thread(target=look, daemon=True) for _ in range(4)]
+        for looker in lookers:
+            looker.start()
+        try:
+            self.start("echo there; sleep 30\n")
+        finally:
+            looking.set()
+        _, drawn = self.window()
+        self.until(drawn, b"there")
+
+    def test_a_holder_that_died_leaves_the_place_free(self):
+        self.start("echo first; sleep 30\n")
+        here = self.real()
+        self.held.kill()
+        self.held.wait()
+        for _ in range(200):
+            if not here.has_terminal():
+                break
+            time.sleep(0.02)
+        self.assertFalse(here.has_terminal())
+        self.start("echo second; sleep 30\n")
+        _, drawn = self.window()
+        self.until(drawn, b"second")
+        self.assertNotIn(b"first", Path(self.log).read_bytes())
 
     def test_what_is_printed_comes_as_it_is_and_what_is_typed_goes_there(self):
         self.start("printf '\\033[38;2;1;2;3mred\\033[0m \\342\\217\\272\\n'; read line; echo \"got $line\"; sleep 30\n")
@@ -605,6 +678,38 @@ class Hook(Base):
         self.agent.awake()
         self.assertRegex(Path(self.dir, "start.sh").read_text(), r"--resume \S+ '" + re.escape(agent.GO_ON) + "'")
 
+    def test_a_terminal_that_will_not_start_never_ends_the_keep_awake_and_is_tried_again(self):
+        """Seen in review: it raised, the Stop hook failed, the session went idle and its VM was paused, with nobody to bring it back."""
+        self.launch()
+        self.terminal.session, hold, tries = False, self.terminal.hold, []
+
+        def refuses(script):
+            tries.append(self.now)
+            if len(tries) < 3:
+                raise RuntimeError("the terminal did not start")
+            hold(script)
+        self.agent.hold = refuses
+        self.assertTrue(self.agent.awake(), "the session is asked for its word all the same")
+        self.assertEqual(len(tries), 3)
+        self.assertTrue(self.terminal.session)
+        self.assertEqual(Path(self.dir, "agent.log").read_text().count("the terminal did not start"), 2)
+        self.assertIn("--resume ", Path(self.dir, "start.sh").read_text(), "a start that failed forgets nothing")
+
+    def test_nothing_else_that_goes_wrong_ends_it_either(self):
+        self.launch()
+        for name in ("has_terminal", "settle", "run"):
+            with self.subTest(name), mock.patch.object(self.agent, name, side_effect=OSError("disk full")):
+                Path(self.dir, "joined.json").unlink(missing_ok=True)
+                start = self.now
+                self.assertTrue(self.agent.awake())
+                self.assertGreaterEqual(self.now - start, agent.AWAKE_EVERY, "a whole stretch, not a word a second")
+
+    def test_an_end_that_goes_wrong_is_still_the_end(self):
+        self.launch(until=self.now - 1)
+        with mock.patch.object(self.agent, "commit_report", side_effect=OSError("disk full")):
+            self.assertFalse(self.agent.awake())
+        self.assertTrue(os.path.exists(Path(self.dir, "release")))
+
     def test_a_later_prompt_is_a_message_for_the_terminal(self):
         self.launch()
         for text, pasted in (("check the empty state", "check the empty state"), (agent.sent(1, "two\nlines"), "two\nlines")):
@@ -676,8 +781,11 @@ class EnvironmentSetup(unittest.TestCase):
         return self.script.split(f"<<'{mark}'", 1)[1].split("\n", 1)[1].split(f"\n{mark}\n", 1)[0] + "\n"
 
     def test_every_part_of_it_parses(self):
-        for text in (self.script, self.part("JOIN"), self.part("START")):
-            done = subprocess.run(["bash", "-n"], input=text, capture_output=True, text=True)
+        """`sh`, which is what the canary lets a test run: these keep to the grammar POSIX has, so what it takes bash takes too."""
+        for text in (self.script, self.part("JOIN"), self.part("START"), self.part("AWAKE")):
+            shell = re.sub(r"<<'(\w+)'(.*?)\n.*?\n\1\n", r"\2\n", text, flags=re.S)  # without the programs it holds
+            self.assertNotRegex(shell, r"\[\[|<<<|<\(|\(\(|(?m:^\s*function )", "nothing of bash's own")
+            done = subprocess.run(["sh", "-n"], input=text, capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
         compile(self.part("PROMPT"), "athena-prompt", "exec")
 
