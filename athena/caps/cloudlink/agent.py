@@ -19,7 +19,8 @@ the session's prompt hook, the worker's own commands):
   helper, HQ, for what no runner may do itself; HQ's answer is an ordinary message.
 
 What the worker's Claude starts with is the home bundle (`home`): the human's CLAUDE.md, skills, plugins, auto-mode rules, notes and MCP
-servers, which the Mac sends before it starts. Two hooks hold it to the standing orders: `guard`, before a command, and the gate at the
+servers, which the Mac sends before it starts. What its terminal shows is a local worker's too: a hook on its task list (`progress`) writes
+what the progress band's mod reads, under workers/ here, and posts each change to the Mac. Two hooks hold it to the standing orders: `guard`, before a command, and the gate at the
 end of a turn (`state done --gate`). `pack` gives its transcript and work folder back when it is retired.
 """
 import argparse
@@ -76,6 +77,9 @@ ASKS = ("prod-db", "slack", "aside", "cluster")
 SECRETS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "credentials", "credentials.*", "*.credentials",
            "*.keychain*")
 CACHES = (".git", "node_modules", ".venv", "venv", "__pycache__", ".cache")
+TASK_TOOLS = ("TodoWrite", "TaskCreate", "TaskUpdate")
+SHOWN_PROGRESS = ("done", "total", "step")  # a change in one of these goes to the Mac
+SENT_PROGRESS = (*SHOWN_PROGRESS, "source", "ts", "tasks_ts", "step_ts", "list_ts")
 SYSTEM = """You are on a cloud runner: a Linux machine of your own, not your owner's Mac. What your instructions say of that Mac's folders, \
 apps, browser, sign-ins and worktrees does not hold here. What does:
 
@@ -88,6 +92,7 @@ resolve <id>` resolves one that a bot started.
 Playwright, launched with `channel: 'chrome'` where a project pins another version of it. A page that needs the human's sign-in goes to HQ \
 (below).
 - Docker runs. PostgreSQL 16 is installed: `service postgresql start`.
+- Keep a task list that mirrors your brief's ACCEPTANCE items plus your own steps, and update it as you go: your progress band is drawn from it.
 - `athena heavy -- <command>` runs the command at once: nobody shares this machine.
 - `/root/Developer/<repo>` holds read-only copies of other repositories' default branches, where you were given any. They may arrive a \
 minute or two after you start.
@@ -233,6 +238,56 @@ def refused(command) -> str:
         if why:
             return why
     return ""
+
+
+# The worker's progress from its own task list: a copy of what a local worker's hook does (caps/progress.py), as this file runs alone. The
+# tests hold the two to the same file. There is no Haiku estimate here for a list gone quiet: athena, which the mod asks for it, isn't on this
+# machine, and the Mac may be asleep.
+
+
+def _finished(tasks) -> bool:
+    return bool(tasks) and all(t.get("status") == "completed" for t in tasks.values())
+
+
+def _tasks_after(tasks, tool, given, response) -> dict:
+    """The worker's task list after one call, as {id: {subject, active, status}} in the order made."""
+    given = given if isinstance(given, dict) else {}
+    if tool == "TodoWrite":  # the list after the call: Claude Code empties one once all of it is done
+        after = response.get("newTodos") if isinstance(response, dict) else None
+        todos = after if isinstance(after, list) else given.get("todos")
+        if not isinstance(todos, list):
+            return tasks
+        return {str(i): {"subject": str(t.get("content") or ""), "active": str(t.get("activeForm") or ""), "status": str(t.get("status") or "pending")}
+                for i, t in enumerate(todos, 1) if isinstance(t, dict)}
+    tasks = {} if tool == "TaskCreate" and _finished(tasks) else {k: dict(v) for k, v in tasks.items()}
+    if tool == "TaskCreate":
+        made = (response or {}).get("task") if isinstance(response, dict) else None
+        tid = str((made or {}).get("id") or "") or str(max([int(k) for k in tasks if k.isdigit()] + [0]) + 1)
+        tasks[tid] = {"subject": str(given.get("subject") or ""), "active": str(given.get("activeForm") or ""), "status": "pending"}
+    elif tool == "TaskUpdate":
+        tid = str(given.get("taskId") or "")
+        if not tid:
+            return tasks
+        if given.get("status") == "deleted":
+            tasks.pop(tid, None)
+            return tasks
+        task = tasks.setdefault(tid, {"subject": f"task {tid}", "active": "", "status": "pending"})
+        for key, field in (("subject", "subject"), ("activeForm", "active"), ("status", "status")):
+            if given.get(key):
+                task[field] = str(given[key])
+    return tasks
+
+
+def progress_after(prev, name, event, now) -> dict:
+    """The progress file after one task tool's call."""
+    before = prev.get("tasks") or {}
+    tasks = _tasks_after(before, event.get("tool_name"), event.get("tool_input"), event.get("tool_response"))
+    begun = before and not _finished(before) and prev.get("list_ts")  # the band's eta runs from when the list began
+    doing = next((t for t in tasks.values() if t.get("status") == "in_progress"), None)
+    step = (doing.get("active") or doing.get("subject")) if doing else ""
+    same = prev.get("source") == "tasks" and prev.get("step") == step
+    return {**prev, "name": name, "done": sum(t.get("status") == "completed" for t in tasks.values()), "total": len(tasks), "step": step,
+            "source": "tasks", "ts": now, "tasks_ts": now, "step_ts": prev.get("step_ts", now) if same else now, "list_ts": begun or now, "tasks": tasks}
 
 
 def sent(seq, text) -> str:
@@ -383,8 +438,8 @@ class Agent:
         return os.path.join(self.home, name)
 
     @contextlib.contextmanager
-    def _locked(self):
-        with open(self._path("lock"), "w") as lock:
+    def _locked(self, name="lock"):
+        with open(self._path(name), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
@@ -532,11 +587,18 @@ class Agent:
     def _flags(self, cwd) -> str:
         """What its Claude is started with: the standing orders' hook always, and what the home bundle brought. An option that takes
         several values never comes last, as the task would read as one more."""
-        given = self._read("home/settings.json", {})
+        given, me = self._read("home/settings.json", {}), f"python3 {shlex.quote(os.path.abspath(__file__))}"
         settings = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-            {"type": "command", "command": f"python3 {shlex.quote(os.path.abspath(__file__))} guard", "timeout": 10}]}]}}
+            {"type": "command", "command": f"{me} guard", "timeout": 10}]}]}}
+        name = self._read("worker.json", {}).get("name")
+        if name:  # the progress band: what its hook runs on, where its mod reads, and the task tools, which Claude Code else gives no Claude 5
+            settings["hooks"]["PostToolUse"] = [{"matcher": "|".join(TASK_TOOLS), "hooks": [{"type": "command", "command": f"{me} progress", "timeout": 10}]}]
+            settings["env"] = {"ATHENA_WORKER": name, "ATHENA_STATE_DIR": self.home, "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"}
         if given.get("autoMode"):
             settings["autoMode"] = given["autoMode"]
+        if os.path.exists(self._path("home/statusline.sh")):
+            settings["statusLine"] = {**(given.get("statusLine") or {}), "type": "command",
+                                      "command": f"bash {shlex.quote(self._path('home/statusline.sh'))}"}
         self._write("settings.json", settings)
         with open(self._path("system.md"), "w") as f:
             f.write(SYSTEM)
@@ -590,12 +652,35 @@ class Agent:
 
     def turn(self, state, mine=True):
         """The worker's Claude started a turn, or ended one. Another conversation's only shows on the tab."""
+        before = self._read("state.json", {})
         if state == "working" and mine:
             entries = self._entries()
             self._write("state.json", {"state": state, "seq": entries[-1]["seq"] if entries else 0})
             self._write("gate.json", {"blocks": 0})
         else:
-            self._write("state.json", {**self._read("state.json", {}), "state": state})
+            self._write("state.json", {**before, "state": state})
+        name = self._read("worker.json", {}).get("name")
+        if name and mine:  # in a local worker's words, for the band, which shows it between turns
+            filed = self._read("filed.json", {})
+            if state == "done":
+                state = ("idle-unreported" if filed.get("seq", 0) <= before.get("seq", 0) else "done" if filed.get("status") in PASSING
+                         else "idle" if filed.get("status") == "IN_PROGRESS" else "blocked")
+            os.makedirs(self._path("workers"), exist_ok=True)
+            self._write(f"workers/{name}.json", {"name": name, "state": state, "ts": time.time()})
+
+    def progress(self, event, now=None):
+        """What the worker's hook on its task tools runs: the file the band's mod reads, and a change in what it shows posted to the Mac."""
+        name, now = self._read("worker.json", {}).get("name"), time.time() if now is None else now
+        if not name or event.get("tool_name") not in TASK_TOOLS:
+            return
+        file = f"workers/{name}.progress.json"
+        with self._locked("progress.lock"):  # held while it is posted, so that side by side they go in order; not the lock a paste may hold
+            os.makedirs(self._path("workers"), exist_ok=True)
+            before = self._read(file, {})
+            after = progress_after(before, name, event, now)
+            self._write(file, after)
+            if any(before.get(key) != after[key] for key in SHOWN_PROGRESS):
+                self.post("progress", {"progress": {key: after[key] for key in SENT_PROGRESS}})
 
     def gate(self, event) -> str:
         """Why the turn may not end yet, or nothing: it ends with a report filed in it, and a DONE is of the last commit."""
@@ -1098,6 +1183,7 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("state", choices=("working", "done"))
     p.add_argument("--gate", action="store_true", help="with the hook's event on standard input: whose turn it is, and for done, whether it may end")
     sub.add_parser("guard", help="what the worker's PreToolUse hook runs")
+    sub.add_parser("progress", help="what the worker's PostToolUse hook on its task list runs")
     p = sub.add_parser("threads", help="your PR's unresolved review threads")
     p.add_argument("worker", nargs="?", help="your own name: only your own PR's are given")
     p = sub.add_parser("review-thread", help="what gh-review-thread runs")
@@ -1170,6 +1256,11 @@ def main(argv=None, agent=None) -> int:
             return 0
         agent.turn(args.state, event is None or agent.is_mine(event))
         agent._ask(b"o", f"\x1b]7501;state={args.state}:app=claude-code\x1b\\".encode())
+    elif args.verb == "progress":
+        try:
+            agent.progress(json.load(sys.stdin))
+        except Exception as exc:  # never in the way of the worker: its band is behind, and that is all
+            agent.log(f"progress: {type(exc).__name__}: {exc}")
     elif args.verb == "threads":
         if args.worker not in (None, agent._read("worker.json", {}).get("name")):
             print("only your own PR's threads can be read from here", file=sys.stderr)

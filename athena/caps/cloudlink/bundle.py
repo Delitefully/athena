@@ -1,7 +1,7 @@
 """What a linked worker's Claude is given of this Mac, and what comes back of it.
 
-- The home bundle, sent before its Claude starts: the human's CLAUDE.md, their skills, the plugins named in `rex.cloud_plugins`, their
-  auto-mode rules, the project's notes, and the MCP servers of `rex.cloud_mcp_servers`. No credential goes: a file whose name or text reads
+- The home bundle, sent before its Claude starts: the human's CLAUDE.md, their skills, the plugins named in `rex.cloud_plugins`, athena's
+  own worker plugin, which draws the progress band, their auto-mode rules, their status line (statusline.py), the project's notes, and the MCP servers of `rex.cloud_mcp_servers`. No credential goes: a file whose name or text reads
   as one is left out and named to HQ (a plugin's goes by its name alone: it is published code), and so is a server that holds one. Where a server needs a credential, the cloud environment's network
   secret adds it after the request has left the machine.
 - Copies of other repositories, those of `rex.cloud_repos` and those its brief names: `git archive` of the default branch as origin has it,
@@ -21,8 +21,8 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from athena.caps.cloudlink import agent
-from athena.kernel import config, gitops, ledger, store
+from athena.caps.cloudlink import agent, statusline
+from athena.kernel import caps, config, gitops, ledger, store
 
 REPOS = "/root/Developer"
 LARGEST = 8 << 20  # bytes of one file in the bundle
@@ -138,11 +138,23 @@ def pack_home(repo=None) -> tuple:
         left += missing
         for name, folder in plugins:
             _add_folder(tar, folder, f"plugins/{name}", left, checked=False)  # published code, whose examples read as keys
-        rules = store.read_dict(here / "settings.json").get("autoMode")
+        if band := caps.get("progress"):  # as a local worker's launch has it, by --plugin-dir
+            _add_folder(tar, band.PLUGIN, "plugins/athena-worker", left, checked=False)
+        mine, settings = store.read_dict(here / "settings.json"), {}
+        rules = mine.get("autoMode")
         if rules and has_secret(json.dumps(rules)):
             left.append("the auto-mode rules: they hold what reads as a secret")
         elif rules:
-            agent.add_file(tar, "settings.json", json.dumps({"autoMode": rules}).encode())
+            settings["autoMode"] = rules
+        try:
+            line, more = statusline.of(mine, has_secret)
+            if line:
+                agent.add_file(tar, "statusline.sh", line.encode(), executable=True)
+                settings["statusLine"] = more
+        except (statusline.NotPortable, OSError, subprocess.TimeoutExpired) as exc:
+            left.append(f"the status line: {exc}")
+        if settings:
+            agent.add_file(tar, "settings.json", json.dumps(settings).encode())
         notes = here / "projects" / agent.project_folder(str(repo)) / "memory" if repo else None
         if notes and notes.is_dir():
             _add_folder(tar, notes, "memory", left)

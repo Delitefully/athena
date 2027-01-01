@@ -109,6 +109,8 @@ class HomeBundle(Linked):
         packed, left = bundle.pack_home(self.worker["repo"])
         files = files_of(packed)
         self.assertEqual(sorted(files), ["claude/CLAUDE.md", "claude/skills/unslop/SKILL.md", "claude/skills/unslop/refs/more.md", "mcp.json", "memory/MEMORY.md",
+                                         *(f"plugins/athena-worker/{name}" for name in (".claude-plugin/plugin.json", "hooks/hooks.json",
+                                           "hooks/progress-mod/core.ts", "hooks/progress-mod/register.tsx", "tsconfig.json")),
                                          "plugins/superpowers/.claude-plugin/plugin.json", "settings.json"])
         self.assertTrue(files["claude/CLAUDE.md"].endswith("# Global instructions"))
         self.assertIn("does not hold here", files["claude/CLAUDE.md"])
