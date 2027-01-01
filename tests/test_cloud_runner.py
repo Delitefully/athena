@@ -187,7 +187,7 @@ class SystemPrompt(unittest.TestCase):
 
     def test_waiting_on_hq_is_a_report_that_names_the_request(self):
         self.has("When nothing else can move without the answer, file your report as waiting on HQ and name the request",
-                 '--status BLOCKED --concern "waiting on HQ: hq-ask #<number>"')
+                 'athena report --status BLOCKED --waiting "hq-ask #<number>"')
 
     def test_a_page_this_machine_serves_needs_no_hq(self):
         self.has("Screenshots and UI tests of a page that this machine serves need nobody", "channel: 'chrome'", "A page that needs the human's sign-in goes to HQ")
@@ -359,6 +359,16 @@ class Gate(Runner):
             self.report(status)
             self.assertIsNone(self.stop(), status)
             self.assertEqual(self.agent._read("state.json", {})["state"], "done")
+
+    def test_a_worker_that_waits_says_on_what_and_its_turn_ends(self):
+        """As the escalation section tells it to: waiting, and not asking a question."""
+        code, out, _ = self.call("report", "--status", "BLOCKED", "--waiting", "hq-ask #12")
+        self.assertEqual((code, self.agent.outbox()[-1]["report"]["waiting"]), (0, "hq-ask #12"), out)
+        self.assertIsNone(self.stop())
+        self.call("report", "--status", "BLOCKED", "--waiting", "an  environment\n" + "x" * 60)
+        self.assertEqual(self.agent.outbox()[-1]["report"]["waiting"], ("an environment " + "x" * 60)[:40], "as on the Mac")
+        self.report()
+        self.assertNotIn("waiting", self.agent.outbox()[-1]["report"])
 
     def test_a_report_counts_for_its_own_turn_alone(self):
         self.report()

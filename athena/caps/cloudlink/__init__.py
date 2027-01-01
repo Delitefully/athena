@@ -639,10 +639,13 @@ def record_report(name, worker, report, summary):
     full = {"status": plain(report.get("status")).upper(), "pr": "", "head": "", "verify": plain(report.get("verify")),
             "decisions": [plain(entry) for entry in report.get("decisions") or []],
             "concerns": [plain(entry) for entry in report.get("concerns") or []]}
-    same = ("status", "verify", "decisions", "concerns")
+    waiting = " ".join(plain(report.get("waiting")).split())[:40]
+    if waiting:
+        full["waiting"] = waiting
+    same = ("status", "verify", "decisions", "concerns", "waiting")
     known = store.read_dict(store.path("workers", f"{name}.json"))
     had = known.get("report") or {}
-    if had and all(had.get(key) == full[key] for key in same):
+    if had and all(had.get(key) == full.get(key) for key in same):
         return False
     repo, branch = worker.get("repo"), worker.get("branch")
     cloud = caps.get("cloud")

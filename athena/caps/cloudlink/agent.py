@@ -116,7 +116,7 @@ machine, and trying wastes turns.
 4. No back-and-forth. Don't send a follow-up to clarify or narrow a request: send a new one only when an answer shows something really \
 new. Once it is sent, carry on with other work. Don't wait idle, and don't poll: one reply to the whole batch is typed into this terminal.
 5. When nothing else can move without the answer, file your report as waiting on HQ and name the request: \
-`athena report --status BLOCKED --concern "waiting on HQ: hq-ask #<number>"`.
+`athena report --status BLOCKED --waiting "hq-ask #<number>"`.
 """
 
 
@@ -970,6 +970,9 @@ def _report(agent, args) -> int:
         return 1
     report = {"status": args.status, "verify": args.verify or "", "decisions": args.decision or [], "concerns": args.concern or [],
               "summary": args.summary or ""}
+    waiting = " ".join((args.waiting or "").split())[:40]
+    if waiting:
+        report["waiting"] = waiting  # what it waits on, as on the Mac: it reads as paused there, and not as a question
     entry = agent.post("report", {"report": report})
     how = "on its way to HQ" if agent.reader_recent() else agent.commit_report(report)
     agent.filed(entry["seq"], args.status)  # after that commit, which is the report's own
@@ -1070,6 +1073,7 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("--decision", action="append")
     p.add_argument("--concern", action="append")
     p.add_argument("--summary")
+    p.add_argument("--waiting", help="with BLOCKED: what you wait on (hq-ask #<number>, env), not a question for the human")
     p = sub.add_parser("msg", help="a message to HQ, now")
     p.add_argument("text", nargs="+")
     p = sub.add_parser("probe", help="an entry HQ's side reads and tells no one: for timing the link")
