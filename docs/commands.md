@@ -277,8 +277,8 @@ ordinary cloud worker. What changes from a cloud worker without the link:
   secret stays here, and HQ is told its name; a plugin's, which is published code, goes by its name alone. Nothing else of your settings goes. With this Mac asleep, a worker waits two minutes for the
   bundle, then starts without it and says so.
 - **Your status line**, when your `statusLine` setting has a command: the command itself, without the statements that name a file or program of this Mac
-  (a path in your home folder, `/Users`, `/Applications`, `/opt/homebrew` and the like) and those that only use what these gave. So a model, branch or cache segment goes,
-  and one that asks a local program doesn't. When nothing is left, as with a script of your own, HQ is told. It runs with bash there, and shows nothing if it uses `jq` or `git` and the
+  (a path in your home folder, `/Users`, `/Applications`, `/opt/homebrew` and the like) and those that depend on what these gave. So a model, branch or cache segment goes,
+  and one that asks a local program doesn't. When nothing that shows is left, as with a script of your own, HQ is told. It runs with bash there, and shows nothing if it uses `jq` or `git` and the
   machine has none.
 - **Copies of other repositories**, in `/root/Developer/<repo>`, read-only: the checkouts in `rex.cloud_repos`, and any in `projects_dir` that its
   brief names by path (`~/…/<repo>`, `/root/Developer/<repo>`) or as `owner/name`. Each is `git archive` of origin's default branch, just fetched, so

@@ -7,7 +7,6 @@ the transcript's tail, at most once in ten minutes: `ask` decides and builds the
 through its session's own client, and `answer` records the reply. `rex.progress_haiku: false` turns that off.
 """
 import json
-import math
 import os
 import re
 import sys
@@ -126,7 +125,7 @@ def take(name, given) -> bool:
     nothing written, when it is not that: another machine wrote it."""
     given = given if isinstance(given, dict) else {}
     numbers = {key: given.get(key) for key in ("done", "total", "ts", "tasks_ts", "step_ts", "list_ts")}
-    if not all(type(value) in (int, float) and math.isfinite(value) for value in numbers.values()):
+    if not all(type(value) in (int, float) and abs(value) < 1e12 for value in numbers.values()):
         return False
     step = " ".join(plain(given.get("step")).split())[:LINE_MAX]
     with _locked(name):

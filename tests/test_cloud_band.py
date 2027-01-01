@@ -224,7 +224,8 @@ class Here(Band):
 
     def test_what_a_runner_wrote_is_taken_as_numbers_and_plain_words(self):
         good = {"done": 1, "total": 2, "step": "ok", "source": "tasks", "ts": 5.0, "tasks_ts": 5.0, "step_ts": 5.0, "list_ts": 1.0}
-        for at, given in enumerate((None, [], "x", {}, {**good, "done": "1"}, {**good, "total": None}, {**good, "total": True}, {**good, "ts": float("nan")}), 1):
+        for at, given in enumerate((None, [], "x", {}, {**good, "done": "1"}, {**good, "total": None}, {**good, "total": True}, {**good, "ts": float("nan")},
+                                    {**good, "done": 10 ** 400}), 1):
             with self.subTest(given=given):
                 self.link.take_lines(json.dumps({"seq": at, "kind": "progress", "progress": given}))
                 self.assertEqual(self.here(), {})
@@ -329,9 +330,29 @@ class StatusLine(Band):
                         'x=$(/Users/ada/bin/line); echo "$x"'):
             with self.subTest(command=command):
                 self.set_line(command)
-                self.assertEqual(self.take_home(), ["the status line: all of it reads files or programs of this Mac"])
+                self.assertEqual(self.take_home(), ["the status line: nothing of it shows without files or programs of this Mac"])
                 self.assertNotIn("statusLine", self.started()[1])
                 self.terminal.session = False
+
+    def test_what_is_cut_out_leaves_the_rest_as_it_was(self):
+        """Seen in review: each of these lost more than what reads this Mac, and nobody was told."""
+        for command, want in (
+                ('m=Opus; line=""; line+="$m"; [ -f ~/.claude/on ] && line="$line | on"; echo "$line"', "Opus\n"),
+                ('m=Opus\n# colours; see ~/.claude/theme\necho "$m"', "Opus\n"),
+                ('m=Opus\nsep="|" # plain; was ~/.claude/sep\necho "$m$sep"', "Opus|\n"),
+                ("m='a # b; c'; x=$(cat ~/.claude/x); echo \"$m\"", "a # b; c\n"),
+                ('m=Opus\nprintf "%s" "$m" \\\n  "$(cat ~/.claude/x)"\necho "end"', "end\n"),
+                ('m=Opus; t=dark; [ -f ~/.claude/t ] && t=$(cat ~/.claude/t); echo "$m $t"', "Opus dark\n"),
+                ('m=Opus; u=$(~/.claude/usage.sh); echo "$m | $u"; echo "two"', "Opus | \ntwo\n"),
+                ('m=Opus; u=$("$HOME"/.claude/usage.sh); line="$m $u"; [ -n "$u" ] && line="$line!"; printf "%s\\n" "$line"', "Opus \n")):
+            with self.subTest(command=command):
+                self.assertEqual(self.shown(statusline.portable(command), ""), want)
+
+    def test_one_with_a_here_document_is_not_taken_apart(self):
+        text = "cat <<EOF\nhello; you\n{}\nEOF"
+        self.assertEqual(self.shown(statusline.portable(text.format("there")), ""), "hello; you\nthere\n")
+        with self.assertRaisesRegex(statusline.NotPortable, "here-document"):
+            statusline.portable(text.format("~/.claude/x"))
 
     def test_one_that_holds_a_secret_or_that_bash_cannot_read_stays_here(self):
         self.set_line("echo " + "ghp_" + "a1B2" * 9)
