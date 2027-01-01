@@ -136,9 +136,11 @@ class Retire(Worker):
         self.assertEqual((service.asked, out["archived"], ledger.get("c")["state"]), ([READ], False, "retired"))
         self.assertIn("it is still working", out["archive"])
 
-    def linked(self, left):
-        """A linked worker's link, as far as a retire goes: its machine lets go, or can't be reached."""
-        link = SimpleNamespace(linked=lambda worker: True, leave=lambda name, worker: left, forget=lambda name: None, LEFT="left the tailnet")
+    def linked(self, left, turn="done"):
+        """A linked worker's link, as far as a retire goes: what its terminal's Claude is at, and its machine lets go or can't be reached."""
+        self.order = []
+        link = SimpleNamespace(linked=lambda worker: True, LEFT="left the tailnet", forget=lambda name: None,
+                               turn=lambda worker: self.order.append("turn") or turn, leave=lambda name, worker: self.order.append("leave") or left)
         patch = mock.patch.object(cloud, "_link", lambda: link)
         patch.start()
         self.addCleanup(patch.stop)
@@ -150,6 +152,27 @@ class Retire(Worker):
         service = self.serve(state=[WORKING, WORKING, DONE])
         self.assertTrue(retire.retire(caps.CTX, "c")["archived"])
         self.assertEqual(service.asked, [READ, READ, READ, ARCHIVE])
+
+    def test_a_linked_one_whose_terminal_is_at_work_is_never_archived(self):
+        """The session's own Claude goes idle because retire let the machine go, whatever the worker in the terminal is doing."""
+        for name, state, turn, why in (("c", "done", "working", "it is still working"), ("d", "working", "working", "it is still working"),
+                                       ("e", "working", None, "can't be read")):
+            with self.subTest(state=state, turn=turn):
+                self.worker(name, state=state)
+                self.linked("left the tailnet", turn)
+                service = self.serve()
+                with mock.patch.object(cloud, "send", side_effect=cloud.CloudError("no answer")):
+                    out = retire.retire(caps.CTX, name)
+                self.assertEqual((service.asked, out["archived"], self.order), ([], False, ["turn", "leave"]), "read before it is let go")
+                self.assertIn(why, out["archive"])
+                self.assertEqual(ledger.get(name)["state"], "retired")
+
+    def test_a_linked_one_that_was_told_to_stop_is_archived_without_a_look(self):
+        self.worker(state="working")
+        self.linked("left the tailnet", "working")
+        service = self.serve()
+        self.assertTrue(retire.retire(caps.CTX, "c")["archived"])
+        self.assertEqual((service.asked, self.order), ([ARCHIVE], ["leave"]))
 
     def test_a_linked_one_that_goes_on_working_is_not_archived_and_the_wait_ends(self):
         self.worker()
@@ -247,7 +270,7 @@ class Command(Worker):
                           ({"state": {**DONE, "status_bucket": "working"}}, "still working"),
                           ({"state": {**WORKING, "status_bucket": None}, "within": "session"}, "still working"),
                           ({"state": WORKING, "within": None}, "still working"),
-                          ({"state": {}}, "can't be read"), ({"reads": 500}, "can't be read")):
+                          ({"state": {}}, "can't be read"), ({"state": {"status": "active"}}, "can't be read"), ({"reads": 500}, "can't be read")):
             with self.subTest(**more):
                 service = self.serve(**more)
                 code, said = self.run_cli("cloud", "archive", SESSION)

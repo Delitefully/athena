@@ -526,7 +526,7 @@ def _session_state(who, session) -> dict:
     found = found or {}
     for key in ("response_shape", "session"):
         found = found[key] if isinstance(found.get(key), dict) else found
-    if status != 200 or not (found.get("status") or found.get("worker_status")):
+    if status != 200 or not (found.get("status") == "archived" or found.get("worker_status") or found.get("status_bucket")):
         raise CloudError(f"whether it is still working can't be read (Claude Code's service answered {status})")
     return found
 
@@ -596,7 +596,7 @@ def retire(name, worker, backend=None) -> dict:
     """Its session told to stop, so it pushes nothing more; recorded retired, its Rex window closed, then its session archived. Its
     branches are never touched."""
     ledger.append("update", name, retiring=time.time())
-    told, stopped, waits = False, None, ()
+    told, stopped, not_yet, waits = False, None, None, ()
     if store.read_dict(store.path("workers", f"{name}.json")).get("state") == "working":  # one that reported has stopped by itself
         try:
             send(worker, STOP)
@@ -615,6 +615,9 @@ def retire(name, worker, backend=None) -> dict:
            "removed": False, **({"stop_failed": stopped} if stopped else {})}
     if _link() and _link().linked(worker):
         try:
+            turn = "done" if told else _link().turn({**worker, "name": name})  # before it is let go: the session then goes idle all the same
+            if turn != "done":
+                not_yet = "it is still working" if turn == "working" else "whether it is still working can't be read on its machine"
             out["link"] = _link().leave(name, {**worker, "name": name})
             waits = LET_GO if out["link"] == _link().LEFT else ()  # kept awake, it reads as working until its Stop hook sees it was let go
         except Exception as exc:  # retired all the same: an ephemeral node drops off the tailnet by itself
@@ -625,7 +628,7 @@ def retire(name, worker, backend=None) -> dict:
             close_pane(backend, name)
         except BackendError as exc:  # retired all the same: its pane sees that and stops
             out["pane_left_open"] = str(exc)
-    out.update(archive(name, worker, told, waits=waits))  # last: its machine may go with it
+    out.update(archive(name, worker, told, not_yet, waits))  # last: its machine may go with it
     return out
 
 

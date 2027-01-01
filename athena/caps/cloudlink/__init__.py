@@ -779,6 +779,17 @@ def ensure(name, worker=None, link=None) -> dict:
     return {**answer, "node": node["name"], "ip": node["ip"]}
 
 
+def turn(worker):
+    """"working" or "done", as the hooks of the worker's own Claude, the one in the terminal, last wrote on the runner; None when that
+    can't be read. The cloud session says nothing of it: its own Claude only keeps the machine awake."""
+    code, said = run_on(worker, ["cat", f"{AGENT_DIR}/state.json"], timeout=15)
+    try:
+        found = json.loads(said) if code == 0 else None
+    except ValueError:
+        found = None
+    return found.get("state") if isinstance(found, dict) else None
+
+
 LEFT = "left the tailnet"
 
 
