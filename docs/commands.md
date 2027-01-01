@@ -303,6 +303,17 @@ environment as a network secret for the server's host, and the environment's pro
            "grafana": {"command": "/usr/local/bin/mcp-grafana", "args": ["-disable-write"], "env": {"GRAFANA_URL": "https://grafana.example.com"}}}}}
 ```
 
+**A knowledge graph that only this Mac can reach.** Name the server `knowledge-graph` in `rex.cloud_mcp_servers`, at exactly this address, and a linked worker
+reaches the one your own Claude Code has under that name (for you, over HTTPS, at a URL whose path is `/mcp`):
+
+```json
+{"rex": {"cloud_mcp_servers": {"knowledge-graph": {"type": "http", "url": "http://127.0.0.1:7471/mcp"}}}}
+```
+
+That port on the runner goes over an SSH connection of its own to a relay in the worker's tab here, which adds your Claude Code's sign-in to that server and sends
+the request to that URL alone. Any other path or host is refused, and the runner gets neither the sign-in nor the URL. It is the only thing forwarded to a runner.
+It works while the tab is open and this Mac is awake; with the tab closed, nothing listens on either side. HQ is told when a runner can't have it.
+
 **Its own commands**, on the runner:
 
 | Command | What it does |

@@ -19,7 +19,7 @@ from unittest import mock
 from harness import Case, git
 
 from athena.caps import cloudlink, prs
-from athena.caps.cloudlink import agent, answers, bundle
+from athena.caps.cloudlink import agent, answers, bundle, relay
 from athena.kernel import ledger, store
 
 NODE = {"name": "athena-01abc", "ip": "100.64.0.9", "online": True, "host_keys": []}
@@ -80,6 +80,22 @@ class Mcp(Linked):
             self.assertEqual(len(left), 1)
             self.assertIn("MCP server bad: it holds a credential", left[0])
             self.assertNotIn(SHAPED, left[0])
+
+    def test_the_knowledge_graph_is_this_runners_own_port_and_its_sign_in_stays_here(self):
+        """Its real URL and the token for it are on this Mac (relay.py): what the runner is given, and the SSH that reaches it, hold neither."""
+        real, token = "https://graph.example.com/mcp", "made-up-sign-in"
+        self.put(self.home / ".claude.json", json.dumps({"mcpServers": {"knowledge-graph": {"type": "http", "url": real}}}))
+        kept = {"mcpOAuth": {"knowledge-graph|1": {"serverName": "knowledge-graph", "serverUrl": real, "accessToken": token}}}
+        self.write_config(rex={"cloud_mcp_servers": {**SERVERS, "knowledge-graph": {"type": "http", "url": "http://127.0.0.1:7471/mcp"}}})
+        with mock.patch.object(relay.environment, "keychain", return_value=kept):
+            self.assertEqual(relay.bearer(relay.upstream()), token, "this Mac has it")
+            packed, left = bundle.pack_home(self.worker["repo"])
+        files = files_of(packed)
+        self.assertEqual(json.loads(files["mcp.json"])["mcpServers"]["knowledge-graph"], {"type": "http", "url": "http://127.0.0.1:7471/mcp"})
+        self.assertEqual(left, [])
+        given = json.dumps(files) + " ".join(cloudlink.ssh_argv(NODE, ["true"], home=self.tmp, to_relay="r.sock"))
+        for held in (token, "graph.example.com", "Bearer"):
+            self.assertNotIn(held, given)
 
     def test_none_is_named_until_the_config_does(self):
         self.assertNotIn("mcp.json", files_of(bundle.pack_home()[0]))
@@ -196,7 +212,18 @@ class HomeBundle(Linked):
         with mock.patch.object(cloudlink, "node_of", return_value=NODE), mock.patch.object(cloudlink, "run_on", run_on), \
                 mock.patch.object(cloudlink.gitops, "identity", return_value={}):
             cloudlink.ensure("w1", self.worker, link)
-        self.assertEqual([word for word in order if word in ("home", "ensure")], ["home", "ensure"])
+            self.assertEqual([word for word in order if word in ("home", "ensure")], ["home", "ensure"])
+
+            # Its Claude looks for its MCP servers as it starts, so the relay's port is there before the bundle that it waits for
+            self.write_config(rex={"cloud_mcp_servers": {"knowledge-graph": {"type": "http", "url": relay.URL}}})
+            up = mock.Mock(wait=lambda seconds: order.append("relay"))
+            order.clear()
+            cloudlink.ensure("w1", self.worker, link, relayed=up)
+            self.assertNotIn("relay", order, "it has its bundle: nothing waits")
+            with link._state() as state:
+                state["home"] = None
+            cloudlink.ensure("w1", self.worker, link, relayed=up)
+            self.assertEqual([word for word in order if word in ("relay", "home")], ["relay", "home"])
 
 
 class Repos(Linked):
