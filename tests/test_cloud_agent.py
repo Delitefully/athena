@@ -252,7 +252,8 @@ class Ensure(Base):
         self.assertEqual(self.terminal.starts, [f"{self.dir}/start.sh"])
         self.assertIn(f"cd {self.dir}\n", self.script())
         self.assertIn("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1", self.script(), "so Rex scrolls it, and not a round trip")
-        self.assertRegex(self.script(), r'claude --permission-mode auto .*"\)?" --session-id [0-9a-f-]{36} "\$\(cat ' + task + r'\)"')
+        flags = f"claude --permission-mode auto {self.agent._flags(self.dir)} --session-id "
+        self.assertRegex(self.script(), re.escape(flags) + r'[0-9a-f-]{36} "\$\(cat ' + task + r'\)"')
         self.assertNotIn("--resume", self.script())
 
     def test_a_start_after_a_pause_resumes_that_conversation_not_the_keepers(self):
