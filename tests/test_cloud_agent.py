@@ -401,6 +401,16 @@ class Holder(unittest.TestCase):
         self.until(second, b"two")
         self.assertTrue(bytes(second).startswith(tab.RESET))
 
+    def test_what_its_claude_is_doing_reaches_the_tab(self):
+        self.start("echo up; sleep 30\n")
+        _, drawn = self.window()
+        self.until(drawn, b"up")
+        here = agent.Agent(self.dir)
+        here.socket = self.socket
+        for state in ("working", "done"):
+            agent.main(["state", state], here)
+            self.until(drawn, f"\x1b]7501;state={state}:app=claude-code\x1b\\".encode())
+
     def test_the_window_sets_the_size(self):
         self.start("sleep 0.5; stty size; sleep 30\n")
         with mock.patch.object(tab.shutil, "get_terminal_size", return_value=os.terminal_size((123, 45))):

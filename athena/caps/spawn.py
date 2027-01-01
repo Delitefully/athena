@@ -475,6 +475,7 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
     brief_text = with_preferences(Path(os.path.expanduser(str(brief_path))).read_text()) if brief_path else ""
     base = gitops.default_branch(repo)
     link = caps.get("cloudlink")
+    environment = environment or (link.link_environment() if link else None)  # a cloud worker has a terminal wherever that is set up
     linked = bool(link and environment and environment == link.link_environment())
     text = cloud.task_text(name, branch, base, slug, brief_text, goal, prompt, no_pr, linked=linked, setup=None if linked else setup)
     record = {"repo": str(repo), "branch": branch, "path": None, "linear": linear, "title": title,

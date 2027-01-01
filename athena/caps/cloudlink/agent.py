@@ -77,7 +77,7 @@ def _frame(kind, data=b"") -> bytes:
 class Terminal:
     """One program on a terminal of its own, and every byte it printed. Nothing is drawn or understood here: whoever watches says how many
     bytes it has and is given the rest as they come, so a window that was away is exactly where it would have been. Frames come back: `i`
-    what was typed, `r` the window's size, `q` the end of it, and `n` nothing, to ask whether it is there."""
+    what was typed, `r` the window's size, `o` what is shown though no program printed it, `q` the end of it, and `n` nothing, to ask whether it is there."""
     def __init__(self, argv, path, log):
         self.path, self.log, self.size, self.more, self.id = path, log, 0, threading.Condition(), uuid.uuid4().hex[:12]
         self.pid, self.master = pty.fork()
@@ -89,7 +89,7 @@ class Terminal:
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", max(2, rows), max(10, cols), 0, 0))
 
     def _printed(self):
-        with open(self.log, "wb", buffering=0) as log:
+        with open(self.log, "ab", buffering=0) as log:  # appending, as another may add to it
             while True:
                 try:
                     data = os.read(self.master, 65536)
@@ -97,13 +97,16 @@ class Terminal:
                     data = b""
                 if not data:
                     break
-                log.write(data)
-                with self.more:
-                    self.size += len(data)
-                    self.more.notify_all()
+                self._add(log, data)
         with contextlib.suppress(OSError):
             os.unlink(self.path)
         os._exit(0)
+
+    def _add(self, log, data):
+        with self.more:
+            log.write(data)
+            self.size += len(data)
+            self.more.notify_all()
 
     def _give(self, to, had, gone):
         """`had`: {id, after}, what the window has of which terminal. First a line that says what it is given: of this one, from where."""
@@ -140,6 +143,9 @@ class Terminal:
                             data = data[os.write(self.master, data):]
                     elif head[:1] == b"r":
                         self._resize(*json.loads(data))
+                    elif head[:1] == b"o":
+                        with open(self.log, "ab", buffering=0) as log:
+                            self._add(log, data)
                     elif head[:1] == b"q":
                         os.killpg(self.pid, signal.SIGHUP)
         except (OSError, ValueError, KeyError, TypeError):
@@ -627,6 +633,8 @@ def main(argv=None, agent=None) -> int:
     p.add_argument("--model")
     p.add_argument("--effort")
     sub.add_parser("session", help="what the session's prompt hook runs")
+    p = sub.add_parser("state", help="what the worker's Claude is doing, for its tab")
+    p.add_argument("state", choices=("working", "done"))
     sub.add_parser("type", help="standard input, as keys into the terminal")
     sub.add_parser("pipe", help="the terminal, for a window over SSH")
     p = sub.add_parser("hold", help="holds the terminal this runs in")
@@ -670,6 +678,8 @@ def main(argv=None, agent=None) -> int:
         except Exception as exc:  # the session's own Claude is never given the prompt instead: what went wrong is said there
             why = f"athena could not start its worker: {exc}"
         print(json.dumps({"decision": "block", "reason": why}))
+    elif args.verb == "state":  # Rex's program status (OSC 7501): the tab's badge
+        agent._ask(b"o", f"\x1b]7501;state={args.state}:app=claude-code\x1b\\".encode())
     elif args.verb == "type":
         if not agent._ask(b"i", sys.stdin.read().encode()):
             print("no terminal is running")

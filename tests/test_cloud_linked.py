@@ -90,8 +90,12 @@ class Launch(Linked):
         self.assertIn("was up for 2 h and was retired", told[0])
 
     def test_an_unlinked_worker_has_no_such_time(self):
-        self.launch()
+        self.launch(environment="env_01Other")
         self.assertFalse(cloudlink.expired(ledger.get(NAME), time.time() + 1e9))
+
+    def test_a_cloud_worker_is_linked_unless_another_environment_is_named(self):
+        self.launch()
+        self.assertEqual((ledger.get(NAME)["link"], ledger.get(NAME)["environment"]), ("tailnet", HOSTED))
 
     def test_what_the_runner_fetches_is_on_origin_and_no_branch(self):
         self.launch(environment=HOSTED)
@@ -323,7 +327,7 @@ class Terminal(Linked):
 
     def test_a_cloud_worker_without_the_link_still_has_no_terminal(self):
         from athena.caps import send
-        self.launch(name="plain", branch="t/plain")
+        self.launch(name="plain", branch="t/plain", environment="env_01Other")
         with self.assertRaisesRegex(UserError, "has no terminal here"):
             send._screen(argparse.Namespace(name="plain"))
 
@@ -331,7 +335,7 @@ class Terminal(Linked):
 class Window(Linked):
     def test_its_tab_is_beside_the_repos_local_workers(self):
         self.launch(environment=HOSTED)
-        self.launch(name="plain", branch="t/plain")
+        self.launch(name="plain", branch="t/plain", environment="env_01Other")
         spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
         linked, plain, local = ledger.get(NAME)["cloud_pane"], ledger.get("plain")["cloud_pane"], ledger.get("l")
         self.assertEqual(len({linked["space"], plain["space"], local["space"]}), 1)
