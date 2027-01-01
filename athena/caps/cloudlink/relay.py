@@ -71,9 +71,9 @@ def _kept(url) -> dict:
     return max(found, key=lambda one: float(one.get("expiresAt") or 0))
 
 
-def _lasts(kept) -> bool:
+def _lasts(kept, spare=SPARE) -> bool:
     ends = float(kept.get("expiresAt") or 0) / 1000
-    return not ends or ends - time.time() > SPARE
+    return not ends or ends - time.time() > spare
 
 
 def renew():
@@ -93,7 +93,7 @@ def bearer(url) -> str:
             if not _lasts(kept):
                 renew()
                 kept = _kept(url)
-        if not _lasts(kept):
+        if not _lasts(kept, 0):
             raise RelayError(f"this Mac's sign-in has run out: {AGAIN}")
     return kept["accessToken"]
 

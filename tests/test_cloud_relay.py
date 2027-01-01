@@ -242,6 +242,12 @@ class SignIn(Relayed):
             self.assertEqual(relay.bearer(REAL), "made-up-sign-in-2")
         self.assertEqual(renewed.call_count, 1)
 
+    def test_one_about_to_run_out_is_still_used_when_it_was_not_renewed(self):
+        self.entry()["expiresAt"] = (time.time() + 10) * 1000
+        with mock.patch.object(relay, "renew") as renewed:
+            self.assertEqual(relay.bearer(REAL), TOKEN)
+        self.assertEqual(renewed.call_count, 1)
+
     def test_one_that_stays_out_says_what_to_do(self):
         self.entry()["expiresAt"] = 1000
         with mock.patch.object(relay, "renew"), self.assertRaisesRegex(relay.RelayError, "sign in to knowledge-graph again on the Mac"):
