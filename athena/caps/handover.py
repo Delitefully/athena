@@ -30,7 +30,7 @@ STEPS = """what it does, in order; a failure before step 6 leaves it the cloud w
   4. makes the worktree, settings, hooks, report gate and Rex window as `athena spawn` does, and puts .athena/ in it
   5. turns its ledger entry from cloud to local: same name, brief, goal, ticket, thread, reviews, reports and items
   6. brings its conversation over with `claude --teleport`, or with --fresh, or if that fails, starts from the brief and a summary
-  7. closes its cloud window and prints the cloud session's link, to archive by hand: Claude Code has no documented command for it"""
+  7. closes its cloud window and archives the cloud session, or prints its link to archive it by hand when that fails"""
 SNAPSHOT_OFF = ("--system-prompt-snapshot", "off")  # a teleported conversation keeps the cloud's recorded system prompt, not ours, without it
 SUMMARY_PAGES = 5
 SUMMARY_LIMIT = 60000
@@ -308,11 +308,12 @@ def handover(ctx, name, push_timeout=PUSH_TIMEOUT, temporary=(), fresh=False, go
         except (UserError, gitops.GitError, lab.Refused, OSError) as exc:
             print(f"warning: its newest report commit was not read: {exc}", file=sys.stderr)
         out = _land(ctx, backend, name, worker, repo, branch, path, record, packed, fresh, text, model, effort, setup, force, timeout, say)
-        out["archive"] = cloud.left_running(worker)
         try:
             cloud.close_pane(backend, name)
         except BackendError as exc:
             out["pane_left_open"] = str(exc)
+        # last, once the local worker is up: one still at a startup prompt may not have read the session yet
+        out.update(cloud.archive(name, worker, not_yet="the local worker is not running yet" if out.get("pending") else None))
         say(f"7. {out['archive']}")
         return out
 

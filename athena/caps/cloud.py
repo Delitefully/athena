@@ -11,8 +11,8 @@ it finds to the worker's status file, as the gate writes a local report, so stat
 as they read any report. A commit after the report means the worker is working again.
 
 Messages go through Claude Code's documented follow-up, `claude -p "<text>" --cloud <session>`. Claude Code documents no command to
-stop or archive a cloud session, only the menu at claude.ai/code, so a retire and a handover tell the session to stop and say where
-to archive it by hand (`left_running`).
+stop or archive a cloud session, so a retire and a handover tell the session to stop, then archive it with the undocumented call its CLI
+archives one with (`archive_session`), or say where to do it by hand when that fails (`left_running`).
 
 Its work items stay inside its checkout: the rule and its work folder are _cloudwork.py's, its events _cloudevents.py's, and
 continuing it on this Mac is `athena handover`'s.
@@ -37,7 +37,7 @@ import time
 from athena.cli import UserError
 from athena.caps import _cloudlive, _cloudwork
 from athena.caps.cloudlink import tab
-from athena.kernel import agents, bus, caps, config, gitops, ledger, store
+from athena.kernel import agents, bus, caps, config, gitops, lab, ledger, store
 from athena.kernel.backend import BackendError, Place
 
 SUMMARY = "cloud workers (spawn --cloud): their reports from their branch, messages to their session"
@@ -456,10 +456,11 @@ def look(name, worker, now=None) -> dict:
 def _expire(ctx, worker) -> bool:
     """A linked worker past its time, retired and told to HQ. Its own machine stops by itself at the same time, this Mac up or not."""
     try:
-        caps.get("retire").retire(ctx, worker["name"])
+        out = caps.get("retire").retire(ctx, worker["name"])
     except Exception as exc:  # HQ hears it once an hour at most, by the watch's own way with what keeps failing
         raise CloudError(f"{worker['name']} is past its time and could not be retired: {exc}")
-    _link().tell_hq(f"cloud worker {worker['name']} was up for {_link().expiry_hours():g} h and was retired; its branch is as it left it")
+    _link().tell_hq(f"cloud worker {worker['name']} was up for {_link().expiry_hours():g} h and was retired; its branch is as it left it"
+                  + ("" if out.get("archived", True) else f"; {out['archive']}"))
     return True
 
 
@@ -491,15 +492,91 @@ def tick(ctx, now):
 STOP = ("Your chief of staff has retired you. Stop now: commit and push nothing more, on any branch, and start nothing new.")
 
 
-def left_running(worker, told=True) -> str:
-    """What to do about a session athena is done with. Claude Code documents archiving only in the menu at claude.ai/code: no command,
-    flag or API does it, so this says where."""
-    return (f"Claude Code has no documented command to archive a cloud session, so it is still there{', told to stop' if told else ''}: archive "
+SESSIONS = "https://api.anthropic.com/v1/code/sessions"
+ARCHIVE_TRIES = (0.25, 0.75)  # seconds before each new try after a 409, as the CLI waits
+ARCHIVE_TIMEOUT = 10
+AT_WORK = ("running", "requires_action")  # the states of a session in the middle of a turn
+
+
+def _sessions_call(who, method, session, path="", body=None) -> tuple:
+    """(status, answer or None) of one of the calls Claude Code's own CLI makes about a cloud session.
+
+    Undocumented: read from the CLI's code (2.1.337, the last that could be read; 2.1.358 has the same words), and no page describes
+    them, so they can change or stop at any time. The `anthropic-beta` is the one claude.ai's own page archives with, and the CLI did in
+    2.1.112. The CLI names a session cse_… here where its link says session_…. The sign-in is Claude Code's own, read for this one
+    call, sent to api.anthropic.com only, and never stored or printed."""
+    from athena.caps.cloudlink import environment, web
+    session = re.sub(r"^session_", "cse_", session)
+    device = {"X-Trusted-Device-Token": who["device"]} if who.get("device") else {}
+    status, _, text = web.send(method, f"{SESSIONS}/{session}{path}", {**environment.headers(who), **device}, body, timeout=ARCHIVE_TIMEOUT)
+    try:
+        found = json.loads(text)
+    except ValueError:
+        found = None
+    return status, found if isinstance(found, dict) else None
+
+
+def archive_session(session, check=False):
+    """Archive a cloud session, as Claude Code's CLI does: only a 200 says it is done, and a 409 is tried again twice. With `check`, a
+    session that is at work, or can't be said not to be, is refused first. Raises CloudError with words that never hold the sign-in."""
+    if not re.fullmatch(r"(?:session|cse)_[A-Za-z0-9_-]+", str(session or "")):
+        raise CloudError("no cloud session id is on record")
+    from athena.caps.cloudlink import environment
+    try:
+        who = environment.sign_in()
+        if check:
+            status, found = _sessions_call(who, "GET", session)
+            found = (found or {}).get("session") if isinstance((found or {}).get("session"), dict) else found or {}
+            if status != 200 or not (found.get("status") or found.get("worker_status")):
+                raise CloudError(f"whether it is still working can't be read (Claude Code's service answered {status})")
+            if found.get("status") == "archived":
+                return
+            if found.get("worker_status") in AT_WORK:
+                raise CloudError("it is still working")
+        for wait in (*ARCHIVE_TRIES, None):
+            status, _ = _sessions_call(who, "POST", session, "/archive", "{}")
+            if status == 200:
+                return
+            if status != 409 or wait is None:
+                raise CloudError(f"Claude Code's service answered {status}")
+            time.sleep(wait)
+    except CloudError:
+        raise
+    except (UserError, lab.Refused) as exc:
+        raise CloudError(str(exc))
+    except Exception as exc:  # its own words could hold a header
+        raise CloudError(type(exc).__name__)
+
+
+def archive(name, worker, told=True, not_yet=None) -> dict:
+    """{"archived", "archive": what to tell the human} for a session athena is done with. `not_yet`: why it must be left as it is.
+    Never raises: the retire or the handover before it stands."""
+    try:
+        if not_yet:
+            raise CloudError(not_yet)
+        archive_session(worker.get("cloud_session"))
+    except CloudError as exc:
+        return {"archived": False, "archive": f"{left_running(worker, told, exc)}, or later with: athena cloud archive {name}"}
+    _note_archived(name)
+    return {"archived": True, "archive": f"its cloud session is archived: {link_of(worker)}"}
+
+
+def _note_archived(name):
+    try:
+        ledger.append("update", name, cloud_archived=time.time(), cloud_left_running=None)
+    except Exception as exc:  # it is archived all the same
+        print(f"warning: not on record that {name}'s cloud session is archived: {type(exc).__name__}", file=sys.stderr)
+
+
+def left_running(worker, told=True, why=None) -> str:
+    """What to do about a session athena is done with and could not archive: where to do it by hand."""
+    return (f"the cloud session was not archived{f' ({why})' if why else ''}, so it is still there{', told to stop' if told else ''}: archive "
             f"it at {link_of(worker) or 'claude.ai/code'} (its menu, Archive)")
 
 
 def retire(name, worker, backend=None) -> dict:
-    """Its session told to stop, so it pushes nothing more; recorded retired, then its Rex window closed. Its branches are never touched."""
+    """Its session told to stop, so it pushes nothing more; recorded retired, its Rex window closed, then its session archived. Its
+    branches are never touched."""
     ledger.append("update", name, retiring=time.time())
     told, stopped = False, None
     if store.read_dict(store.path("workers", f"{name}.json")).get("state") == "working":  # one that reported has stopped by itself
@@ -517,7 +594,7 @@ def retire(name, worker, backend=None) -> dict:
         raise
     bus.emit("worker.retired", name=name)
     out = {"name": name, "cloud": True, "session_url": worker.get("session_url"), "branch": worker.get("branch"), "kept": [],
-           "removed": False, "archive": left_running(worker, told), **({"stop_failed": stopped} if stopped else {})}
+           "removed": False, **({"stop_failed": stopped} if stopped else {})}
     if _link() and _link().linked(worker):
         try:
             out["link"] = _link().leave(name, {**worker, "name": name})
@@ -529,6 +606,7 @@ def retire(name, worker, backend=None) -> dict:
             close_pane(backend, name)
         except BackendError as exc:  # retired all the same: its pane sees that and stops
             out["pane_left_open"] = str(exc)
+    out.update(archive(name, worker, told, "it could not be told to stop, so it may still be working" if stopped else None))  # last: its machine may go with it
     return out
 
 
@@ -958,6 +1036,49 @@ def _serve_linked(name) -> int:
             time.sleep(link.RETRY)
 
 
+def _session_named(what):
+    """(worker's name or None, its record or a stand-in, session id) for a worker's name, a session id or its claude.ai/code link."""
+    worker = ledger.get(what)
+    if worker:
+        if worker.get("state") == "live" and is_cloud(worker):
+            raise CloudError(f"{what} is a live cloud worker: `athena retire {what}` stops it and archives its session")
+        past = worker if is_cloud(worker) else worker.get("from_cloud") or {}  # handed over to this Mac: the session it came from
+        if not past.get("cloud_session"):
+            raise CloudError(f"{what} has no cloud session on record")
+        return what, past, past["cloud_session"]
+    found = _URL.match(what) or re.fullmatch(r"((?:session|cse)_[A-Za-z0-9_-]+)", what)
+    if not found:
+        raise CloudError(f"no worker named {what}, and it is no session id (session_…) or claude.ai/code link")
+    session = found.group(1)
+    bare = session.split("_", 1)[1]
+    for worker in ledger.live():
+        if is_cloud(worker) and str(worker.get("cloud_session") or "").partition("_")[2] == bare:
+            raise CloudError(f"{session} is the session of {worker['name']}, a live cloud worker: `athena retire {worker['name']}` stops it "
+                             "and archives its session")
+    return None, {"cloud_session": f"session_{bare}"}, session
+
+
+def _cloud_configure(p):
+    sub = p.add_subparsers(dest="action", required=True)
+    one = sub.add_parser("archive", help="archive a cloud session athena is done with",
+                         description="Archive a cloud session, by the name of a worker that was retired or handed over, or by its id or "
+                                     "link. One that is still working is refused. Uses an undocumented call of Claude Code's.")
+    one.add_argument("session", metavar="session-id|worker")
+
+
+def _cloud_run(args):
+    name, past, session = _session_named(args.session)
+    try:
+        archive_session(session, check=True)
+    except CloudError as exc:
+        raise CloudError(left_running(past, told=False, why=exc))
+    if name:
+        _note_archived(name)
+    print(f"archived: {link_of(past)}")
+    return 0
+
+
 def commands():
-    return {"cloud-pane": caps.Command("a cloud worker's Rex window: its session live, or its status card",
+    return {"cloud": caps.Command("archive a cloud worker's session", _cloud_configure, _cloud_run),
+            "cloud-pane": caps.Command("a cloud worker's Rex window: its session live, or its status card",
                                        _pane_configure, _pane_run)}
