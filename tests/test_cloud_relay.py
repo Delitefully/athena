@@ -286,8 +286,8 @@ class Lifetime(Relayed):
     def lives(self):
         return f"open({str(self.far)!r}, 'w').write(str(os.getpid()))\nprint('up', flush=True)\nsys.stdin.read()\n"
 
-    def keep(self, script, rounds=1):
-        """`keep` in a thread, its worker retired after so many connections."""
+    def stand_in(self, script, rounds=1):
+        """What `keep` uses, played by `script`, and its worker retired after so many connections."""
         left = [rounds]
 
         def sleep(_):
@@ -299,6 +299,9 @@ class Lifetime(Relayed):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def keep(self, script, rounds=1):
+        self.stand_in(script, rounds)
         thread = threading.Thread(target=relay.keep, args=("w1", self.up), daemon=True)
         thread.start()
         return thread
@@ -343,6 +346,38 @@ class Lifetime(Relayed):
         self.assertEqual(len(self.told), 1)
         self.assertIn("cloud worker w1 can't reach knowledge-graph", self.told[0])
         self.assertIn("remote port forwarding failed", self.told[0])
+
+    def test_what_fails_here_ends_neither_the_relay_nor_its_tries(self):
+        """A full disk as the host keys are written, or a fork refused: tried again, and HQ hears if it lasts."""
+        for target, name in ((cloudlink, "node_of"), (relay.subprocess, "Popen")):
+            ledger.append("spawn", "w1", state="live", repo=str(self.tmp), branch="t/w1", link="tailnet", cloud_session="session_x")
+            self.stand_in("", rounds=4)
+            before = threading.active_count()
+            with mock.patch.object(target, name, side_effect=OSError(28, "No space left on device")) as failing:
+                relay.keep("w1", self.up)
+            self.assertEqual(failing.call_count, 4, name)
+            self.assertEqual(threading.active_count(), before, f"{name}: a relay that never got its connection is gone")
+        self.assertEqual(len(self.told), 2)
+        self.assertIn("No space left on device", self.told[0])
+
+    def test_the_far_end_keeps_talking_and_ends_with_its_input(self):
+        """A runner whose Mac went without a word finds out only by sending to it, and holds the port until it does."""
+        self.assertIn(f"sleep {relay.BEAT} ", relay.FAR)
+        with mock.patch.object(relay, "FAR", relay.FAR.replace(f"sleep {relay.BEAT} ", "sleep 0.2 ")):
+            far = self.far_end()
+        self.assertEqual([far.stdout.readline() for _ in range(3)], ["up\n", "\n", "\n"])
+        far.stdin.close()
+        began = time.time()
+        far.stdout.read()
+        far.wait(10)
+        self.assertLess(time.time() - began, 2)
+
+    def far_end(self):
+        place = self.tmp / "far.sh"
+        place.write_text(relay.FAR)
+        far = subprocess.Popen(["/bin/sh", str(place)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(far.stdout.close)
+        return far
 
     def test_a_connection_that_drops_now_and_then_is_told_to_no_one(self):
         self.keep("print('up')\nsys.exit(255)\n", rounds=6).join(10)

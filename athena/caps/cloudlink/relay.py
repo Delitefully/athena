@@ -31,6 +31,10 @@ URL = f"http://{HOST}:{PORT}{PATH}"
 LARGEST = 8 << 20  # bytes of one request
 QUIET = 300  # seconds the server may say nothing in the middle of an answer
 SPARE = 30  # a sign-in with fewer seconds left than this is renewed first
+BEAT = 20  # seconds between the far end's signs of life
+# What runs on the runner: it lives until its input ends, and prints a blank line now and then. Its Tailscale finds out that this Mac went
+# without a word (a crash, a power cut) only by sending to it, and until then holds the port, which the next connection needs.
+FAR = f"echo up; while sleep {BEAT} >/dev/null 2>&1; do echo; done & cat >/dev/null; kill $!"
 TELL_AFTER = 3  # connections in a row that never came up, before HQ hears
 ASKS = ("content-type", "accept", "last-event-id")  # the headers passed on, beside MCP's own
 ANSWERS = ("content-type", "content-length", "cache-control", "retry-after")
@@ -131,7 +135,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             url = upstream()
             sent = {key: value for key, value in self.headers.items() if key.lower() in ASKS or key.lower().startswith("mcp-")}
             sent["Authorization"] = f"Bearer {bearer(url)}"
-        except RelayError as exc:
+        except (RelayError, world.Off) as exc:
             return self._say(502, str(exc))
         to = urlsplit(url)
         far = http.client.HTTPSConnection(to.hostname, to.port or 443, timeout=QUIET)
@@ -177,8 +181,10 @@ def serving(at):
     try:
         os.chmod(at, 0o600)
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
-        yield
-        server.shutdown()
+        try:
+            yield
+        finally:
+            server.shutdown()
     finally:
         server.server_close()
         at.unlink(missing_ok=True)
@@ -197,7 +203,7 @@ def _connect(name, node, up) -> str:
     is a pipe of this process: however this one ends, so does the connection, and with it the runner's port."""
     from athena.caps import cloudlink
     said, at = "", socket_at(name)
-    with serving(at), subprocess.Popen(cloudlink.ssh_argv(node, ["sh", "-c", "echo up; exec cat"], to_relay=at.name), stdin=subprocess.PIPE,
+    with serving(at), subprocess.Popen(cloudlink.ssh_argv(node, ["sh", "-c", FAR], to_relay=at.name), stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as far:
         for line in far.stdout:
             if line.strip() == "up":  # ssh asks for the port before it runs this, and ends if it can't have it
@@ -218,13 +224,12 @@ def keep(name, up):
             why = None
             try:
                 node = cloudlink.node_of({**worker, "name": name})
-                try:
-                    upstream()
-                    why = _connect(name, node, up)
-                except (RelayError, OSError) as exc:
-                    why = str(exc)
+                upstream()
+                why = _connect(name, node, up)
             except cloudlink.LinkError:  # no runner to reach yet, or any more: the link's own to tell of
                 pass
+            except (RelayError, OSError) as exc:
+                why = str(exc)
             if up.is_set():
                 failed = 0
             elif why is not None:

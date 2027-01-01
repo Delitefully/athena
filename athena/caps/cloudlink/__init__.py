@@ -627,7 +627,7 @@ def forget(name):
     Link(name, {"name": name}).forget()
     if progress := caps.get("progress"):
         progress.fresh(name)
-    for target in (prompt_file(name), store.path("run", f"cloudlink-measure-{name}.json")):
+    for target in (prompt_file(name), store.path("run", f"cloudlink-measure-{name}.json"), relay.socket_at(name)):
         target.unlink(missing_ok=True)
 
 
