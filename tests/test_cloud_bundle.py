@@ -9,7 +9,10 @@ import os
 import re
 import subprocess
 import tarfile
+import threading
+import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -68,7 +71,9 @@ class Mcp(Linked):
 
     def test_a_server_that_holds_a_credential_is_left_out_and_named(self):
         for bad in ({"type": "http", "url": "https://x", "headers": {"Authorization": "Bearer abc"}}, {"command": "x", "env": {"SERVICE_TOKEN": "abc"}},
-                    {"command": "x", "args": ["--key", SHAPED]}):
+                    {"command": "x", "args": ["--key", SHAPED]}, {"command": "npx", "args": ["mcp-remote", "https://x", "--header", "Authorization: Bearer abc"]},
+                    {"command": "x", "args": ["--token", "abc"]}, {"command": "x", "args": ["--api-key=abc"]}, {"type": "http", "url": "https://x/mcp?api_key=abc"},
+                    {"type": "http", "url": "https://user:abc@x/mcp"}, {"command": "x", "args": ["--url=https://user:abc@x/mcp"]}):
             self.write_config(rex={"cloud_mcp_servers": {**SERVERS, "bad": bad}})
             packed, left = bundle.pack_home()
             self.assertEqual(list(json.loads(files_of(packed)["mcp.json"])["mcpServers"]), ["linear", "grafana"])
@@ -150,6 +155,26 @@ class HomeBundle(Linked):
         self.send()
         self.assertEqual(len(self.asked), 2)
         self.assertIn("starts without its home bundle", self.told[0])
+
+    def test_two_callers_at_once_send_it_once(self):
+        """Seen in review: setup's probe and the worker's own window both ask, and two bundles taken at once broke each other."""
+        inside, most, lock = [], [], threading.Lock()
+
+        def run_on(worker, command, input=None, timeout=None, node=None):
+            with lock:
+                inside.append(1)
+                most.append(len(inside))
+            time.sleep(0.2)
+            with lock:
+                inside.pop()
+            return 0, ""
+        with mock.patch.object(cloudlink, "run_on", run_on):
+            callers = [threading.Thread(target=bundle.send, args=(self.worker, self.link, NODE)) for _ in range(3)]
+            for caller in callers:
+                caller.start()
+            for caller in callers:
+                caller.join()
+        self.assertEqual(most, [1])
 
     def test_hq_hears_what_the_setup_script_could_not_install(self):
         self.send(setup_failed=["the package expect"])
@@ -335,6 +360,32 @@ class Answers(Linked):
         self.assertFalse(self.ask(kind="file", path="/x", name="x", size=agent.SENDABLE + 1, sha256="")[0])
         self.assertEqual(self.told, [])
 
+    def test_an_answer_that_did_not_get_there_goes_again_and_the_work_is_not_done_twice(self):
+        """Seen in review: one try, and a reply that was posted was never heard of by the worker that was told to wait for it."""
+        sent, down = [], [True]
+
+        def remote(argv, input=None, timeout=None):
+            sent.append(json.loads(input))
+            return (255, "closed") if down[0] else (0, "{}")
+        self.link.remote = remote
+        answers.answer(self.link, {"seq": 4, "kind": "review-thread", "action": "reply", "thread": "PRRT_bot", "body": "x"})
+        self.assertEqual(len(self.link.read()["answers"]), 1)
+        down[0] = False
+        answers.give(self.link)
+        answers.give(self.link)
+        self.assertEqual([one["text"] for one in sent], ["https://reply", "https://reply"])
+        self.assertEqual((self.gh.call_count, self.link.read()["answers"]), (1, []))
+
+    def test_a_request_cut_off_here_is_answered_too(self):
+        link = self.make(answer=lambda entry: None)  # this process ended while at it
+        link.take_lines(json.dumps({"seq": 4, "kind": "threads"}))
+        answers.give(link)
+        self.assertEqual(self.asked, [], "it may still be at it")
+        answers.give(link, now=time.time() + answers.ABANDONED + 1)
+        argv, given = self.asked[-1]
+        self.assertEqual((argv, given["seq"], given["ok"]), (["answer"], 4, False))
+        self.assertIn("look whether it was done", given["text"])
+
     def test_the_outboxs_reader_hands_each_request_on_once(self):
         handed = []
         link = self.make(answer=handed.append)
@@ -405,6 +456,11 @@ class BroughtBack(Linked):
         self.assertIn("could not be copied here (its runner is not on the tailnet yet)", said)
         self.code, self.said = 0, "not base64!"
         self.assertIn("could not be read", self.back())
+
+    def test_a_damaged_archive_does_not_keep_the_machine_from_being_let_go(self):
+        with mock.patch.object(bundle.agent, "unpack", side_effect=zlib.error("incorrect data check")):
+            self.assertIn("could not be read (error: incorrect data check)", self.back())
+        self.assertIn("release", self.asked[-1][0][-1])
 
 
 if __name__ == "__main__":

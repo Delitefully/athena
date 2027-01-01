@@ -409,7 +409,7 @@ class Link:
             self.restarted = True
             queue = sorted(state["queue"], key=lambda m: m["seq"])
             state.update(in_cursor=0, out_seq=len(queue), queue=[{**m, "seq": at} for at, m in enumerate(queue, 1)],
-                         agent=None, asks={})
+                         agent=None, asks={}, taken={}, answers=[])
         self.to_hq(f"cloud worker {self.name}'s runner was rebuilt (its VM was reclaimed, and what was only on it is gone): its link "
                    f"starts over, and its Claude starts again from its task and its branch")
         return False
@@ -569,6 +569,7 @@ class Link:
         elif entry.get("kind") == "hq-ask":
             answers.ask(self, entry)
         elif entry.get("kind") in answers.KINDS:
+            answers.take(self, entry)
             self.answer(entry)
 
     def words(self) -> str:
@@ -790,6 +791,7 @@ def ensure(name, worker=None, link=None) -> dict:
         raise LinkError("its Claude is starting")
     link._mark(True)
     link.flush()
+    answers.give(link)
     return {**answer, "node": node["name"], "ip": node["ip"]}
 
 
@@ -887,6 +889,7 @@ def tend(worker, now=None):
         return
     link.found()
     link.flush()
+    answers.give(link)
     link.receive()
 
 

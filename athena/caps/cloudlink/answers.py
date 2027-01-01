@@ -17,6 +17,7 @@ from athena.kernel import caps, gitops
 
 KINDS = ("threads", "review-thread", "file")
 GIVE_TIMEOUT = 180
+ABANDONED = 900  # seconds after which a request that was taken and not answered was cut off: none takes so long
 REPLY = ("mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{url}}}")
 RESOLVE = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
 
@@ -87,7 +88,37 @@ def answer(link, entry):
         ok, text = True, {"threads": threads, "review-thread": review_thread, "file": file}[entry["kind"]](link, entry)
     except expected as exc:
         ok, text = False, str(exc) or type(exc).__name__
-    link.remote(["answer"], input=json.dumps({"seq": entry["seq"], "ok": ok, "text": text}))
+    with link._state() as state:
+        state.setdefault("taken", {}).pop(str(entry["seq"]), None)
+        state.setdefault("answers", []).append({"seq": entry["seq"], "ok": ok, "text": text, "runner": state.get("runner")})
+    give(link)
+
+
+def take(link, entry):
+    """A request is on record while it is carried out: should this process end meanwhile, its worker hears that, and doesn't wait for ever."""
+    with link._state() as state:
+        state.setdefault("taken", {})[str(entry["seq"])] = time.time()
+
+
+def give(link, now=None):
+    """Every answer the runner hasn't got, sent: one that didn't get there goes with the link's next look. Kept until it did, as what was
+    asked for may be done already."""
+    now = time.time() if now is None else now
+    with link._state() as state:
+        for seq, at in list((state.get("taken") or {}).items()):
+            if now - at > ABANDONED:
+                del state["taken"][seq]
+                state.setdefault("answers", []).append({"seq": int(seq), "ok": False, "runner": state.get("runner"), "text":
+                                                        "your chief of staff's Mac stopped while it did this: look whether it was done, and ask again if not"})
+        waiting_ones = list(state.get("answers") or [])
+    for one in waiting_ones:
+        code, _ = link.remote(["answer"], input=json.dumps({key: one[key] for key in ("seq", "ok", "text")}))
+        if code == 255:  # no connection: none of the rest would get there either
+            return
+        if code != 0:
+            continue
+        with link._state() as state:
+            state["answers"] = [other for other in state.get("answers") or [] if (other["seq"], other["runner"]) != (one["seq"], one["runner"])]
 
 
 def items_of(entry) -> list:

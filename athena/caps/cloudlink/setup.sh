@@ -19,7 +19,7 @@
 export DEBIAN_FRONTEND=noninteractive
 # Which version of this script made the machine: athena reads it over the link, and its doctor says when it is an old one. It is the
 # sha256 of this file without the next line; the tests say what it has to be after a change.
-setup_version=73c70ef76c611ca0d5e7d122e0a6bd446889cbf9ae89fb0b126475f54b35b23f
+setup_version=7da18a8a4f165b61075bb73175ec0f8e55144d865b994f943e09887e48d2b003
 mkdir -p /var/lib/athena && printf '%s\n' "$setup_version" >/var/lib/athena/setup.sha256
 
 # The tools, a line each: the command, then what brings it. One that the machine has is left alone; to drop one, take its line out. The image
@@ -56,13 +56,15 @@ failed() { # failed <what> [<its log>]
 packages=$(printf '%s\n' "$apt_tools" | while read -r name package; do
 	[ -n "$name" ] && missing "$name" && printf '%s ' "$package"
 done)
-if missing tailscale; then
-	packages="tailscale $packages"
+if missing tailscale; then # by its own list alone, so that no slow mirror costs athena the machine
 	if ! { curl -fsSL -m 30 https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg &&
 		curl -fsSL -m 30 https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list; } \
 		>$logs/tailscale-list.log 2>&1; then
 		failed "Tailscale's package list" $logs/tailscale-list.log
 	fi
+	(timeout 60 apt-get update -q -o Dir::Etc::sourcelist=sources.list.d/tailscale.list -o Dir::Etc::sourceparts=- &&
+		timeout 100 apt-get install -y -q tailscale) >$logs/tailscale.log 2>&1
+	missing tailscale && packages="tailscale $packages" # it needs another package of Ubuntu's: once more, with every list
 fi
 if [ -n "$packages" ]; then
 	timeout 60 apt-get update -q >$logs/apt.log 2>&1 # all of it: the image has no package lists
@@ -620,7 +622,7 @@ worker in a terminal here and keeps the session open while that worker is wanted
 import json, os, re, subprocess, sys
 HOME, HEADER = "/var/lib/athena", "athena-worker:"
 if os.environ.get("ATHENA_TERMINAL"):  # the worker's own Claude: its tab is told that it works
-    subprocess.run([sys.executable, os.path.join(HOME, "agent.py"), "state", "working"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([sys.executable, os.path.join(HOME, "agent.py"), "state", "working", "--gate"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sys.exit(0)
 raw = sys.stdin.read()
 event = json.loads(raw)

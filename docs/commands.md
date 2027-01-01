@@ -250,7 +250,7 @@ ordinary cloud worker. What changes from a cloud worker without the link:
 - **Your home bundle**, before it starts: your `~/.claude/CLAUDE.md`, under a note that it is not on your Mac; your skills, but those in
   `rex.cloud_skip_skills`; the plugins in `rex.cloud_plugins`, by `--plugin-dir`; your `autoMode` rules, by `--settings`; your notes on the project
   (Claude Code's memory folder); and the MCP servers in `rex.cloud_mcp_servers`, by `--mcp-config`. A file whose name or text reads as a
-  secret stays here, and HQ is told its name. Nothing else of your settings goes. With this Mac asleep, a worker waits two minutes for the
+  secret stays here, and HQ is told its name; a plugin's, which is published code, goes by its name alone. Nothing else of your settings goes. With this Mac asleep, a worker waits two minutes for the
   bundle, then starts without it and says so.
 - **Copies of other repositories**, in `/root/Developer/<repo>`, read-only: the checkouts in `rex.cloud_repos`, and any in `projects_dir` that its
   brief names by path (`~/…/<repo>`, `/root/Developer/<repo>`) or as `owner/name`. Each is `git archive` of origin's default branch, just fetched, so

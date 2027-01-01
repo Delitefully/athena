@@ -492,11 +492,14 @@ class Agent:
         return found
 
     def answer(self, message) -> dict:
-        """The Mac's answer to a request, for the command that waits for it, or for the terminal when that one gave up."""
+        """The Mac's answer to a request, for the command that waits for it, or for the terminal when that one gave up. Taken once: the
+        Mac sends it again until it hears that it got here."""
         seq = int(message["seq"])
         found = {"ok": bool(message.get("ok")), "text": str(message.get("text") or "")}
         os.makedirs(self._path("answers"), exist_ok=True)
         with self._locked():
+            if os.path.exists(self._path(f"answers/{seq}.json")):
+                return {"ack": seq, "late": False, "dup": True}
             late = os.path.exists(self._path(f"answers/{seq}.late"))
             self._write(f"answers/{seq}.json", found)
         if late:
@@ -507,14 +510,17 @@ class Agent:
 
     def take_home(self, data):
         """The home bundle, as the Mac packed it: in place of an earlier one, its `claude/` in Claude Code's own folder."""
-        new, here = self._path("home.new"), self._path("home")
-        shutil.rmtree(new, ignore_errors=True)
-        unpack(data, new)
-        shutil.rmtree(here, ignore_errors=True)
-        os.rename(new, here)
-        if os.path.isdir(os.path.join(here, "claude")):
-            shutil.copytree(os.path.join(here, "claude"), self.claude, dirs_exist_ok=True)
-        self._write("home.json", {"at": time.time()})
+        new, here = self._path(f"home.{uuid.uuid4().hex[:8]}"), self._path("home")
+        try:
+            unpack(data, new)
+            with self._locked():  # two may come at once: each whole, one after the other
+                shutil.rmtree(here, ignore_errors=True)
+                os.rename(new, here)
+                if os.path.isdir(os.path.join(here, "claude")):
+                    shutil.copytree(os.path.join(here, "claude"), self.claude, dirs_exist_ok=True)
+                self._write("home.json", {"at": time.time()})
+        finally:
+            shutil.rmtree(new, ignore_errors=True)
 
     def _await_home(self):
         for _ in range(HOME_WAIT * 2):
@@ -578,9 +584,13 @@ class Agent:
         """A report went out: which, and the commit it was filed at."""
         self._write("filed.json", {"seq": seq, "status": status, "head": self._head()})
 
-    def turn(self, state):
-        """The worker's Claude started a turn, or ended one."""
-        if state == "working":
+    def is_mine(self, event) -> bool:
+        """Whether an event is of the worker's own conversation, and not of a `claude -p` it runs itself."""
+        return event.get("session_id") == self._read("terminal.json", {}).get("claude_session")
+
+    def turn(self, state, mine=True):
+        """The worker's Claude started a turn, or ended one. Another conversation's only shows on the tab."""
+        if state == "working" and mine:
             entries = self._entries()
             self._write("state.json", {"state": state, "seq": entries[-1]["seq"] if entries else 0})
             self._write("gate.json", {"blocks": 0})
@@ -588,10 +598,8 @@ class Agent:
             self._write("state.json", {**self._read("state.json", {}), "state": state})
 
     def gate(self, event) -> str:
-        """Why the turn may not end yet, or nothing: it ends with a report filed in it, and a DONE is of the last commit. Only for the
-        worker's own conversation, not for a `claude -p` it runs itself."""
-        worker, mine = self._read("worker.json", None), self._read("terminal.json", {}).get("claude_session")
-        if not worker or not mine or event.get("session_id") != mine:
+        """Why the turn may not end yet, or nothing: it ends with a report filed in it, and a DONE is of the last commit."""
+        if not self._read("worker.json", None) or not self.is_mine(event):
             return ""
         filed, why = self._read("filed.json", {}), ""
         if filed.get("seq", 0) <= self._read("state.json", {}).get("seq", 0):
@@ -1084,7 +1092,7 @@ def main(argv=None, agent=None) -> int:
     sub.add_parser("session", help="what the session's prompt hook runs")
     p = sub.add_parser("state", help="what the worker's Claude is doing, for its tab")
     p.add_argument("state", choices=("working", "done"))
-    p.add_argument("--gate", action="store_true", help="done: with the Stop event on standard input, whether the turn may end")
+    p.add_argument("--gate", action="store_true", help="with the hook's event on standard input: whose turn it is, and for done, whether it may end")
     sub.add_parser("guard", help="what the worker's PreToolUse hook runs")
     p = sub.add_parser("threads", help="your PR's unresolved review threads")
     p.add_argument("worker", nargs="?", help="your own name: only your own PR's are given")
@@ -1151,11 +1159,12 @@ def main(argv=None, agent=None) -> int:
             why = f"athena could not start its worker: {exc}"
         print(json.dumps({"decision": "block", "reason": why}))
     elif args.verb == "state":  # Rex's program status (OSC 7501): the tab's badge
-        why = agent.gate(json.load(sys.stdin)) if args.gate and args.state == "done" else ""
+        event = json.load(sys.stdin) if args.gate else None
+        why = agent.gate(event) if event and args.state == "done" else ""
         if why:
             print(json.dumps({"decision": "block", "reason": why}))
             return 0
-        agent.turn(args.state)
+        agent.turn(args.state, event is None or agent.is_mine(event))
         agent._ask(b"o", f"\x1b]7501;state={args.state}:app=claude-code\x1b\\".encode())
     elif args.verb == "threads":
         if args.worker not in (None, agent._read("worker.json", {}).get("name")):

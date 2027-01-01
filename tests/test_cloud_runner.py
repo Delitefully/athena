@@ -117,6 +117,12 @@ class Requests(Runner):
         self.assertIn("two threads", self.terminal.pasted()[0])
 
 
+    def test_an_answer_sent_again_is_taken_once(self):
+        self.answered(True, "first", "threads")
+        self.assertTrue(self.agent.answer({"seq": 1, "ok": True, "text": "again"})["dup"])
+        self.assertEqual(self.agent._read("answers/1.json", {})["text"], "first")
+
+
 class AskHq(Runner):
     def ask(self, *argv):
         code, out, _ = self.call("hq-ask", *argv)
@@ -203,6 +209,18 @@ class Home(Runner):
         self.assertEqual(json.loads(self.take()[1]), {"home": "taken"})
         self.assertEqual(Path(self.agent.claude, "CLAUDE.md").read_text(), "be brief")
         self.assertEqual(Path(self.agent.claude, "skills/unslop/SKILL.md").read_text(), "a skill")
+
+    def test_two_that_come_at_once_are_each_taken_whole(self):
+        given = base64.b64encode(packed({f"claude/skills/s{n}/SKILL.md": "x" * 200 for n in range(150)})).decode()
+        env = {**os.environ, "ATHENA_AGENT_DIR": self.dir, "CLAUDE_CONFIG_DIR": self.agent.claude}
+        callers = [subprocess.Popen([sys.executable, agent.__file__, "home"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=env) for _ in range(4)]
+        for caller in callers:
+            caller.stdin.write(given)
+        said = [caller.communicate() for caller in callers]
+        self.assertEqual([(caller.returncode, err) for caller, (_, err) in zip(callers, said)], [(0, "")] * 4)
+        self.assertEqual(len(list(Path(self.dir, "home/claude/skills").iterdir())), 150)
+        self.assertEqual([name for name in os.listdir(self.dir) if name.startswith("home.") and name != "home.json"], [])
 
     def test_its_claude_is_started_on_all_of_it_and_the_task_stays_the_last_word(self):
         self.take()
@@ -363,6 +381,12 @@ class Gate(Runner):
 
     def test_a_claude_the_worker_runs_itself_is_not_held(self):
         self.assertIsNone(self.stop(session="another"))
+
+    def test_a_claude_the_worker_runs_itself_does_not_start_its_turn_over(self):
+        """Seen in review: run after the report was filed, it made that report one of an earlier turn."""
+        self.report()
+        self.call("state", "working", "--gate", stdin=json.dumps({"session_id": "another"}))
+        self.assertIsNone(self.stop())
 
     def test_without_the_flag_an_older_setup_script_gets_what_it_always_did(self):
         self.assertEqual(self.call("state", "done")[1], "")

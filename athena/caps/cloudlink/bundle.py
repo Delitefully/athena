@@ -2,7 +2,7 @@
 
 - The home bundle, sent before its Claude starts: the human's CLAUDE.md, their skills, the plugins named in `rex.cloud_plugins`, their
   auto-mode rules, the project's notes, and the MCP servers of `rex.cloud_mcp_servers`. No credential goes: a file whose name or text reads
-  as one is left out and named to HQ, and so is a server that holds one. Where a server needs a credential, the cloud environment's network
+  as one is left out and named to HQ (a plugin's goes by its name alone: it is published code), and so is a server that holds one. Where a server needs a credential, the cloud environment's network
   secret adds it after the request has left the machine.
 - Copies of other repositories, those of `rex.cloud_repos` and those its brief names: `git archive` of the default branch as origin has it,
   so nothing uncommitted, ignored or unpushed goes, and no history.
@@ -19,6 +19,7 @@ import tarfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 from athena.caps.cloudlink import agent
 from athena.kernel import config, gitops, ledger, store
@@ -46,6 +47,25 @@ def has_secret(data) -> bool:
     return bool(SECRET.search(data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)))
 
 
+def holds_credential(server) -> bool:
+    """Whether an MCP server's entry carries one: by its shape, or by what its header, variable, option or URL parameter is called."""
+    if has_secret(json.dumps(server)):
+        return True
+    for part in ("headers", "env"):
+        if any(value and SECRET_KEY.search(key) for key, value in (server.get(part) or {}).items()):
+            return True
+    words = [str(word) for word in server.get("args") or []]
+    for at, word in enumerate(words):
+        name, parted, value = word.partition("=") if word.startswith("-") else word.partition(":")
+        if SECRET_KEY.search(name) and (value.strip() if parted else word.startswith("-") and words[at + 1:]) and "//" not in name:
+            return True
+    for url in re.findall(r"[a-z][a-z0-9+.-]*://\S+", " ".join([str(server.get("url") or ""), *words])):
+        parts = urlsplit(url)
+        if "@" in parts.netloc or any(value and SECRET_KEY.search(key) for key, value in parse_qsl(parts.query)):
+            return True
+    return False
+
+
 def mcp_servers() -> tuple:
     """(the servers a worker gets, why each other one is left out)."""
     given, left = config.rex("cloud_mcp_servers"), []
@@ -53,8 +73,7 @@ def mcp_servers() -> tuple:
     for name, server in (given.items() if isinstance(given, dict) else ()):
         if not isinstance(server, dict):
             left.append(f"MCP server {name}: it is no object")
-        elif has_secret(json.dumps(server)) or any(value for part in ("headers", "env") for key, value in (server.get(part) or {}).items()
-                                                   if SECRET_KEY.search(key)):
+        elif holds_credential(server):
             left.append(f"MCP server {name}: it holds a credential, which goes in the environment's network secrets instead")
         else:
             servers[name] = server
@@ -135,7 +154,13 @@ def pack_home(repo=None) -> tuple:
 
 
 def send(worker, link, node, setup_failed=()):
-    """The bundle to a runner that has none, once. HQ hears what was left out, and what the machine's setup script could not install."""
+    """The bundle to a runner that has none, once, whoever asks: its window, `cloud-link ensure` and setup's probe may all do so at once. HQ
+    hears what was left out, and what the machine's setup script could not install."""
+    with store.locked(f"locks/cloudlink-home-{link.name}.lock"):
+        _send(worker, link, node, setup_failed)
+
+
+def _send(worker, link, node, setup_failed):
     from athena.caps import cloudlink
     ident = link.read().get("runner")
     if link.read().get("home") == ident:
@@ -276,7 +301,7 @@ def bring_back(name, worker) -> str:
     try:
         target = kept_folder(name) / time.strftime("retired-%Y%m%d-%H%M%S")
         left = agent.unpack(base64.b64decode(said), str(target))
-    except (ValueError, OSError, EOFError, tarfile.TarError) as exc:
+    except Exception as exc:  # whatever a damaged archive does: the machine is let go all the same
         return f"its transcript and work folder could not be read ({type(exc).__name__}: {exc})"
     ledger.append("update", name, cloud_kept=str(target))
     return f"its transcript and work folder are in {target}" + (f" ({len(left)} entries left out)" if left else "")
