@@ -432,7 +432,7 @@ class Wake(LinkCase):
                 raise said[0]
             events = []
             for after, text in said:
-                at = time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.HIT + 60 * after))
+                at = None if after is None else time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.HIT + 60 * after))
                 events += [{"kind": "told", "what": "message to Claude", "at": at, "text": "Stop hook feedback:\n" + agent.AGAIN},
                            {"kind": "said", "what": "Claude", "at": at, "text": text}]
             return events + [{"kind": "other", "what": "turn stopped or failed", "at": None, "text": ""}]
@@ -486,7 +486,7 @@ class Wake(LinkCase):
                     self.link.found()
 
     def test_an_old_limit_or_a_quoted_one_or_none_to_be_read_is_no_reason_to_wait(self):
-        for said in ([(-60, self.LIMIT), (0, "ok")], [(0, f"The row reads: {self.LIMIT}")], [(-120, self.LIMIT.replace("5:50", "3:50"))], [],
+        for said in ([(-60, self.LIMIT), (0, "ok")], [(0, f"The row reads: {self.LIMIT}")], [(-120, self.LIMIT.replace("5:50", "3:50"))], [(None, self.LIMIT)], [],
                      [cloudlink._cloudevents.EventsError("no answer in 30s")]):
             with self.subTest(said=str(said)[:60]):
                 self.link.forget()

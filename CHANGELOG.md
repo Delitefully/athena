@@ -21,9 +21,9 @@ your clipboard.
   Mac can do: production data, Slack, your signed-in browser, a cluster. The setup script also installs a few small tools, and says which one failed.
 - **It is held to the same rules.** Force-pushes, pushes to `main` and `--admin` merges are refused on its machine, and a turn without a report is
   sent back. When it is retired, its transcript and work folder are copied here. See "A linked cloud worker" in `docs/commands.md`.
-- **A linked worker comes back after a usage limit.** A limit ends what keeps its machine awake, and athena used to stop waking it after four
-  tries, in about half an hour. It now reads in the session when the limit resets and wakes it then, or tries hourly where it can't tell. The
-  message that keeps the machine awake also says what it is, as the model that answers it had taken it for a broken hook.
+- **A linked worker comes back after a usage limit.** A limit ends what keeps its machine awake, and athena woke it to no use before the
+  reset, or gave up after four tries. It now reads in the session when the limit resets and wakes it then, or tries hourly where it can't
+  tell. The message that keeps the machine awake also says what it is, as the model that answers it had taken it for a broken hook.
 - **The doctor says when the environment's setup script is old.** Each cloud machine tells athena which version of the script made it, and
   `athena doctor` says to run `athena cloud-link setup` when that is not the installed one.
 - **athena archives a cloud worker's session itself.** `athena retire` and `athena handover` archive it on claude.ai/code once the worker is

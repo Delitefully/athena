@@ -333,7 +333,7 @@ KEEPER_MODEL = "haiku"
 
 
 def keep_awake(worker):
-    """The session's own model asked its one word, once: the runner's Stop hook has it say it again for as long as the worker is wanted."""
+    """The session's own model asked its one word, once: the runner's Stop hook has it answer again (agent.AGAIN) for as long as the worker is wanted."""
     caps.get("cloud").send_session(worker, agent.WORD)
 
 
@@ -485,8 +485,8 @@ class Link:
             return None, False
         try:
             at = calendar.timegm(time.strptime(said["at"], "%Y-%m-%d %H:%M"))
-        except (TypeError, ValueError):
-            at = now
+        except (TypeError, ValueError):  # read as of now, it would be put off again at every look
+            return None, False
         reset = limits.read_reset(said["text"], at)
         known = bool(reset and reset > at)  # a time that had passed is some other day's: a weekly limit's, say
         until = reset + LIMIT_MARGIN if known else at + limits.UNKNOWN_RESET
