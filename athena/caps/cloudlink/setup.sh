@@ -20,7 +20,7 @@
 export DEBIAN_FRONTEND=noninteractive
 # Which version of this script made the machine: athena reads it over the link, and its doctor says when it is an old one. It is the
 # sha256 of this file without the next line; the tests say what it has to be after a change.
-setup_version=a60617057e040e3b2117fe57cc9976f33e94563ce9c867144d91793a12143632
+setup_version=2504808f23a8da96607cfdf19d328d7873a361fd8f0c49968e26b941d6df48f3
 mkdir -p /var/lib/athena && printf '%s\n' "$setup_version" >/var/lib/athena/setup.sha256
 
 # The tools, a line each: the command, then what brings it. One that the machine has is left alone; to drop one, take its line out. The image
@@ -673,7 +673,7 @@ files() { # files <name>: the repositories' own, the nearest to their top first
 }
 repo_pnpm() { # as a package.json's "packageManager" pins it; a repository that is pnpm's and pins none gets the latest 10
 	want=$(files package.json | while read -r file; do
-		{ cat "$file" && echo; } | sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([0-9][0-9A-Za-z.-]*\).*/\1/p'
+		{ cat "$file" && echo; } | sed -n 's/.*"packageManager" *: *"pnpm@\([0-9][0-9A-Za-z.-]*\).*/\1/p'
 	done | head -n 1)
 	if [ -z "$want" ]; then
 		[ -n "$(files pnpm-lock.yaml)$(files pnpm-workspace.yaml)" ] || return 0
