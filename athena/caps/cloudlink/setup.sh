@@ -20,7 +20,7 @@
 export DEBIAN_FRONTEND=noninteractive
 # Which version of this script made the machine: athena reads it over the link, and its doctor says when it is an old one. It is the
 # sha256 of this file without the next line; the tests say what it has to be after a change.
-setup_version=4bf439c0f9f5ed8a5e880e346445c3fde2a90d0aeb4bd9f63ba58828fb4ddf25
+setup_version=682a5c7978fc7788b8e53ee624f8c2cb6de72e48df20a1b1bb1bce95fc90d836
 mkdir -p /var/lib/athena && printf '%s\n' "$setup_version" >/var/lib/athena/setup.sha256
 
 # The tools, a line each: the command, then what brings it. One that the machine has is left alone; to drop one, take its line out. The image
@@ -682,7 +682,8 @@ repo_pnpm() { # as a package.json's "packageManager" pins it; a repository that 
 		want=10
 	fi
 	# asked in /, as in a repository pnpm says the version that is pinned there
-	[ "$(cd / && pnpm --version)" = "$want" ] || timeout 100 npm install -g "pnpm@$want" || return 1
+	have=$(cd / && pnpm --version)
+	[ "$have" = "$want" ] || timeout 100 npm install -g "pnpm@$want" || [ "${have%%.*}" = "$want" ] || return 1
 	[ -e /usr/local/bin/pnpm ] || ln -sf "$(npm prefix -g)/bin/pnpm" /usr/local/bin/pnpm
 }
 repo_go() { # Go itself fetches the version that a go.mod or go.work names, the first time it is run there
@@ -696,6 +697,10 @@ repo_go() { # Go itself fetches the version that a go.mod or go.work names, the 
 }
 step "the repository's pnpm" repo_pnpm
 step "the repository's Go toolchain" repo_go
+# athena reads what failed once, as its worker starts, which may be over by now
+without=$(grep "the repository's " $failures | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+[ -z "$without" ] || [ ! -e /var/lib/athena/worker.json ] ||
+	python3 /var/lib/athena/agent.py msg "this machine is without $without: its logs are in $logs"
 REPO
 cat >/usr/local/bin/athena-link-start <<'START'
 #!/bin/bash

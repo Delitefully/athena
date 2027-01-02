@@ -671,7 +671,8 @@ class BuildTools(unittest.TestCase):
     def run_sh(self, text):
         (self.root / "calls").write_text("")
         done = subprocess.run(["sh"], input=self.moved(text), capture_output=True, text=True, cwd=self.root,
-                              env={"PATH": f"{self.root}/bin:/usr/bin:/bin", "HOME": f"{self.root}/root", "ROOT": str(self.root)})
+                              env={"PATH": f"{self.root}/bin:/usr/bin:/bin", "HOME": f"{self.root}/root", "ROOT": str(self.root),
+                                   "ATHENA_AGENT_DIR": f"{self.root}/var/lib/athena"})
         return done, (self.root / "calls").read_text().splitlines()
 
     def setup_steps(self):
@@ -774,6 +775,32 @@ class BuildTools(unittest.TestCase):
         (self.root / "bin/npm").write_text(npm)
         self.session_start()
         self.assertEqual(self.failures(), ["the package expect"])
+
+    def test_hq_hears_of_one_that_fails_late(self):
+        """It reads what the setup could not install once, as the worker starts, and npm can take over a minute to give up."""
+        self.repo({"package.json": '{"packageManager": "pnpm@10.28.2"}'})
+        home = self.root / "var/lib/athena"
+        shutil.copy(agent.__file__, home / "agent.py")
+        self.session_start()
+        self.assertFalse((home / "outbox.jsonl").exists(), "nothing failed")
+        self.program("bin/npm", "exit 1")
+        (self.root / "pnpm-version").write_text("10.28.0\n")
+        self.session_start()
+        self.assertFalse((home / "outbox.jsonl").exists(), "no worker of athena's here")
+        (home / "worker.json").write_text("{}")
+        done, _ = self.session_start()
+        said = [json.loads(line) for line in (home / "outbox.jsonl").read_text().splitlines()]
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in said],
+                         [("msg", f"this machine is without the repository's pnpm: its logs are in {self.root}/var/log/athena-setup")], done.stderr)
+
+    def test_without_a_pin_a_10_that_is_there_does_when_no_later_one_can_be_had(self):
+        self.repo({"pnpm-lock.yaml": ""})
+        self.program("bin/npm", "exit 1")
+        self.session_start()
+        self.assertEqual(self.failures(), [])
+        (self.root / "pnpm-version").write_text("9.1.0\n")
+        self.session_start()
+        self.assertEqual(self.failures(), ["the repository's pnpm"])
 
     def test_the_times_are_the_setups_and_this_starts(self):
         """The cached image holds those of the session it was taken in."""

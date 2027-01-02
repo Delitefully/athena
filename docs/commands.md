@@ -410,12 +410,18 @@ to its report. Any other session
 in the environment is left as it is. Without the script no worker starts: the prompt's second line tells the session's model to do nothing
 and say so, and HQ hears after ten minutes.
 
-**What a build finds there.** From the setup script, for every repository: the image's Go in `/usr/local/bin`, with `GOPATH` and `GOCACHE` under
-`/root`; the image's Postgres 16 server programs (`postgres`, `initdb`, `pg_ctl` and the rest); every name under `.localhost` as 127.0.0.1
-(`libnss-myhostname`, which a program that asks glibc sees: Python, Node and Go do, a Go program built with `CGO_ENABLED=0` does not); and `LANG` and `LC_ALL` as `C.UTF-8`. Claude Code caches what the script leaves and serves it to every repository for about two days,
-so what one repository pins is brought when its session starts, by `athena-repo-tools`, in the background: pnpm at the version in the `packageManager`
-field nearest the checkout's top (the latest 10 for a pnpm repository that pins none), and the Go version that a `go.mod` or `go.work` names. Each step's
-time is in `/var/log/athena-setup/times`.
+**What a build finds there.** From the setup script, for every repository:
+
+- the image's Go in `/usr/local/bin`, with `GOPATH` and `GOCACHE` under `/root`;
+- the image's Postgres 16 server programs (`postgres`, `initdb`, `pg_ctl` and the rest);
+- every name under `.localhost` as 127.0.0.1 (`libnss-myhostname`), for programs that ask glibc: Python, Node and Go do, a Go program built with
+  `CGO_ENABLED=0` does not;
+- `LANG` and `LC_ALL` as `C.UTF-8`.
+
+Claude Code caches what the script leaves and serves it to every repository for about two days, so what one repository pins is brought when its
+session starts, by `athena-repo-tools`, in the background: pnpm at the version in the `packageManager` field nearest the checkout's top (the
+latest 10 for a pnpm repository that pins none), and the Go version that a `go.mod` or `go.work` names. HQ hears when a worker's machine could
+not get one. Each step's time is in `/var/log/athena-setup/times`.
 
 **Where the key is.** The `tag:athena-cloud` credential is never in the VM: Anthropic's proxy adds it to the one token request
 after that request has left. What the VM does hold, briefly, is a token good for an hour that can only make keys for that tag,
