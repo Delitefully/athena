@@ -510,8 +510,7 @@ def _spawn_cloud(ctx, name, repo, branch, brief_path, goal, prompt, linear, titl
                             **({"model": link.KEEPER_MODEL, "effort": "low"} if linked else
                                {"model": record["model"], "effort": record["effort"]}))  # a linked one's own go to its runner's Claude
     except (cloud.CloudError, gitops.GitError, OSError) as exc:
-        ledger.append("failed", name, reason=str(exc), cleaned=True)
-        raise SpawnError(f"launch of {name} failed: {exc}")
+        raise SpawnError(_fail_cloud(ctx, cloud, name, exc))
     record.update(session_url=made["session_url"], cloud_session=made["cloud_session"], prompt="sent")
     ledger.append("update", name, session_url=made["session_url"], cloud_session=made["cloud_session"], start=record["start"],
                   prompt="sent", **({} if made["session_url"] else {"cloud_said": made["said"]}))
@@ -565,6 +564,21 @@ def _fail(ctx, name, record, exc) -> str:
     ledger.append("update", name, cleaned=not why, cleanup_error=why, **({"path": None} if not why else {}))
     if why:
         return f"launch of {name} failed: {exc}; its leftovers could not be removed ({why}): athena retire {name}"
+    return f"launch of {name} failed: {exc}"
+
+
+def _fail_cloud(ctx, cloud, name, exc) -> str:
+    """A launch under way reads as live with no window, so the doctor may have made it one by now. Failed on record first: from then on
+    no repair makes another."""
+    ledger.append("failed", name, reason=str(exc), cleaned=False)
+    why = None
+    try:
+        cloud.close_pane(ctx.backend, name)
+    except (BackendError, OSError) as cleanup:
+        why = str(cleanup)
+    ledger.append("update", name, cleaned=not why, cleanup_error=why)
+    if why:
+        return f"launch of {name} failed: {exc}; its Rex window could not be closed ({why}): athena retire {name}"
     return f"launch of {name} failed: {exc}"
 
 

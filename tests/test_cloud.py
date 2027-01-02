@@ -700,6 +700,63 @@ class Panes(Cloud):
         self.assertEqual(self.pane_windows(), [])
         self.assertIsNone(ledger.get(NAME)["cloud_pane"])
 
+    def refuse_the_push(self, meanwhile=lambda: None):
+        """Origin refuses every new branch, as a branch-name rule does, and `meanwhile` runs while the push is under way."""
+        hook = self.origin / "hooks" / "update"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho 'branch name refused' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        push = cloud.push_branch
+
+        def slow_push(*args):
+            meanwhile()
+            return push(*args)
+        patch = mock.patch.object(cloud, "push_branch", slow_push)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def doctor_repairs(self):
+        """The doctor's pass over a worker still launching: it reads as live with no window on record, so it gets one."""
+        [check] = [c for c in cloud.checks(caps.CTX) if c.name == f"cloud-pane:{NAME}"]
+        check.repair()
+        self.assertEqual(len(self.pane_windows()), 1)
+        self.assertTrue(ledger.get(NAME)["cloud_pane"]["window"])
+
+    def test_a_launch_that_fails_closes_the_window_a_repair_made_meanwhile(self):
+        spawn.spawn(caps.CTX, self.repo_path, "t/l", "l", prompt="hi", fetch=False, timeout=0.1)
+        self.refuse_the_push(self.doctor_repairs)
+        with self.assertRaisesRegex(UserError, "branch name refused") as failed:
+            self.launch()
+        self.assertEqual(self.pane_windows(), [])
+        record, local = ledger.get(NAME), ledger.get("l")
+        self.assertEqual((record["state"], record["cloud_pane"], record["cleaned"]), ("failed", None, True))
+        self.assertNotIn("athena retire", str(failed.exception))
+        self.assertIn(local["window"], self.fake()["spaces"][local["space"]]["windows"], "the repo's other windows stay")
+        self.assertEqual([c.name for c in cloud.checks(caps.CTX)], [], "and no repair makes it again")
+
+    def test_a_launch_that_fails_before_any_window_was_made_only_fails(self):
+        self.refuse_the_push()
+        before = self.fake() if (self.tmp / "fake.json").exists() else None
+        with self.assertRaisesRegex(UserError, f"^launch of {NAME} failed: .*branch name refused"):
+            self.launch()
+        self.assertEqual(self.fake() if (self.tmp / "fake.json").exists() else None, before, "Rex was not touched")
+        record = ledger.get(NAME)
+        self.assertEqual((record["state"], record.get("cloud_pane"), record["cleaned"]), ("failed", None, True))
+
+    def test_a_launch_that_fails_with_rex_down_says_its_window_was_left(self):
+        def repaired_then_down():
+            self.doctor_repairs()
+            (self.tmp / "fake.json").write_text(json.dumps({**self.fake(), "up": False}))
+        self.refuse_the_push(repaired_then_down)
+        with self.assertRaisesRegex(UserError, f"(?s)branch name refused.*could not be closed.*athena retire {NAME}"):
+            self.launch()
+        record = ledger.get(NAME)
+        self.assertEqual((record["state"], record["cleaned"]), ("failed", False))
+        self.assertIn("server down", record["cleanup_error"])
+        (self.tmp / "fake.json").write_text(json.dumps({**self.fake(), "up": True}))
+        retire.retire(caps.CTX, NAME)
+        self.assertEqual(self.pane_windows(), [], "its window was still on record, so retire closes it")
+
     def test_its_repo_session_is_a_workers_not_an_orphan(self):
         self.launch()
         space = ledger.get(NAME)["cloud_pane"]["space"]
