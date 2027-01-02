@@ -775,6 +775,14 @@ class BuildTools(unittest.TestCase):
         self.session_start()
         self.assertEqual(self.failures(), ["the package expect"])
 
+    def test_the_times_are_the_setups_and_this_starts(self):
+        """The cached image holds those of the session it was taken in."""
+        times = self.root / "var/log/athena-setup/times"
+        times.write_text("athena setup: Go on the PATH took 20 ms\nathena setup: the repository's pnpm took 99999 ms\n")
+        self.session_start()
+        self.assertEqual([line.split(" took ")[0] for line in times.read_text().splitlines()],
+                         ["athena setup: Go on the PATH", "athena setup: the repository's pnpm", "athena setup: the repository's Go toolchain"])
+
     def test_the_session_does_not_wait_for_it(self):
         self.assertRegex(self.part("START"), r"(?m)^setsid nohup /usr/local/bin/athena-repo-tools .*&$")
 

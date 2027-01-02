@@ -21,6 +21,8 @@ your clipboard.
 - **It has the commands its brief names.** `gh pr view`, `list`, `checks`, `diff`, `create`, `edit`, `comment` and `ready` work in a cloud session, and so do
   `athena threads`, `gh-review-thread` and `athena heavy`. `athena file` sends you a file, and `athena hq-ask` asks HQ, in one batch, for what only your
   Mac can do: production data, Slack, your signed-in browser, a cluster. The setup script also installs a few small tools, and says which one failed.
+- **Its machine is ready for a Go and pnpm build.** Go, the Postgres 16 server programs, names under `.localhost` and a UTF-8 locale are there for every
+  repository. When a session starts, it gets the pnpm and Go versions that its own repository pins.
 - **It is held to the same rules.** Force-pushes, pushes to `main` and `--admin` merges are refused on its machine, and a turn without a report is
   sent back. When it is retired, its transcript and work folder are copied here. See "A linked cloud worker" in `docs/commands.md`.
 - **A linked worker comes back after a usage limit.** A limit ends what keeps its machine awake, and athena woke it to no use before the

@@ -20,7 +20,7 @@
 export DEBIAN_FRONTEND=noninteractive
 # Which version of this script made the machine: athena reads it over the link, and its doctor says when it is an old one. It is the
 # sha256 of this file without the next line; the tests say what it has to be after a change.
-setup_version=2504808f23a8da96607cfdf19d328d7873a361fd8f0c49968e26b941d6df48f3
+setup_version=4bf439c0f9f5ed8a5e880e346445c3fde2a90d0aeb4bd9f63ba58828fb4ddf25
 mkdir -p /var/lib/athena && printf '%s\n' "$setup_version" >/var/lib/athena/setup.sha256
 
 # The tools, a line each: the command, then what brings it. One that the machine has is left alone; to drop one, take its line out. The image
@@ -663,10 +663,12 @@ cat >/usr/local/bin/athena-repo-tools <<'REPO'
 . /usr/local/lib/athena/steps.sh
 exec 9>/run/athena-repo-tools.lock
 flock -n 9 || exit 0
-touch $failures
-kept=$(grep -v "^the repository's " $failures)
-printf '%s' "${kept:+$kept
-}" >$failures
+for held in $failures $logs/times; do # without what an earlier start wrote, which a cached image holds too
+	touch "$held"
+	kept=$(grep -v "the repository's " "$held")
+	printf '%s' "${kept:+$kept
+}" >"$held"
+done
 files() { # files <name>: the repositories' own, the nearest to their top first
 	find /home/user -maxdepth 6 \( -name node_modules -o -name vendor -o -name testdata -o -name .git -o -name .athena \) -prune -o \
 		-name "$1" -type f -print | awk -F/ '{print NF, $0}' | sort -n | cut -d' ' -f2-
