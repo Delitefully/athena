@@ -795,12 +795,12 @@ class EnvironmentSetup(unittest.TestCase):
 
     def test_every_part_of_it_parses(self):
         """`sh`, which is what the canary lets a test run: these keep to the grammar POSIX has, so what it takes bash takes too."""
-        for text in (self.script, self.part("JOIN"), self.part("START"), self.part("AWAKE"), self.part("THREAD")):
+        for text in (self.script, self.part("JOIN"), self.part("START"), self.part("AWAKE"), self.part("THREAD"), self.part("STEPS"), self.part("REPO")):
             shell = re.sub(r"<<'(\w+)'(.*?)\n.*?\n\1\n", r"\2\n", text, flags=re.S)  # without the programs it holds
             self.assertNotRegex(shell, r"\[\[|<<<|<\(|(?<!\$)\(\(|(?m:^\s*function )", "nothing of bash's own")
             done = subprocess.run(["sh", "-n"], input=text, capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
-        for mark in ("PROMPT", "GH", "SIPS", "HOOK"):
+        for mark in ("PROMPT", "GH", "SIPS", "HOOK", "LOCALE"):
             compile(self.part(mark), mark, "exec")
 
     def test_the_hooks_join_the_settings_there_once(self):
