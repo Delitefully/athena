@@ -3,9 +3,10 @@
 # worker"). Paste all of it into the environment's Setup script field at claude.ai/code.
 #
 # It runs as root before Claude starts, and only what it writes to disk survives into a session, so it leaves nothing running: it installs
-# Tailscale, the tools listed below and a few small programs, and adds three hooks to the VM's own settings. Claude Code runs the
-# SessionStart one at the start of every session and each time a paused one wakes: it starts Docker and puts the VM on its owner's tailnet
-# in the background, as an ephemeral node
+# Tailscale, the tools listed below and a few small programs, sets up what a build needs whatever the repository, and adds three hooks to
+# the VM's own settings. Claude Code runs the SessionStart one at the start of every session and each time a paused one wakes: it starts
+# Docker, brings the versions that the checked-out repository names (athena-repo-tools, below: the result of this script is cached and serves
+# every repository, so it can't know them) and puts the VM on its owner's tailnet, all in the background. There it is an ephemeral node
 # tagged tag:athena-cloud, which the owner's athena can reach over SSH and which can reach nothing. It runs the UserPromptSubmit one
 # on each prompt: a worker of athena's is started in a terminal, and any other session goes on as if this were not here. The Stop one keeps a
 # worker's session from going idle.
@@ -19,7 +20,7 @@
 export DEBIAN_FRONTEND=noninteractive
 # Which version of this script made the machine: athena reads it over the link, and its doctor says when it is an old one. It is the
 # sha256 of this file without the next line; the tests say what it has to be after a change.
-setup_version=7da18a8a4f165b61075bb73175ec0f8e55144d865b994f943e09887e48d2b003
+setup_version=682a5c7978fc7788b8e53ee624f8c2cb6de72e48df20a1b1bb1bce95fc90d836
 mkdir -p /var/lib/athena && printf '%s\n' "$setup_version" >/var/lib/athena/setup.sha256
 
 # The tools, a line each: the command, then what brings it. One that the machine has is left alone; to drop one, take its line out. The image
@@ -42,16 +43,26 @@ kubeconform https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeco
 '
 
 started=$(date +%s)
+mkdir -p /usr/local/lib/athena /var/log/athena-setup
+cat >/usr/local/lib/athena/steps.sh <<'STEPS'
+# What setup.sh and athena-repo-tools share: how a step is run, and how one that failed is said.
 logs=/var/log/athena-setup
 failures=/var/lib/athena/setup.failed
-mkdir -p $logs
-: >$failures
 missing() { command -v "$1" >/dev/null 2>&1 && return 1 || return 0; }
 failed() { # failed <what> [<its log>]
 	printf '%s\n' "$1" >>$failures
 	printf 'athena setup: FAILED: %s\n' "$1" >&2
 	[ -z "$2" ] || tail -n 5 "$2" >&2
 }
+step() { # step <what> <its function>: timed, and one that fails stops nothing
+	began=$(date +%s%N)
+	"$2" >"$logs/$2.log" 2>&1 || failed "$1" "$logs/$2.log"
+	printf 'athena setup: %s took %s ms\n' "$1" "$(( ($(date +%s%N) - began) / 1000000 ))" | tee -a $logs/times
+}
+STEPS
+. /usr/local/lib/athena/steps.sh
+: >$failures
+: >$logs/times
 
 packages=$(printf '%s\n' "$apt_tools" | while read -r name package; do
 	[ -n "$name" ] && missing "$name" && printf '%s ' "$package"
@@ -86,9 +97,51 @@ printf '%s\n' "$release_tools" | while read -r name from sum; do
 	rm -f "$got"
 done
 
+# What a build needs whatever the repository, a function each. A session's PATH has the image's Go and a shell over SSH has not, so what is
+# to be found goes in /usr/local/bin, which both have.
+go_on_path() {
+	ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/ &&
+		/usr/local/go/bin/go env -w GOPATH=/root/go GOCACHE=/root/.cache/go-build
+}
+postgres_on_path() { # the server's programs: the image has them where no PATH looks. Debian's own psql and the like stay as they are
+	[ -x /usr/lib/postgresql/16/bin/postgres ] || return 1
+	for program in /usr/lib/postgresql/16/bin/*; do
+		! missing "${program##*/}" || ln -sf "$program" /usr/local/bin/ || return 1
+	done
+}
+localhost_names() { # by glibc's own lookup, which Python, Node and the rest ask: no DNS server here answers for them
+	package='install -y -q --no-install-recommends libnss-myhostname'
+	ls /usr/lib/*/libnss_myhostname.so.2 || timeout 100 apt-get $package ||
+		{ timeout 60 apt-get update -q && timeout 100 apt-get $package; } || return 1
+	order=$(sed -E -e '/^hosts:/s/ myhostname//' -e '/^hosts:/s/ files/ files myhostname/' /etc/nsswitch.conf) &&
+		printf '%s\n' "$order" >/etc/nsswitch.conf
+	getent ahostsv4 foo.localhost | grep '^127\.0\.0\.1 '
+}
+utf8_locale() { # for a login shell, and for Claude and all it runs
+	locale -a | grep -i '^C\.utf-*8$' || return 1
+	echo 'export LANG=C.UTF-8 LC_ALL=C.UTF-8' >/etc/profile.d/athena-locale.sh
+	python3 - <<'LOCALE'
+import json, os
+path = os.path.expanduser("~/.claude/settings.json")
+try:
+    with open(path) as f:
+        settings = json.load(f)
+except (OSError, ValueError):
+    settings = {}
+for name in ("LANG", "LC_ALL"):
+    settings.setdefault("env", {}).setdefault(name, "C.UTF-8")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "w") as f:
+    json.dump(settings, f, indent=2)
+LOCALE
+}
+step 'Go on the PATH' go_on_path
+step 'Postgres 16 on the PATH' postgres_on_path
+step '*.localhost as this machine' localhost_names
+step 'a UTF-8 locale' utf8_locale
+
 # GitHub's own gh, out of the way of the one below when it is in the same place
 if [ -x /usr/local/bin/gh ] && ! grep -q "athena's gh" /usr/local/bin/gh; then
-	mkdir -p /usr/local/lib/athena
 	own=$(readlink -f /usr/local/bin/gh)
 	if [ "$own" = /usr/local/bin/gh ]; then mv /usr/local/bin/gh /usr/local/lib/athena/gh; else ln -sf "$own" /usr/local/lib/athena/gh && rm /usr/local/bin/gh; fi
 fi
@@ -603,14 +656,61 @@ rm -f /run/athena/join-key
 [ $code -eq 0 ] && echo "on the tailnet as $name"
 exit $code
 JOIN
+cat >/usr/local/bin/athena-repo-tools <<'REPO'
+#!/bin/bash
+# At the start of a session: the versions that the repositories checked out here name, where the machine has others. What can't be had is
+# written down with what the setup could not install, until a later start has it.
+. /usr/local/lib/athena/steps.sh
+exec 9>/run/athena-repo-tools.lock
+flock -n 9 || exit 0
+for held in $failures $logs/times; do # without what an earlier start wrote, which a cached image holds too
+	touch "$held"
+	kept=$(grep -v "the repository's " "$held")
+	printf '%s' "${kept:+$kept
+}" >"$held"
+done
+files() { # files <name>: the repositories' own, the nearest to their top first
+	find /home/user -maxdepth 6 \( -name node_modules -o -name vendor -o -name testdata -o -name .git -o -name .athena \) -prune -o \
+		-name "$1" -type f -print | awk -F/ '{print NF, $0}' | sort -n | cut -d' ' -f2-
+}
+repo_pnpm() { # as a package.json's "packageManager" pins it; a repository that is pnpm's and pins none gets the latest 10
+	want=$(files package.json | while read -r file; do
+		{ cat "$file" && echo; } | sed -n 's/.*"packageManager" *: *"pnpm@\([0-9][0-9A-Za-z.-]*\).*/\1/p'
+	done | head -n 1)
+	if [ -z "$want" ]; then
+		[ -n "$(files pnpm-lock.yaml)$(files pnpm-workspace.yaml)" ] || return 0
+		want=10
+	fi
+	# asked in /, as in a repository pnpm says the version that is pinned there
+	have=$(cd / && pnpm --version)
+	[ "$have" = "$want" ] || timeout 100 npm install -g "pnpm@$want" || [ "${have%%.*}" = "$want" ] || return 1
+	[ -e /usr/local/bin/pnpm ] || ln -sf "$(npm prefix -g)/bin/pnpm" /usr/local/bin/pnpm
+}
+repo_go() { # Go itself fetches the version that a go.mod or go.work names, the first time it is run there
+	{ files go.work; files go.mod; } | {
+		bad=
+		while read -r file; do
+			(cd "${file%/*}" && timeout 100 go version) || { echo "$file" && bad=1; }
+		done
+		[ -z "$bad" ]
+	}
+}
+step "the repository's pnpm" repo_pnpm
+step "the repository's Go toolchain" repo_go
+# athena reads what failed once, as its worker starts, which may be over by now
+without=$(grep "the repository's " $failures | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+[ -z "$without" ] || [ ! -e /var/lib/athena/worker.json ] ||
+	python3 /var/lib/athena/agent.py msg "this machine is without $without: its logs are in $logs"
+REPO
 cat >/usr/local/bin/athena-link-start <<'START'
 #!/bin/bash
-# The SessionStart hook: Docker and the join in the background, so a session never waits for them.
+# The SessionStart hook: Docker, the repository's tools and the join in the background, so a session never waits for them.
 [ -n "$ATHENA_TERMINAL" ] && exit 0
 if command -v dockerd >/dev/null 2>&1 && ! pgrep -x dockerd >/dev/null; then
 	rm -f /var/run/docker.pid # of one that a pause or the setup stopped
 	setsid nohup dockerd >>/var/log/dockerd.log 2>&1 </dev/null &
 fi
+setsid nohup /usr/local/bin/athena-repo-tools >>/var/log/athena-repo-tools.log 2>&1 </dev/null &
 setsid nohup /usr/local/bin/athena-join >>/var/log/athena-join.log 2>&1 </dev/null &
 exit 0
 START
@@ -659,7 +759,7 @@ fi
 [ -e /var/lib/athena/worker.json ] || exit 0
 exec python3 /var/lib/athena/agent.py awake
 AWAKE
-chmod 755 /usr/local/bin/gh /usr/local/bin/gh-review-thread /usr/local/bin/athena-join /usr/local/bin/athena-link-start /usr/local/bin/athena-prompt /usr/local/bin/athena-awake
+chmod 755 /usr/local/bin/gh /usr/local/bin/gh-review-thread /usr/local/bin/athena-repo-tools /usr/local/bin/athena-join /usr/local/bin/athena-link-start /usr/local/bin/athena-prompt /usr/local/bin/athena-awake
 
 python3 - <<'HOOK' >$logs/hooks.log 2>&1 || failed "the hooks in Claude Code's settings, without which no worker starts" $logs/hooks.log
 import json, os

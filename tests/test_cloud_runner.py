@@ -1,12 +1,14 @@
 """What a linked cloud worker has on its runner beside its terminal: the commands it asks this Mac with, its home bundle and how its Claude is
-started on it, the guard on git, the gate at the end of a turn, what it packs when it is retired, and setup.sh's gh, sips and hooks.
-Claude, git and GitHub are stood in for."""
+started on it, the guard on git, the gate at the end of a turn, what it packs when it is retired, and setup.sh's gh, sips, hooks and
+build tools. Claude, git and GitHub are stood in for."""
 import base64
 import contextlib
 import io
 import json
 import os
+import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -620,6 +622,196 @@ class SetupScript(unittest.TestCase):
     def test_the_gates_answer_is_passed_on(self):
         awake = self.script.split("<<'AWAKE'\n", 1)[1].split("\nAWAKE\n", 1)[0]
         self.assertIn("agent.py state done --gate 2>/dev/null\n", awake)
+
+
+class BuildTools(unittest.TestCase):
+    """setup.sh's steps for what a build needs, and what it leaves for the start of a session, run as they are there. The machine's folders are
+    moved into a temp one, and its programs are stood in for by ones that note what they are asked."""
+    script = (Path(cloudlink.__file__).parent / "setup.sh").read_text()
+    FOLDERS = r"(?<![\w.}/])/(?=(?:usr/local|usr/lib|etc|var|root|run|home/user)\b)"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        for folder in ("bin", "usr/local/bin", "usr/local/go/bin", "usr/local/lib/athena", "usr/lib/postgresql/16/bin", "usr/lib/x86_64-linux-gnu",
+                       "etc/profile.d", "var/lib/athena", "var/log/athena-setup", "run", "root", "home/user/repo"):
+            (self.root / folder).mkdir(parents=True)
+        (self.root / "etc/nsswitch.conf").write_text("passwd: files\nhosts:          files dns\n")
+        (self.root / "usr/local/lib/athena/steps.sh").write_text(self.moved(self.part("STEPS")))
+        for path in ("usr/local/go/bin/gofmt", *(f"usr/lib/postgresql/16/bin/{name}" for name in ("postgres", "pg_ctl", "psql"))):
+            self.program(path, "")
+        for path in ("usr/local/go/bin/go", "bin/go"):
+            self.program(path, 'case "$1" in version) [ ! -e no-such-toolchain ];; esac')
+        self.program("bin/psql", "")
+        self.program("bin/timeout", 'shift; exec "$@"', note=False)
+        self.program("bin/flock", "", note=False)
+        self.program("bin/locale", "echo C; echo C.utf8")
+        self.program("bin/apt-get", 'case "$1" in install) touch "$ROOT/usr/lib/x86_64-linux-gnu/libnss_myhostname.so.2";; esac')
+        self.program("bin/getent", 'grep -q "^hosts: *files myhostname dns$" "$ROOT/etc/nsswitch.conf" && echo "127.0.0.1       STREAM localhost"')
+        self.program("bin/pnpm", 'cat "$ROOT/pnpm-version"', note=False)
+        self.program("bin/npm", 'case "$1" in install) v=${3#pnpm@}; [ "$v" != 10 ] || v=10.99.0; echo "$v" >"$ROOT/pnpm-version";; prefix) echo "$ROOT";; esac')
+        (self.root / "pnpm-version").write_text("10.28.0\n")
+
+    def part(self, mark):
+        return self.script.split(f"<<'{mark}'\n", 1)[1].split(f"\n{mark}\n", 1)[0] + "\n"
+
+    def moved(self, text):
+        return re.sub(self.FOLDERS, f"{self.root}/", text)
+
+    def program(self, path, does, note=True):
+        (self.root / path).write_text("#!/bin/sh\n" + ('echo "${0##*/} $*" >>"$ROOT/calls"\n' if note else "") + does + "\n")
+        (self.root / path).chmod(0o755)
+
+    def repo(self, files):
+        for name, text in files.items():
+            path = self.root / "home/user/repo" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def run_sh(self, text):
+        (self.root / "calls").write_text("")
+        done = subprocess.run(["sh"], input=self.moved(text), capture_output=True, text=True, cwd=self.root,
+                              env={"PATH": f"{self.root}/bin:/usr/bin:/bin", "HOME": f"{self.root}/root", "ROOT": str(self.root),
+                                   "ATHENA_AGENT_DIR": f"{self.root}/var/lib/athena"})
+        return done, (self.root / "calls").read_text().splitlines()
+
+    def setup_steps(self):
+        steps = "go_on_path() {" + self.script.split("go_on_path() {", 1)[1].split("\n# GitHub's own gh,", 1)[0]
+        return self.run_sh(". /usr/local/lib/athena/steps.sh\n" + steps + "\necho went on\n")
+
+    def session_start(self):
+        return self.run_sh(self.part("REPO"))
+
+    def failures(self):
+        path = self.root / "var/lib/athena/setup.failed"
+        return path.read_text().splitlines() if path.exists() else []
+
+    # What every repository gets, in the setup
+
+    def test_the_setup_brings_each_and_says_how_long_it_took(self):
+        done, calls = self.setup_steps()
+        self.assertEqual((done.returncode, self.failures()), (0, []), done.stderr)
+        took = re.findall(r"(?m)^athena setup: (.*) took \d+ ms$", done.stdout)
+        self.assertEqual(took, ["Go on the PATH", "Postgres 16 on the PATH", "*.localhost as this machine", "a UTF-8 locale"])
+        self.assertEqual((self.root / "var/log/athena-setup/times").read_text().count(" ms\n"), 4)
+        have = self.root / "usr/local/bin"
+        self.assertEqual(sorted(path.name for path in have.iterdir()), ["go", "gofmt", "pg_ctl", "postgres"], "Debian's own psql is left alone")
+        self.assertEqual(os.readlink(have / "go"), f"{self.root}/usr/local/go/bin/go")
+        self.assertIn(f"go env -w GOPATH={self.root}/root/go GOCACHE={self.root}/root/.cache/go-build", calls)
+        self.assertEqual((self.root / "etc/nsswitch.conf").read_text(), "passwd: files\nhosts:          files myhostname dns\n")
+        self.assertEqual((self.root / "etc/profile.d/athena-locale.sh").read_text(), "export LANG=C.UTF-8 LC_ALL=C.UTF-8\n")
+        self.assertEqual(json.loads((self.root / "root/.claude/settings.json").read_text())["env"], {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+
+    def test_a_second_setup_changes_nothing_more(self):
+        self.setup_steps()
+        settings = self.root / "root/.claude/settings.json"
+        settings.write_text(json.dumps({"model": "x", "env": {"LANG": "de_DE.UTF-8"}}))
+        before = (self.root / "etc/nsswitch.conf").read_text()
+        _, calls = self.setup_steps()
+        self.assertEqual(((self.root / "etc/nsswitch.conf").read_text(), self.failures()), (before, []))
+        self.assertFalse([call for call in calls if call.startswith("apt-get")])
+        self.assertEqual(json.loads(settings.read_text()), {"model": "x", "env": {"LANG": "de_DE.UTF-8", "LC_ALL": "C.UTF-8"}})
+
+    def test_each_that_fails_is_written_down_and_the_next_goes_on(self):
+        (self.root / "usr/local/go/bin/go").unlink()
+        (self.root / "usr/lib/postgresql/16/bin/postgres").unlink()
+        self.program("bin/apt-get", "echo no route to the mirror >&2; exit 100")
+        self.program("bin/locale", "echo C")
+        done, _ = self.setup_steps()
+        self.assertEqual((done.returncode, done.stdout.splitlines()[-1]), (0, "went on"))
+        self.assertEqual(self.failures(), ["Go on the PATH", "Postgres 16 on the PATH", "*.localhost as this machine", "a UTF-8 locale"])
+        self.assertIn("athena setup: FAILED: *.localhost as this machine\n", done.stderr)
+        self.assertIn("no route to the mirror", done.stderr)
+
+    def test_a_package_that_changed_nothing_is_a_failure(self):
+        self.program("bin/getent", "exit 2")
+        self.setup_steps()
+        self.assertEqual(self.failures(), ["*.localhost as this machine"])
+
+    # What the checked-out repository names, at the start of a session
+
+    def test_pnpm_is_the_version_the_repository_pins(self):
+        self.repo({"web/package.json": '{\n  "name": "web",\n  "packageManager": "pnpm@10.28.2+sha512.abc"\n}\n'})
+        done, calls = self.session_start()
+        self.assertEqual((done.returncode, self.failures()), (0, []), done.stderr)
+        self.assertIn("npm install -g pnpm@10.28.2", calls)
+        self.assertEqual(os.readlink(self.root / "usr/local/bin/pnpm"), f"{self.root}/bin/pnpm")
+
+    def test_the_pin_nearest_the_top_wins_and_a_dependencys_counts_for_nothing(self):
+        self.repo({"node_modules/x/package.json": '{"packageManager": "pnpm@1.1.1"}', "a/b/package.json": '{"packageManager": "pnpm@2.2.2"}',
+                   "web/package.json": '{"packageManager":"pnpm@9.15.4"}', "package.json": '{"packageManager": "yarn@4.0.0"}'})
+        self.assertIn("npm install -g pnpm@9.15.4", self.session_start()[1])
+
+    def test_the_pinned_version_that_is_there_is_left_alone(self):
+        self.repo({"package.json": '{"packageManager": "pnpm@10.28.0"}'})
+        _, calls = self.session_start()
+        self.assertEqual(([call for call in calls if call.startswith("npm install")], self.failures()), ([], []))
+
+    def test_without_a_pin_a_pnpm_repository_gets_the_latest_10(self):
+        self.repo({"package.json": "{}", "pnpm-lock.yaml": ""})
+        self.assertIn("npm install -g pnpm@10", self.session_start()[1])
+        self.assertEqual(self.failures(), [])
+
+    def test_a_repository_that_names_nothing_gets_nothing(self):
+        self.repo({"package.json": "{}", "package-lock.json": "{}"})
+        done, calls = self.session_start()
+        self.assertEqual((done.returncode, calls, self.failures()), (0, [], []))
+
+    def test_go_is_asked_for_the_version_each_module_names(self):
+        self.repo({"go.work": "", "svc/go.mod": "", "svc/testdata/go.mod": "", "tools/go.mod": "", "tools/no-such-toolchain": ""})
+        done, calls = self.session_start()
+        self.assertEqual(calls.count("go version"), 3)
+        self.assertEqual((done.returncode, self.failures()), (0, ["the repository's Go toolchain"]))
+        self.assertIn("home/user/repo/tools/go.mod", done.stderr)
+
+    def test_a_download_that_fails_is_written_down_until_a_later_start_has_it(self):
+        self.repo({"package.json": '{"packageManager": "pnpm@10.28.2"}'})
+        npm = (self.root / "bin/npm").read_text()
+        self.program("bin/npm", "echo ECONNRESET >&2; exit 1")
+        (self.root / "var/lib/athena/setup.failed").write_text("the package expect\n")
+        done, _ = self.session_start()
+        self.assertEqual((done.returncode, self.failures()), (0, ["the package expect", "the repository's pnpm"]))
+        self.assertIn("ECONNRESET", done.stderr)
+        (self.root / "bin/npm").write_text(npm)
+        self.session_start()
+        self.assertEqual(self.failures(), ["the package expect"])
+
+    def test_hq_hears_of_one_that_fails_late(self):
+        """It reads what the setup could not install once, as the worker starts, and npm can take over a minute to give up."""
+        self.repo({"package.json": '{"packageManager": "pnpm@10.28.2"}'})
+        home = self.root / "var/lib/athena"
+        shutil.copy(agent.__file__, home / "agent.py")
+        self.session_start()
+        self.assertFalse((home / "outbox.jsonl").exists(), "nothing failed")
+        self.program("bin/npm", "exit 1")
+        (self.root / "pnpm-version").write_text("10.28.0\n")
+        self.session_start()
+        self.assertFalse((home / "outbox.jsonl").exists(), "no worker of athena's here")
+        (home / "worker.json").write_text("{}")
+        done, _ = self.session_start()
+        said = [json.loads(line) for line in (home / "outbox.jsonl").read_text().splitlines()]
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in said],
+                         [("msg", f"this machine is without the repository's pnpm: its logs are in {self.root}/var/log/athena-setup")], done.stderr)
+
+    def test_without_a_pin_a_10_that_is_there_does_when_no_later_one_can_be_had(self):
+        self.repo({"pnpm-lock.yaml": ""})
+        self.program("bin/npm", "exit 1")
+        self.session_start()
+        self.assertEqual(self.failures(), [])
+        (self.root / "pnpm-version").write_text("9.1.0\n")
+        self.session_start()
+        self.assertEqual(self.failures(), ["the repository's pnpm"])
+
+    def test_the_times_are_the_setups_and_this_starts(self):
+        """The cached image holds those of the session it was taken in."""
+        times = self.root / "var/log/athena-setup/times"
+        times.write_text("athena setup: Go on the PATH took 20 ms\nathena setup: the repository's pnpm took 99999 ms\n")
+        self.session_start()
+        self.assertEqual([line.split(" took ")[0] for line in times.read_text().splitlines()],
+                         ["athena setup: Go on the PATH", "athena setup: the repository's pnpm", "athena setup: the repository's Go toolchain"])
+
+    def test_the_session_does_not_wait_for_it(self):
+        self.assertRegex(self.part("START"), r"(?m)^setsid nohup /usr/local/bin/athena-repo-tools .*&$")
 
 
 if __name__ == "__main__":
