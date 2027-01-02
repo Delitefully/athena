@@ -28,6 +28,8 @@ your clipboard.
   tell. The message that keeps the machine awake also says what it is, as the model that answers it had taken it for a broken hook.
 - **The doctor says when the environment's setup script is old.** Each cloud machine tells athena which version of the script made it, and
   `athena doctor` says to run `athena cloud-link setup` when that is not the installed one.
+- **A cloud launch that fails leaves no tab behind.** While a launch is under way the doctor can already have made the worker's Rex tab. When
+  the launch then fails, at the branch's push for one, athena closes that tab too.
 - **athena archives a cloud worker's session itself.** `athena retire` and `athena handover` archive it on claude.ai/code once the worker is
   done with it, and `athena cloud archive <session-id|worker>` does it for one that was left. It uses Claude Code's own undocumented call
   and sign-in; where that fails, the command says why and prints the link to archive it by hand, as before. See `docs/commands.md`.
