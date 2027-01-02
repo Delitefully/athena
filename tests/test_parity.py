@@ -454,6 +454,63 @@ class Follow(Case):
         self.assertTrue(incidents["CI-build"]["ours"])
         self.assertIn("r main ci failed Dependabot-triage 9 (not our commit: a scheduled run: its open incident closed)", self.suppressed)
 
+    def _runs(self, *rows):
+        """gh run list's answer: rows are (run id, workflow, event, conclusion, days ago)."""
+        return json.dumps([{"databaseId": i, "attempt": 1, "event": e, "workflowName": wf, "createdAt": days_ago(d), "conclusion": c,
+                            "headSha": "aaaaaaa"} for i, wf, e, c, d in rows])
+
+    def test_an_open_incident_whose_workflow_stopped_running_expires_as_a_routine_line(self):
+        store.write_json(store.path("ci-failed.json"), {"o/r": {"runs": ["5.1", "6.1"], "incidents": {
+            "Deploy": {"run": 5, "opened": days_ago(21), "runs": 1, "ours": True},
+            "CI-build": {"run": 6, "opened": days_ago(6), "runs": 1, "ours": True}}}})
+        self.write_config(ci_repos=["o/r"])
+        with self.gh(runs=self._runs((6, "CI build", "push", "failure", 6), (5, "Deploy", "push", "failure", 8))):
+            self.assertEqual(self.fetch(), [("r main ci expired Deploy", "routine")])
+        incidents = json.loads(store.path("ci-failed.json").read_text())["o/r"]["incidents"]
+        self.assertEqual(sorted(incidents), ["CI-build"], "a workflow that ran 6 days ago stays open")
+
+    def test_an_incident_whose_workflow_left_the_run_list_expires_from_its_last_run(self):
+        store.write_json(store.path("ci-failed.json"), {"o/r": {"runs": ["5.1", "7.1"], "incidents": {
+            "Deploy": {"run": 5, "opened": days_ago(21), "last": days_ago(8), "runs": 1, "ours": True},
+            "Nightly": {"run": 7, "opened": days_ago(21), "last": days_ago(2), "runs": 1, "ours": True},
+            "Old": {"run": 3, "opened": days_ago(9), "runs": 1, "ours": True}}}})
+        self.write_config(ci_repos=["o/r"])
+        with self.gh(runs=self._runs((8, "CI build", "push", "success", 0))):
+            self.assertEqual(sorted(self.fetch()), [("r main ci expired Deploy", "routine"), ("r main ci expired Old", "routine")])
+        incidents = json.loads(store.path("ci-failed.json").read_text())["o/r"]["incidents"]
+        self.assertEqual(sorted(incidents), ["Nightly"])
+
+    def test_an_open_incident_keeps_its_workflows_last_run(self):
+        store.write_json(store.path("ci-failed.json"), {"o/r": {"runs": ["5.1"], "incidents": {
+            "Deploy": {"run": 5, "opened": days_ago(21), "runs": 1, "ours": True}}}})
+        self.write_config(ci_repos=["o/r"])
+        when = days_ago(1)
+        with self.gh(runs=json.dumps([{"databaseId": 5, "attempt": 1, "event": "push", "workflowName": "Deploy", "createdAt": when,
+                                       "conclusion": "failure", "headSha": "aaaaaaa"}])):
+            self.assertEqual(self.fetch(), [])
+        self.assertEqual(json.loads(store.path("ci-failed.json").read_text())["o/r"]["incidents"]["Deploy"]["last"], when)
+
+    def test_githubs_pages_build_failing_on_our_commit_opens_nothing(self):
+        mine = {"repos/o/r/commits/aaaaaaa": {"author": "me", "committer": "me"}}
+        self.write_config(ci_repos=["o/r"])
+        with self.gh(runs=self._runs((1, "CI build", "push", "success", 0)), api=mine):
+            self.fetch()
+        with self.gh(runs=self._runs((2, "pages-build-deployment", "dynamic", "failure", 0), (1, "CI build", "push", "success", 0)),
+                     api=mine):
+            self.assertEqual(self.fetch(), [])
+        self.assertEqual(json.loads(store.path("ci-failed.json").read_text())["o/r"]["incidents"], {})
+        self.assertIn("r main ci failed pages-build-deployment 2 (GitHub's Pages build)", self.suppressed)
+
+    def test_an_open_pages_build_incident_closes_without_a_word(self):
+        store.write_json(store.path("ci-failed.json"), {"o/r": {"runs": ["9.1"], "incidents": {
+            "pages-build-deployment": {"run": 9, "opened": days_ago(1), "runs": 1, "ours": True}}}})
+        self.write_config(ci_repos=["o/r"])
+        with self.gh(runs=self._runs((10, "CI build", "push", "success", 0)),
+                     api={"repos/o/r/actions/runs/9": {"event": "dynamic", "sha": "aaaaaaa"}}):
+            self.assertEqual(self.fetch(), [])
+        self.assertEqual(json.loads(store.path("ci-failed.json").read_text())["o/r"]["incidents"], {})
+        self.assertIn("r main ci failed pages-build-deployment 9 (GitHub's Pages build: its open incident closed)", self.suppressed)
+
     def test_main_moved_is_quiet_by_default_and_told_under_always(self):
         repo = self.repo()
         spawn_record("w1", self.tmp, repo)
@@ -496,6 +553,11 @@ class Follow(Case):
 def datetime_now():
     import datetime
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def days_ago(days):
+    import datetime
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class WhoseMove(Case):

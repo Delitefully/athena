@@ -7,6 +7,7 @@ Lines, as the old athena wrote them:
     <repo> main ci failed <workflow> <run-id>[ (attempt <n>)]   one incident per workflow, told once (ci-failed.json), and only for
                                                          a run on our own commit (`is_ours`); any other goes to the suppressed log
     <repo> main ci recovered <workflow>                  routine: the incident closed
+    <repo> main ci expired <workflow>                    routine: closed, its workflow has not run on main for 7 days
     <repo> main moved <old>..<new>                       told by config watch_main_moved: never, conflicts (default), active, always
     <w> bot threads +<n> #<pr>                           new unresolved review threads a bot started on a live worker's PR
     <owner/repo>#<pr> bot threads +<n>                   the same on a followed PR no live worker owns (stacked, a retired worker's)
@@ -27,6 +28,8 @@ CI_KEEP = 200
 CI_FRESH = 86400
 CI_FAILED = ("failure", "timed_out", "startup_failure")
 CI_PASSED = ("success",)
+CI_STALE = 7 * 86400  # an open incident whose workflow has not run on main for this long closes
+PAGES_BUILD = "pages-build-deployment"  # GitHub's own Pages workflow, run with event `dynamic`: never ours
 MAIN_MOVED = ("never", "conflicts", "active", "always")
 REVIEW_CAP = 10
 BOT_REMIND = 1800
@@ -283,6 +286,8 @@ def _keep(key, ours):
 def run_is_ours(prs, slug, run):
     """(ours, why not) for a failed main-CI run, or None when GitHub can't say yet. A scheduled run is never ours, a dispatched one is
     when the gh user dispatched it, any other when its head commit is ours."""
+    if run.get("workflow") == PAGES_BUILD and run.get("event") == "dynamic":
+        return False, "GitHub's Pages build"
     if run.get("event") == "schedule":
         return False, "not our commit: a scheduled run"
     if run.get("event") == "workflow_dispatch":
@@ -348,6 +353,13 @@ def ci_failures(prs, targets, suppress) -> list:
             changed = True
             continue
         for wf, open_ in list(incidents.items()):
+            if wf == PAGES_BUILD:
+                opening = _opening_run(prs, slug, runs, open_.get("run"))
+                if opening and opening.get("event") == "dynamic":
+                    del incidents[wf]
+                    changed = True
+                    suppress(f"{name} main ci failed {wf} {open_.get('run')}", "GitHub's Pages build: its open incident closed")
+                    continue
             if open_.get("ours"):
                 continue
             opening = _opening_run(prs, slug, runs, open_.get("run"))
@@ -392,6 +404,15 @@ def ci_failures(prs, targets, suppress) -> list:
                 del incidents[wf]
                 changed = True
                 lines.append(f"{name} main ci recovered {wf}")
+                continue
+            if r and incidents[wf].get("last") != r.get("created"):  # kept for when the workflow leaves the run list
+                incidents[wf]["last"] = r.get("created")
+                changed = True
+            last = r.get("created") if r else incidents[wf].get("last") or incidents[wf].get("opened")
+            if _age(last) > CI_STALE:
+                del incidents[wf]
+                changed = True
+                lines.append(f"{name} main ci expired {wf}")
         seen[key] = {"runs": known_runs[-CI_KEEP:], "incidents": incidents}
     if changed:
         store.write_json(_ci_file(), seen, indent=1)
@@ -478,7 +499,7 @@ def fetch(ctx, rows, pr_of, prev, suppress) -> tuple:
         if sha:
             mains[repo] = sha
     for text in ci_failures(prs, ci_targets(sorted(repos)), suppress):
-        lines.append(Line(text, "routine" if " main ci recovered " in text else "wake"))
+        lines.append(Line(text, "routine" if " main ci recovered " in text or " main ci expired " in text else "wake"))
     bots, bot_lines = bot_threads(prs, _open_followed(pr_of, followed), prev.get("bot_threads") or {}, time.time())
     lines += bot_lines
     return {"ts": time.time(), "stacks": stacks, "prs": followed, "review_requests": asking, "mains": mains, "bot_threads": bots}, lines
